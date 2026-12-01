@@ -1,0 +1,20 @@
+== download from REMOTE's LAN
+phone on REMOTE LAN: 192.168.5.100
+  proof.ovh.net (141.95.207.211): 360 bytes in 0.4 s = 8 kbit/s
+  ipv4.download.thinkbroadband.com (80.249.99.148): 537 bytes in 0.4 s = 12 kbit/s
+  speedtest.tele2.net (90.130.70.73): 0 bytes in 20.2 s = 0 kbit/s
+== HaLow AP knobs, one at a time
+  beacon 200 TU only           STA connected True  phone->REMOTE loss 5% avg 95.378  BASE->REMOTE 4/4
+  DTIM 3 only                  STA connected True  phone->REMOTE loss 85% avg 3058.839  BASE->REMOTE 4/4
+  max stations 1 only          STA connected True  phone->REMOTE loss 0% avg 85.629  BASE->REMOTE 4/4
+  beacon 500 TU, DTIM 1        STA connected True  phone->REMOTE loss 0% avg 193.326  BASE->REMOTE 4/4
+  defaults                     STA connected True  phone->REMOTE loss 100% avg -  BASE->REMOTE 0/0
+== sys group (with fixed reboot test)
+[PASS   ] admin password change (old rejected, new accepted, reverted)  -- old creds 401, new creds 200
+[PASS   ] hostname change (status + DNS name)  -- status base-test, dns (0, ['192.168.4.1'])
+[PASS   ] config backup -> restore round trip  -- restore round-trip identical
+[PASS   ] save with apply=0 does not change the running config  -- saved, applies at next reboot; running tz unchanged: UTC0
+[PASS   ] reboot API  -- boot time moved by 18 s, uptime now 11 s
+[PASS   ] serial console commands  -- help/unknown/config(masked)/log/invalid set
+[PASS   ] factory reset API + re-provision over serial  -- after reset: halow ap, eth wan; re-provisioned over serial
+[PASS   ] NTP time sync (needs internet)  -- synced

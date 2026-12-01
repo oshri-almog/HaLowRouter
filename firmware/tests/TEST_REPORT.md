@@ -1,0 +1,131 @@
+# HaLowRouter test report: 2026-12-01
+
+Hardware-in-the-loop tests on two Heltec HT-RC3268 (RC32) units and an Android phone, plus two
+adversarial code reviews.
+
+## Test bench
+
+```
+ internet ── home Wi-Fi ───────► BASE (COM18) ═══ HaLow 916 MHz ═══ REMOTE (COM5) ──► Wi-Fi AP 192.168.5.x
+            static IP on uplink    Wi-Fi AP 192.168.4.x               HaLow client      (phone joins for the
+                                   HaLow AP 192.168.150.x             192.168.150.100    end-to-end tests)
+```
+
+- The PC drives both units over USB serial, and the phone over adb.
+- An `nc` relay on the phone gives the PC HTTP access to both web UIs.
+- The W5500 on COM5 was disconnected for this run (it reads `VERSIONR=0x00`, no SPI response), so the
+  Ethernet tests only check that its absence is detected and handled.
+
+## Final results (final firmware)
+
+| Group | What it covers | Result |
+|---|---|---|
+| api | auth (401), CSRF on POST and side-effecting GETs, DNS-rebinding Host check, gzip UI, config mask/export, channel DB for US/EU/JP, log, JSON error escaping, remote admin on and off | 19/19 |
+| validate | 43 invalid configs rejected with clear errors, malformed JSON, and the saved config left untouched | 45/45 |
+| net | HaLow association, DHCP on both LANs, lease table, NAT, ping tool, 1400-byte frames over HaLow, Ethernet absence | 14/14 |
+| dns | DNS proxy (local names, case, AAAA, upstream forwarding), WAN-side queries ignored, mDNS | 7/7 |
+| fwd | TCP forward (single, 15 sequential, 12 with 6 concurrent, slots released), UDP relay, disabled rules | 6/6 |
+| e2e | client on REMOTE's LAN: DHCP, chained DNS proxies, internet ping, HTTP through two NATs, page download, NTP over HaLow (run twice) | 16/16 |
+| ota | CSRF and garbage-image rejection, 2 MB update of REMOTE over HaLow, 2 MB update of BASE over its own Wi-Fi AP | 4/4 |
+| halow | scan (STA) and clean refusal (AP); 5 channel/bandwidth settings with ping and throughput; open network; wrong password; beacon/max-stations; 802.11s mesh; whitelist block and allow | 14/14 |
+| wifi | hidden SSID / channel / TX power, open AP, client uplink DHCP and static, UDP relay round trip, wrong password plus WAN watchdog, static HaLow WAN, WAN-down detection | 8/8 |
+| sys | password change, hostname, backup/restore, save without apply, reboot, serial console, factory reset with re-provisioning, NTP | 8/8 |
+| stress | 100 API requests (20 at a time), 300 pings across HaLow, 2 min continuous polling over HaLow | 3/3 |
+| extra | 6 AP reboots (traffic back in 26-45 s each); link watchdog against a gateway that never answers (3 restarts, then pauses) | pass |
+
+Every group passed in the final runs. Two tests changed along the way:
+- The internet download test now fetches a 95 KB web page. Every public test-file host redirects
+  plain HTTP to HTTPS, and the phone shell has no TLS client.
+- The DTIM test now uses DTIM 1, because DTIM above 1 is no longer supported (see below).
+
+One release run saw 20% loss on an internet ping across HaLow. The two later runs had 0% loss.
+
+### Measured performance (boards side by side, RSSI about 0 dBm)
+
+| HaLow setting | Avg ping | HTTP throughput |
+|---|---|---|
+| ch 28, 8 MHz | 70 ms | ~1.05 Mbit/s |
+| ch 32, 4 MHz | 85 ms | ~1.06 Mbit/s |
+| ch 26, 2 MHz | 120 ms | ~0.94 Mbit/s |
+| ch 27, 1 MHz | 95 ms | ~0.2 Mbit/s |
+| 2 MB OTA over HaLow | | 0.85-1.6 Mbit/s |
+
+The HaLow numbers vary between runs. Two radios centimetres apart at full power saturate each
+other's receiver. The new `HaLow → Max TX power` setting brings RSSI down to about -20 dBm on a bench.
+
+## Bugs found by testing and fixed
+
+| # | Problem | Fix |
+|---|---|---|
+| 1 | Ping tool pinged 0.0.0.0 for an unknown host | Treat a 0.0.0.0 lookup result as a failure |
+| 2 | OTA over a unit's own Wi-Fi AP aborted: flash erases dropped Wi-Fi frames, then TCP backoff exceeded the 5 s upload timeout | Stage the image in PSRAM, write flash after the upload, and allow 30 s gaps for uploads |
+| 3 | A failing Wi-Fi uplink retried every 4.5 s and knocked the AP off its channel | Exponential backoff; in AP+client mode the uplink search is pinned to the AP channel |
+| 4 | HaLow scan always failed (Heltec's 10 s limit; AP mode cannot scan) | Async scan with a 60 s limit; immediate clear message in AP mode |
+| 5 | The station sometimes stays "connected" after an AP restart while no data flows | Link watchdog: pings the gateway, restarts after ~40 s, stops after 3 restarts in a row |
+| 6 | HaLow DTIM 3 caused 85-100% loss for forwarded traffic | DTIM limited to 1 in the UI and validation |
+| 7 | Long `config set` lines over serial were silently dropped (256-byte USB receive buffer) | 4 KB receive buffer; `console.py` sends long commands in paced chunks |
+| 8 | A W5500 init failure left the driver logging errors every second | Driver shut down cleanly; a raw SPI probe reports what it found |
+| 9 | The default subnets (192.168.10/50) collide with common setups, such as VPN subnet routes | Defaults moved to 192.168.110/150 |
+| 10 | `last_seen` from the HaLow API was misleading, and mesh peers showed an all-zero MAC | Column removed; zero entries filtered |
+
+## Bugs found by code review and fixed
+
+Two review rounds. In each, agents reviewed one area of the code each, and two skeptics
+independently tried to refute every finding before it counted. The first round confirmed 35
+findings. A second round checked every fix against the code and reviewed the new code. These are
+the main ones:
+
+- **HaLow client with an open network (no password) boot-looped the unit** (NULL passphrase). Fixed,
+  and the hardware test now passes.
+- **TCP relay**: a use-after-free on reaped TIME_WAIT pcbs, data loss on close, no idle timeout, and
+  UDP session injection. The relay was rewritten.
+- **Security**:
+  - XSS through a hostile HaLow SSID in the scan table.
+  - The WAN admin block checked the wrong address (lwIP's weak-host model).
+  - No DNS-rebinding defence.
+  - CSRF on scan/ping GETs.
+  - The DNS proxy accepted spoofed replies with predictable IDs.
+  - All of these are fixed and tested.
+- **Config**:
+  - Out-of-range numbers wrapped around.
+  - Unknown mode strings silently became "off".
+  - IPv6 literals were accepted.
+  - W5500 pins could hit the HaLow/PSRAM/USB pins.
+  - DHCP pools that ESP-IDF silently rewrites were accepted.
+  - The unit could be locked out (no LAN and remote admin off).
+  - Port forwards could target the router itself.
+  - A saved config swapped the live one while it was running.
+  - All of these are fixed, with 45 validation tests.
+- **Firmware updates no longer wipe settings**: a saved config that fails newer rules is repaired at
+  boot instead of being reset, and the UI shows a warning.
+- Smaller fixes:
+  - Wi-Fi DHCP leases kept on DNS changes.
+  - DNS learned only from real upstreams.
+  - EDNS size clamped to 1232.
+  - An OTA request with no file is reported as a failure.
+  - The region-change channel list was fixed.
+  - Passwords are no longer trimmed.
+
+## Not fixed (platform limits, documented in the README)
+
+- **mDNS** does not run on the HaLow interface (Espressif component limitation).
+- **DNS over TCP/53** is not supported (UDP only, with an EDNS clamp).
+- There are **no static routes**, so a remote's LAN must stay NAT'd.
+- **lwIP has no reverse-path filtering**: a WAN host that spoofs a LAN source address can still query
+  the DNS proxy.
+
+## Notes about the test environment
+
+- The uplink Wi-Fi network's DHCP server did not answer any client, so the base unit used a
+  static WAN address on it, which worked.
+- The test phone ran an always-on VPN that routes 192.168.10/20/30/40/50.0/24. Router subnets in
+  those ranges were unreachable from it, which is why the defaults moved to 192.168.110/150.
+- The W5500 on COM5 did not answer on SPI. It needs a wiring or solder check before Ethernet can
+  be tested on hardware.
+
+## Files
+
+- `tests/hil.py`: the hardware test suite (11 groups). `tests/stall.py`: AP-reboot recovery test.
+  `tests/followup.py`: isolation checks.
+- `tests/logs/`: logs of the final runs.
+- `tests/review_findings.json`: the first review's confirmed findings.

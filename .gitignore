@@ -1,0 +1,14 @@
+# local tool settings
+.claude/
+
+# build output (release binaries are attached to GitHub releases; the web flasher copy lives in docs/flasher/)
+firmware/build/
+__pycache__/
+*.pyc
+
+# KiCad local/cache files
+*.kicad_prl
+*-backups/
+fp-info-cache
+_autosave-*
+*.lck

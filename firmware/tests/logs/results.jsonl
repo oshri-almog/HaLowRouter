@@ -1,0 +1,98 @@
+{"t": "23:24:34", "test": "validate rejects: two WANs", "result": "PASS", "detail": "400: Only one interface can be the WAN (uplink): Ethernet WAN, Wi-Fi client, or HaLow client/mesh point"}
+{"t": "23:24:34", "test": "validate rejects: LAN overlap", "result": "PASS", "detail": "400: HaLow LAN overlaps Wi-Fi AP LAN"}
+{"t": "23:24:34", "test": "validate rejects: bad netmask", "result": "PASS", "detail": "400: Wi-Fi AP LAN: invalid netmask"}
+{"t": "23:24:34", "test": "validate rejects: DHCP range outside subnet", "result": "PASS", "detail": "400: Wi-Fi AP LAN: DHCP range not inside the subnet"}
+{"t": "23:24:34", "test": "validate rejects: DHCP range includes router", "result": "PASS", "detail": "400: Wi-Fi AP LAN: DHCP range includes the router IP"}
+{"t": "23:24:34", "test": "validate rejects: DHCP start > end", "result": "PASS", "detail": "400: Wi-Fi AP LAN: DHCP start must be below the end address"}
+{"t": "23:24:34", "test": "validate rejects: router IP = network addr", "result": "PASS", "detail": "400: Wi-Fi AP LAN: router IP is network/broadcast address"}
+{"t": "23:24:34", "test": "validate rejects: invalid IP string", "result": "PASS", "detail": "400: invalid IPv4 address for ip: 300.1.1.1"}
+{"t": "23:24:34", "test": "validate rejects: short HaLow password", "result": "PASS", "detail": "400: HaLow password must be at least 8 characters (or empty for open)"}
+{"t": "23:24:34", "test": "validate rejects: short Wi-Fi AP password", "result": "PASS", "detail": "400: Wi-Fi AP password must be 8-63 characters (or empty for open)"}
+{"t": "23:24:34", "test": "validate rejects: Wi-Fi channel 14", "result": "PASS", "detail": "400: ap_channel must be a whole number between 1 and 13"}
+{"t": "23:24:34", "test": "validate rejects: HaLow bandwidth 3", "result": "PASS", "detail": "400: HaLow bandwidth must be 1, 2, 4 or 8 MHz"}
+{"t": "23:24:34", "test": "validate rejects: HaLow max stations 9", "result": "PASS", "detail": "400: max_stas must be a whole number between 1 and 8"}
+{"t": "23:24:34", "test": "validate rejects: HaLow DTIM 3", "result": "PASS", "detail": "400: dtim must be a whole number between 0 and 1"}
+{"t": "23:24:34", "test": "validate rejects: SPI 50 MHz", "result": "PASS", "detail": "400: spi_mhz must be a whole number between 1 and 40"}
+{"t": "23:24:34", "test": "validate rejects: empty hostname", "result": "PASS", "detail": "400: hostname required"}
+{"t": "23:24:34", "test": "validate rejects: empty HaLow SSID", "result": "PASS", "detail": "400: HaLow SSID / mesh ID required"}
+{"t": "23:24:34", "test": "validate rejects: empty Wi-Fi client SSID", "result": "PASS", "detail": "400: Wi-Fi client SSID required"}
+{"t": "23:24:34", "test": "validate rejects: port forward on port 80", "result": "PASS", "detail": "400: port forward: external port 80/tcp is used by the router itself (web UI, DNS, DHCP or mDNS)"}
+{"t": "23:24:34", "test": "validate rejects: port forward on udp 53", "result": "PASS", "detail": "400: port forward: external port 53/udp is used by the router itself (web UI, DNS, DHCP or mDNS)"}
+{"t": "23:24:34", "test": "validate rejects: duplicate port forward", "result": "PASS", "detail": "400: port forward: duplicate external port 81"}
+{"t": "23:24:34", "test": "validate rejects: 17 port forwards", "result": "PASS", "detail": "400: too many port forwards (max 16)"}
+{"t": "23:24:34", "test": "validate rejects: port 0", "result": "PASS", "detail": "400: port forward: ports must be 1-65535"}
+{"t": "23:24:34", "test": "validate rejects: port 70000 (no wrap-around)", "result": "PASS", "detail": "400: ext_port must be a whole number between 0 and 65535"}
+{"t": "23:24:34", "test": "validate rejects: ap_channel 257 (no wrap-around)", "result": "PASS", "detail": "400: ap_channel must be a whole number between 1 and 13"}
+{"t": "23:24:34", "test": "validate rejects: watchdog 65537 (no wrap-around)", "result": "PASS", "detail": "400: wan_watchdog_min must be a whole number between 0 and 1440"}
+{"t": "23:24:34", "test": "validate rejects: non-integer number", "result": "PASS", "detail": "400: dtim must be a whole number between 0 and 1"}
+{"t": "23:24:34", "test": "validate rejects: unknown mode string", "result": "PASS", "detail": "400: halow.mode: unknown value 'accesspoint'"}
+{"t": "23:24:34", "test": "validate rejects: IPv6 address", "result": "PASS", "detail": "400: invalid IPv4 address for ip: c0a8:401::"}
+{"t": "23:24:34", "test": "validate rejects: W5500 pin on HaLow SPI", "result": "PASS", "detail": "400: W5500 SCK pin 11 is reserved (HaLow 1,3,8-14, BOOT 0, USB 19/20, flash/PSRAM 26-37) or invalid"}
+{"t": "23:24:34", "test": "validate rejects: W5500 pin on BOOT", "result": "PASS", "detail": "400: W5500 CS pin 0 is reserved (HaLow 1,3,8-14, BOOT 0, USB 19/20, flash/PSRAM 26-37) or invalid"}
+{"t": "23:24:34", "test": "validate rejects: W5500 duplicate pins", "result": "PASS", "detail": "400: W5500 MISO and MOSI use the same GPIO"}
+{"t": "23:24:34", "test": "validate rejects: unknown HaLow region", "result": "PASS", "detail": "400: HaLow region 'XX' is not in the regulatory database"}
+{"t": "23:24:34", "test": "validate rejects: HaLow channel not in region", "result": "PASS", "detail": "400: HaLow channel 28 / 8 MHz does not exist in region EU"}
+{"t": "23:24:34", "test": "validate rejects: HaLow mesh peer bad MAC", "result": "PASS", "detail": "400: mesh peer 1: MAC must look like AA:BB:CC:DD:EE:FF (unicast)"}
+{"t": "23:24:34", "test": "validate rejects: DHCP pool > 100 addresses", "result": "PASS", "detail": "400: Wi-Fi AP LAN: DHCP pool can hold at most 100 addresses"}
+{"t": "23:24:34", "test": "validate rejects: DHCP pool outside router /24", "result": "PASS", "detail": "400: Wi-Fi AP LAN: DHCP pool must be in the same /24 as the router IP"}
+{"t": "23:24:34", "test": "validate rejects: lockout: no LAN and remote admin off", "result": "PASS", "detail": "400: No LAN interface (Ethernet LAN, Wi-Fi AP or HaLow AP/mesh gateway) and remote admin is off: the web UI would be unreachable"}
+{"t": "23:24:34", "test": "validate rejects: static WAN gateway outside subnet", "result": "PASS", "detail": "400: WAN: gateway must be another host in the WAN subnet"}
+{"t": "23:24:34", "test": "validate rejects: static WAN IP 0.0.0.0", "result": "PASS", "detail": "400: WAN: a valid static IP is required"}
+{"t": "23:24:34", "test": "validate rejects: port forward to router itself", "result": "PASS", "detail": "400: port forward: destination 192.168.4.1 is not a valid host (it is the router itself, a network/broadcast or reserved address)"}
+{"t": "23:24:34", "test": "validate rejects: port forward to non-LAN host", "result": "PASS", "detail": "400: port forward: destination 8.8.8.8 is not inside any LAN subnet"}
+{"t": "23:24:34", "test": "validate rejects: hostname with dot", "result": "PASS", "detail": "400: hostname may only contain letters, digits and '-'"}
+{"t": "23:24:34", "test": "validate rejects malformed JSON", "result": "PASS", "detail": ""}
+{"t": "23:24:34", "test": "rejected configs leave saved config untouched", "result": "PASS", "detail": ""}
+{"t": "23:24:34", "test": "OTA without CSRF header rejected", "result": "PASS", "detail": ""}
+{"t": "23:24:34", "test": "OTA with garbage image rejected, device keeps running", "result": "PASS", "detail": "500 {\"ok\":false,\"error\":\"update failed: not an ESP32 firmware image (bad magic byte)\"}; still running: True"}
+{"t": "23:24:34", "test": "OTA firmware upload REMOTE over HaLow", "result": "PASS", "detail": "HTTP 200; 2.08 MB in 20 s = 851 kbit/s incl. erase; rebooted, uptime 13 s"}
+{"t": "23:24:34", "test": "OTA firmware upload BASE over its own Wi-Fi AP", "result": "PASS", "detail": "HTTP 200; 2.08 MB in 57 s = 293 kbit/s incl. erase; rebooted, uptime 28 s"}
+{"t": "23:24:34", "test": "REMOTE reachable across HaLow with remote admin enabled", "result": "PASS", "detail": ""}
+{"t": "23:24:34", "test": "HaLow scan from STA finds BASE AP", "result": "PASS", "detail": "[('HaLowRouter', 0, 0, 'SAE')]"}
+{"t": "23:24:34", "test": "HaLow scan in AP mode refused immediately with a clear message", "result": "PASS", "detail": "{'results': [], 'error': 'HaLow scanning works in client (STA) or mesh-point mode only'}"}
+{"t": "23:24:34", "test": "HaLow channel 28 / 8 MHz: link, ping, throughput", "result": "PASS", "detail": "AP ch28/8MHz @916.0MHz; STA rssi 0 noise -87; ping loss 0% avg 191.556 ms; HTTP 57 kbit/s"}
+{"t": "23:24:34", "test": "HaLow channel 32 / 4 MHz: link, ping, throughput", "result": "PASS", "detail": "AP ch32/4MHz @918.0MHz; STA rssi 0 noise -91; ping loss 0% avg 79.819 ms; HTTP 874 kbit/s"}
+{"t": "23:24:34", "test": "HaLow channel 26 / 2 MHz: link, ping, throughput", "result": "PASS", "detail": "AP ch26/2MHz @915.0MHz; STA rssi 0 noise -97; ping loss 0% avg 77.182 ms; HTTP 862 kbit/s"}
+{"t": "23:24:34", "test": "HaLow channel 27 / 1 MHz: link, ping, throughput", "result": "PASS", "detail": "AP ch27/1MHz @915.5MHz; STA rssi 0 noise -102; ping loss 0% avg 87.180 ms; HTTP 440 kbit/s"}
+{"t": "23:24:34", "test": "HaLow channel 44 / 8 MHz: link, ping, throughput", "result": "PASS", "detail": "AP ch44/8MHz @924.0MHz; STA rssi 0 noise -86; ping loss 0% avg 86.339 ms; HTTP 937 kbit/s"}
+{"t": "23:24:34", "test": "HaLow open (no password) AP + STA", "result": "PASS", "detail": "connected open (STA did not crash); scan security ['OPEN']"}
+{"t": "23:24:34", "test": "HaLow STA with wrong password does not connect", "result": "PASS", "detail": "connected=False"}
+{"t": "23:24:34", "test": "HaLow AP beacon/DTIM/max-stations settings", "result": "PASS", "detail": "beacon 200 TU, DTIM 1, max_stas 1: ping loss 0% avg 107.826 ms"}
+{"t": "23:24:34", "test": "HaLow 802.11s mesh gateway + mesh point", "result": "PASS", "detail": "gw peers [('78:72:64:ED:DD:60', 0)]; point ip 192.168.150.100; ping loss 0% avg 20.531"}
+{"t": "23:24:34", "test": "mesh peer whitelist blocks a non-listed peer", "result": "PASS", "detail": "wan up=False peers=[]"}
+{"t": "23:24:34", "test": "mesh peer whitelist allows the listed peer", "result": "PASS", "detail": "whitelisted 78:72:64:ED:DD:C4: wan 192.168.150.100"}
+{"t": "23:24:34", "test": "Wi-Fi AP: hidden SSID, channel 11, TX power 8.5 dBm", "result": "PASS", "detail": "named entries 0, hidden on ch11 []"}
+{"t": "23:24:34", "test": "Wi-Fi AP: open network visible on ch 6 at default TX power", "result": "PASS", "detail": "[{'ssid': 'HaLowRouter-DD60', 'bssid': '2A:84:85:9D:DD:60', 'rssi': -28, 'channel': 6, 'open': True}]"}
+{"t": "23:24:34", "test": "Wi-Fi client uplink (DHCP) + AP on same radio", "result": "PASS", "detail": "wan wifi 192.168.4.101 gw 192.168.4.1 rssi -30; AP ch 6; phone ping loss 0%"}
+{"t": "23:24:34", "test": "Wi-Fi client uplink with static IP", "result": "PASS", "detail": "{'iface': 'wifi', 'up': True, 'proto': 'static', 'ip': '192.168.4.77', 'mask': '255.255.255.0', 'gw': '192.168.4.1', 'dns1': '192.168.4.1', 'dns2': '8.8.8.8', 'down_s': 0} loss 0%"}
+{"t": "23:24:34", "test": "UDP forward :5300 -> REMOTE mDNS (on Wi-Fi) answers through the relay", "result": "PASS", "detail": "answer (0, ['192.168.4.77']); counters {'listening': True, 'sessions': 1, 'conns': 0, 'pkts_in': 1, 'pkts_out': 1, 'pkts_back': 1, 'errors': 0}"}
+{"t": "23:24:34", "test": "Wi-Fi client wrong password -> WAN down -> watchdog reboot after 1 min", "result": "PASS", "detail": "uptime 47 s, reset software; log mentions disconnect reason: True"}
+{"t": "23:24:34", "test": "HaLow client uplink with static IP", "result": "PASS", "detail": "192.168.150.20 loss 0%"}
+{"t": "23:24:34", "test": "static HaLow WAN reports DOWN when the AP disappears", "result": "PASS", "detail": "static HaLow WAN with AP gone: up=False down_s=155"}
+{"t": "23:24:34", "test": "admin password change (old rejected, new accepted, reverted)", "result": "PASS", "detail": "old creds 401, new creds 200"}
+{"t": "23:24:34", "test": "hostname change (status + DNS name)", "result": "PASS", "detail": "status base-test, dns (0, ['192.168.4.1'])"}
+{"t": "23:24:34", "test": "config backup -> restore round trip", "result": "PASS", "detail": "restore round-trip identical"}
+{"t": "23:24:34", "test": "save with apply=0 does not change the running config", "result": "PASS", "detail": "saved, applies at next reboot; running tz unchanged: UTC0"}
+{"t": "23:24:34", "test": "reboot API", "result": "PASS", "detail": "boot time moved by 19 s, uptime now 18 s"}
+{"t": "23:24:34", "test": "serial console commands", "result": "PASS", "detail": "help/unknown/config(masked)/log/invalid set"}
+{"t": "23:24:34", "test": "factory reset API + re-provision over serial", "result": "PASS", "detail": "after reset: halow ap, eth wan; re-provisioned over serial"}
+{"t": "23:24:34", "test": "NTP time sync (needs internet)", "result": "PASS", "detail": "synced"}
+{"t": "23:24:34", "test": "100 status requests, 20 in parallel: server survives", "result": "PASS", "detail": "100/100 OK; heap 124479 -> 124987, min 91259"}
+{"t": "23:24:34", "test": "300 pings phone -> REMOTE across HaLow", "result": "PASS", "detail": "loss 0% avg 92.828 ms"}
+{"t": "23:24:34", "test": "2 min continuous API polling of REMOTE over HaLow", "result": "PASS", "detail": "897 ok, 0 errors; REMOTE heap 141103 min 129811, uptime 234 s"}
+{"t": "23:28:49", "test": "phone on REMOTE's AP got a lease from REMOTE (192.168.5.x)", "result": "PASS", "detail": "192.168.5.100"}
+{"t": "23:28:49", "test": "phone routes internet traffic via REMOTE's Wi-Fi (Android validated the chain)", "result": "PASS", "detail": "8.8.8.8 via 192.168.5.1 dev wlan0 table 1017 src 192.168.5.100 uid 2000 "}
+{"t": "23:28:49", "test": "REMOTE DNS proxy: router.lan -> 192.168.5.1", "result": "PASS", "detail": "(0, ['192.168.5.1'])"}
+{"t": "23:28:49", "test": "REMOTE DNS proxy resolves internet names via BASE (two proxies chained)", "result": "PASS", "detail": "(0, ['104.20.23.154'])"}
+{"t": "23:28:49", "test": "ping 8.8.8.8 from REMOTE's LAN (double NAT across HaLow)", "result": "PASS", "detail": "loss 0% avg 95.297 ms"}
+{"t": "23:28:49", "test": "HTTP GET http://www.google.com/ from REMOTE's LAN (TCP through two NATs)", "result": "PASS", "detail": "HTTP/1.0 200 OK  Content-Type: text/html; charset=ISO-8859-1"}
+{"t": "23:28:49", "test": "download a full web page from the internet on REMOTE's LAN (via HaLow)", "result": "PASS", "detail": "95069 bytes in 0.9 s = 815 kbit/s"}
+{"t": "23:28:49", "test": "REMOTE NTP synced through the HaLow link", "result": "PASS", "detail": "21:27:21 UTC"}
+{"t": "23:28:49", "test": "phone on REMOTE's AP got a lease from REMOTE (192.168.5.x)", "result": "PASS", "detail": "192.168.5.101"}
+{"t": "23:28:49", "test": "phone routes internet traffic via REMOTE's Wi-Fi (Android validated the chain)", "result": "PASS", "detail": "8.8.8.8 via 192.168.5.1 dev wlan0 table 1017 src 192.168.5.101 uid 2000 "}
+{"t": "23:28:49", "test": "REMOTE DNS proxy: router.lan -> 192.168.5.1", "result": "PASS", "detail": "(0, ['192.168.5.1'])"}
+{"t": "23:28:49", "test": "REMOTE DNS proxy resolves internet names via BASE (two proxies chained)", "result": "PASS", "detail": "(0, ['172.66.147.243'])"}
+{"t": "23:28:49", "test": "ping 8.8.8.8 from REMOTE's LAN (double NAT across HaLow)", "result": "PASS", "detail": "loss 0% avg 65.340 ms"}
+{"t": "23:28:49", "test": "HTTP GET http://www.google.com/ from REMOTE's LAN (TCP through two NATs)", "result": "PASS", "detail": "HTTP/1.0 200 OK  Content-Type: text/html; charset=ISO-8859-1"}
+{"t": "23:28:49", "test": "download a full web page from the internet on REMOTE's LAN (via HaLow)", "result": "PASS", "detail": "95129 bytes in 0.8 s = 942 kbit/s"}
+{"t": "23:28:49", "test": "REMOTE NTP synced through the HaLow link", "result": "PASS", "detail": "21:28:25 UTC"}

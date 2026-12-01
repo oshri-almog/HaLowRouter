@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HaLow Router</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--mut:#667085;--line:#e3e6eb;--acc:#0b6bcb;--acc2:#e8f1fb;--ok:#1a7f37;--bad:#c0362c;--warn:#b26b00;--side:#1e2633;--sidefg:#c9d1dc}
+@media (prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a1f28;--fg:#e4e8ee;--mut:#8b95a5;--line:#2a313d;--acc:#4c9be8;--acc2:#1d2a3a;--ok:#3fb950;--bad:#f0766a;--warn:#e0a443;--side:#0d1117;--sidefg:#aab4c2}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--side);color:#fff}
+header b{font-size:16px}header .host{color:var(--sidefg);font-size:13px}
+header .sp{flex:1}
+#menuBtn{display:none;background:none;border:0;color:#fff;font-size:22px;cursor:pointer}
+.wrap{display:flex;min-height:calc(100vh - 46px)}
+nav{width:200px;background:var(--side);padding:8px 0;flex-shrink:0}
+nav a{display:block;padding:9px 18px;color:var(--sidefg);text-decoration:none;border-left:3px solid transparent;cursor:pointer}
+nav a:hover{background:rgba(255,255,255,.05)}
+nav a.on{color:#fff;border-left-color:var(--acc);background:rgba(255,255,255,.07)}
+nav .grp{padding:12px 18px 4px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#7d8796}
+main{flex:1;padding:20px;max-width:1100px;min-width:0}
+h2{margin:0 0 14px;font-size:20px}
+h3{margin:0 0 10px;font-size:15px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 14px}
+.kv span:nth-child(odd){color:var(--mut)}
+.row{display:grid;grid-template-columns:220px 1fr;gap:10px;align-items:center;margin:8px 0}
+.row label{color:var(--mut)}
+.row .help{grid-column:2;font-size:12px;color:var(--mut);margin-top:-4px}
+input[type=text],input[type=password],input[type=number],select,textarea{width:100%;max-width:360px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
+input:focus,select:focus{outline:2px solid var(--acc);outline-offset:-1px}
+.btn{display:inline-block;padding:8px 14px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;font:inherit}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.dan{border-color:var(--bad);color:var(--bad)}
+.btn:disabled{opacity:.5;cursor:default}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+th{color:var(--mut);font-weight:600}
+.tw{overflow-x:auto}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:var(--acc2);color:var(--acc)}
+.up{color:var(--ok)}.down{color:var(--bad)}.warn{color:var(--warn)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--bad)}.dot.on{background:var(--ok)}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px;max-height:480px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-all}
+.toast{position:fixed;right:16px;bottom:16px;padding:12px 16px;border-radius:8px;background:var(--side);color:#fff;box-shadow:0 4px 18px rgba(0,0,0,.25);max-width:420px;z-index:9;display:none}
+.toast.err{background:var(--bad)}
+.savebar{position:sticky;bottom:0;background:var(--bg);padding:12px 0;border-top:1px solid var(--line);margin-top:8px}
+.presets .btn{margin:0 6px 6px 0}
+.mut{color:var(--mut)}
+.pwwrap{display:flex;gap:6px;max-width:360px}.pwwrap input{flex:1}
+.pwwrap button{padding:0 10px}
+.hide{display:none!important}
+@media (max-width:760px){
+ #menuBtn{display:block}
+ nav{position:fixed;top:46px;left:0;bottom:0;z-index:5;transform:translateX(-100%);transition:transform .2s}
+ nav.open{transform:none}
+ .row{grid-template-columns:1fr}.row .help{grid-column:1}
+ main{padding:14px}
+}
+</style>
+</head>
+<body>
+<header><button id="menuBtn" onclick="nav.classList.toggle('open')">&#9776;</button><b>HaLow Router</b><span class="host" id="hdrHost"></span><span class="sp"></span><span class="host" id="hdrFw"></span></header>
+<div class="wrap">
+<nav id="nav">
+ <div class="grp">Status</div>
+ <a data-p="status" class="on">Overview</a>
+ <a data-p="clients">Clients &amp; Leases</a>
+ <div class="grp">Network</div>
+ <a data-p="wizard">Quick Setup</a>
+ <a data-p="halow">Wi-Fi HaLow</a>
+ <a data-p="wifi">Wi-Fi 2.4 GHz</a>
+ <a data-p="eth">Ethernet</a>
+ <a data-p="wan">WAN / Uplink</a>
+ <a data-p="dhcp">DHCP &amp; DNS</a>
+ <a data-p="fw">Port Forwarding</a>
+ <div class="grp">System</div>
+ <a data-p="system">System</a>
+ <a data-p="maint">Backup &amp; Firmware</a>
+ <a data-p="tools">Diagnostics</a>
+ <a data-p="log">System Log</a>
+</nav>
+<main>
+
+<!-- ============ STATUS ============ -->
+<section id="p-status">
+ <h2>Overview</h2>
+ <div class="card hide" id="cfgWarn" style="border-color:var(--warn)"><b class="warn">Settings were repaired at boot.</b> <span id="cfgWarnTxt"></span> Review the pages and Save &amp; Apply.</div>
+ <div class="grid">
+  <div class="card"><h3>System</h3><div class="kv" id="stSys"></div></div>
+  <div class="card"><h3>WAN / Uplink</h3><div class="kv" id="stWan"></div></div>
+  <div class="card"><h3>Wi-Fi HaLow</h3><div class="kv" id="stHalow"></div></div>
+  <div class="card"><h3>Wi-Fi 2.4 GHz</h3><div class="kv" id="stWifi"></div></div>
+  <div class="card"><h3>Ethernet</h3><div class="kv" id="stEth"></div></div>
+  <div class="card"><h3>LAN segments</h3><div class="tw"><table id="stLans"></table></div></div>
+ </div>
+</section>
+
+<section id="p-clients" class="hide">
+ <h2>Clients &amp; Leases</h2>
+ <div class="card"><h3>Wi-Fi HaLow stations / mesh peers</h3><div class="tw"><table id="clHalow"></table></div></div>
+ <div class="card"><h3>Wi-Fi 2.4 GHz stations</h3><div class="tw"><table id="clWifi"></table></div></div>
+ <div class="card"><h3>DHCP leases handed out since boot</h3><div class="tw"><table id="clLeases"></table></div></div>
+</section>
+
+<!-- ============ WIZARD ============ -->
+<section id="p-wizard" class="hide">
+ <h2>Quick Setup</h2>
+ <div class="card">
+  <p>Pick a role for this unit. This only fills in the forms; review the other pages and press <b>Save &amp; Apply</b>.</p>
+  <div class="presets">
+   <button class="btn" onclick="preset('base')"><b>Base station</b><br><span class="mut">Ethernet uplink &rarr; HaLow AP + Wi-Fi AP</span></button>
+   <button class="btn" onclick="preset('remote')"><b>Remote / client</b><br><span class="mut">HaLow client uplink &rarr; Ethernet LAN + Wi-Fi AP</span></button>
+   <button class="btn" onclick="preset('wifiext')"><b>Wi-Fi uplink</b><br><span class="mut">2.4 GHz client uplink &rarr; HaLow AP + Ethernet LAN</span></button>
+   <button class="btn" onclick="preset('meshgw')"><b>Mesh gateway</b><br><span class="mut">Ethernet uplink &rarr; HaLow 802.11s mesh</span></button>
+   <button class="btn" onclick="preset('meshpt')"><b>Mesh point</b><br><span class="mut">HaLow mesh uplink &rarr; Ethernet LAN + Wi-Fi AP</span></button>
+  </div>
+  <p class="mut">For a point-to-point link: set one unit to <i>Base station</i> and the other to <i>Remote / client</i>, using the same HaLow SSID, password and region on both.</p>
+ </div>
+ <div class="card"><h3>Current role summary</h3><div id="wzSummary" class="kv"></div></div>
+</section>
+
+<!-- ============ HALOW ============ -->
+<section id="p-halow" class="hide">
+ <h2>Wi-Fi HaLow (802.11ah)</h2>
+ <div class="card">
+  <div class="row"><label>Mode</label><select data-k="halow.mode">
+   <option value="off">Disabled</option><option value="ap">Access point (LAN)</option><option value="sta">Client / station (WAN uplink)</option>
+   <option value="mesh_gw">Mesh gateway (LAN)</option><option value="mesh_point">Mesh point (WAN uplink)</option></select></div>
+  <div data-show="halow.mode!=off">
+   <div class="row"><label>Region</label><select data-k="halow.region" onchange="loadChannels(this.value)">
+    <option>US</option><option>EU</option><option>AU</option><option>CA</option><option>GB</option><option>IN</option><option>JP</option><option>KR</option><option>NZ</option></select>
+    <div class="help">Must match your country's sub-GHz rules and the other HaLow devices.</div></div>
+   <div class="row"><label id="hlSsidLbl">SSID</label><input type="text" maxlength="32" data-k="halow.ssid"></div>
+   <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="64" data-k="halow.pass"><button class="btn" onclick="pw(this)">show</button></div>
+    <div class="help">WPA3-SAE, at least 8 characters. Leave empty for an open network.</div></div>
+   <div data-show="halow.mode!=sta">
+    <div class="row"><label>Channel</label><select id="hlChan" onchange="chanPicked()"></select>
+     <div class="help">Channels and bandwidths come from the radio's regulatory database for the selected region.</div></div>
+    <div class="row"><label>Channel / bandwidth (raw)</label><div class="bar"><input type="number" style="width:90px" data-k="halow.channel"><select style="width:110px" data-k="halow.bw" data-num><option value="1">1 MHz</option><option value="2">2 MHz</option><option value="4">4 MHz</option><option value="8">8 MHz</option></select></div></div>
+   </div>
+   <div class="row"><label>Max TX power</label><select data-k="halow.tx_power_dbm" data-num>
+    <option value="0">Regulatory maximum</option><option value="27">27 dBm</option><option value="24">24 dBm</option><option value="20">20 dBm</option><option value="15">15 dBm</option><option value="10">10 dBm</option><option value="5">5 dBm</option><option value="1">1 dBm</option></select>
+    <div class="help">Lower it for short links: two units a few cm apart at full power saturate each other's receiver.</div></div>
+   <div data-show="halow.mode==ap">
+    <div class="row"><label>Max stations</label><input type="number" min="1" max="8" data-k="halow.max_stas"></div>
+    <div class="row"><label>Beacon interval (TU)</label><input type="number" min="0" data-k="halow.beacon_tu"><div class="help">0 = driver default. 1 TU = 1.024 ms.</div></div>
+    <div class="row"><label>DTIM period</label><select data-k="halow.dtim" data-num><option value="0">Default (1)</option><option value="1">1</option></select><div class="help">Larger DTIM periods caused heavy packet loss on this HaLow stack, so they are not offered.</div></div>
+   </div>
+   <div data-show="halow.mode~mesh">
+    <h3 style="margin-top:16px">Mesh peer whitelist (optional)</h3>
+    <div class="row"><label>Peer 1 MAC</label><input type="text" data-k="halow.mesh_peers.0" placeholder="AA:BB:CC:DD:EE:FF"></div>
+    <div class="row"><label>Peer 2 MAC</label><input type="text" data-k="halow.mesh_peers.1"></div>
+    <div class="row"><label>Peer 3 MAC</label><input type="text" data-k="halow.mesh_peers.2"></div>
+    <div class="row"><label>Peer 4 MAC</label><input type="text" data-k="halow.mesh_peers.3"></div>
+    <div class="help">Empty = any node with the same mesh ID / password / channel can join.</div>
+   </div>
+  </div>
+ </div>
+ <div class="card" data-show="halow.mode==ap|halow.mode==mesh_gw"><h3>HaLow LAN</h3><div data-lan="halow"></div></div>
+ <div class="card" data-show="halow.mode==sta|halow.mode==mesh_point"><p>This interface is the <b>WAN uplink</b>. Its IP settings are on the <a href="#" onclick="go('wan');return false">WAN / Uplink</a> page.</p></div>
+</section>
+
+<!-- ============ WIFI ============ -->
+<section id="p-wifi" class="hide">
+ <h2>Wi-Fi 2.4 GHz</h2>
+ <div class="card">
+  <div class="row"><label>Mode</label><select data-k="wifi.mode">
+   <option value="off">Disabled</option><option value="ap">Access point (LAN)</option><option value="sta">Client (WAN uplink)</option><option value="apsta">Access point + client uplink</option></select>
+   <div class="help">Keep the AP on as a management / rescue network unless you have another way in.</div></div>
+  <div class="row"><label>TX power</label><select data-k="wifi.tx_power_qdbm" data-num>
+   <option value="0">Default</option><option value="78">19.5 dBm</option><option value="68">17 dBm</option><option value="60">15 dBm</option><option value="52">13 dBm</option><option value="44">11 dBm</option><option value="34">8.5 dBm</option><option value="20">5 dBm</option><option value="8">2 dBm</option></select></div>
+ </div>
+ <div class="card" data-show="wifi.mode==ap|wifi.mode==apsta">
+  <h3>Access point</h3>
+  <div class="row"><label>SSID</label><input type="text" maxlength="32" data-k="wifi.ap_ssid"></div>
+  <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="63" data-k="wifi.ap_pass"><button class="btn" onclick="pw(this)">show</button></div><div class="help">WPA2, 8-63 characters. Empty = open.</div></div>
+  <div class="row"><label>Channel</label><select data-k="wifi.ap_channel" data-num></select><div class="help">In AP + client mode set this to your uplink network's channel: the radio is shared, and the router only searches for the uplink on this channel so the AP stays up.</div></div>
+  <div class="row"><label>Hidden SSID</label><input type="checkbox" data-k="wifi.ap_hidden"></div>
+  <div class="row"><label>Max clients</label><input type="number" min="1" max="10" data-k="wifi.ap_max_clients"></div>
+  <h3 style="margin-top:16px">Wi-Fi LAN</h3><div data-lan="wifi"></div>
+ </div>
+ <div class="card" data-show="wifi.mode==sta|wifi.mode==apsta">
+  <h3>Client uplink</h3>
+  <div class="row"><label>Network (SSID)</label><div class="bar"><input type="text" maxlength="32" data-k="wifi.sta_ssid" id="wifiStaSsid"><button class="btn" onclick="scanWifi()">Scan</button></div></div>
+  <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="64" data-k="wifi.sta_pass"><button class="btn" onclick="pw(this)">show</button></div></div>
+  <div class="tw"><table id="wifiScan"></table></div>
+ </div>
+</section>
+
+<!-- ============ ETH ============ -->
+<section id="p-eth" class="hide">
+ <h2>Ethernet (W5500)</h2>
+ <div class="card">
+  <div class="row"><label>Mode</label><select data-k="eth.mode">
+   <option value="off">Disabled</option><option value="wan">WAN uplink (to your router / modem)</option><option value="lan">LAN (serve devices, DHCP server)</option></select></div>
+  <div data-show="eth.mode==wan"><p class="mut">IP settings for the uplink are on the <a href="#" onclick="go('wan');return false">WAN / Uplink</a> page.</p></div>
+ </div>
+ <div class="card" data-show="eth.mode==lan"><h3>Ethernet LAN</h3><div data-lan="eth"></div></div>
+ <div class="card" data-show="eth.mode!=off">
+  <h3>Hardware (advanced)</h3>
+  <p class="mut">Defaults match the RC32 W5500 hat. Only change these if you wired the module differently.</p>
+  <div class="row"><label>CS / SCK / MOSI</label><div class="bar"><input type="number" style="width:80px" data-k="eth.pins.cs"><input type="number" style="width:80px" data-k="eth.pins.sck"><input type="number" style="width:80px" data-k="eth.pins.mosi"></div></div>
+  <div class="row"><label>MISO / RST / INT</label><div class="bar"><input type="number" style="width:80px" data-k="eth.pins.miso"><input type="number" style="width:80px" data-k="eth.pins.rst"><input type="number" style="width:80px" data-k="eth.pins.int"></div></div>
+  <div class="row"><label>SPI clock (MHz)</label><input type="number" min="1" max="40" data-k="eth.spi_mhz"><div class="help">Lower to 10-14 MHz if the link is unreliable.</div></div>
+ </div>
+</section>
+
+<!-- ============ WAN ============ -->
+<section id="p-wan" class="hide">
+ <h2>WAN / Uplink</h2>
+ <div class="card">
+  <div class="kv"><span>Uplink interface</span><span id="wanIfName"></span></div>
+  <p class="mut">The uplink is whichever interface is set to a client role: Ethernet <i>WAN</i>, HaLow <i>client</i> / <i>mesh point</i>, or Wi-Fi <i>client</i>. Only one can be active.</p>
+  <div data-show="#wan">
+   <div class="row"><label>Protocol</label><select data-k="wan.dhcp" data-bool><option value="true">DHCP client</option><option value="false">Static address</option></select></div>
+   <div data-show="wan.dhcp==false">
+    <div class="row"><label>IP address</label><input type="text" data-k="wan.ip" data-ip></div>
+    <div class="row"><label>Netmask</label><input type="text" data-k="wan.mask" data-ip></div>
+    <div class="row"><label>Gateway</label><input type="text" data-k="wan.gw" data-ip></div>
+    <div class="row"><label>DNS 1 / DNS 2</label><div class="bar"><input type="text" style="max-width:170px" data-k="wan.dns1" data-ip><input type="text" style="max-width:170px" data-k="wan.dns2" data-ip></div></div>
+   </div>
+  </div>
+ </div>
+ <div class="card">
+  <h3>Uplink watchdog</h3>
+  <div class="row"><label>Reboot if uplink down for</label><div class="bar"><input type="number" min="0" style="width:100px" data-k="sys.wan_watchdog_min"> minutes</div><div class="help">0 = disabled.</div></div>
+ </div>
+</section>
+
+<!-- ============ DHCP/DNS ============ -->
+<section id="p-dhcp" class="hide">
+ <h2>DHCP &amp; DNS</h2>
+ <div class="card">
+  <h3>DNS</h3>
+  <div class="row"><label>DNS proxy on LANs</label><input type="checkbox" data-k="sys.dns_proxy"><div class="help">LAN clients get the router as their DNS server. It answers <code>router.lan</code> / <code>&lt;hostname&gt;.lan</code> and forwards the rest upstream.</div></div>
+  <div class="row"><label>Upstream DNS override</label><div class="bar"><input type="text" style="max-width:170px" data-k="sys.dns1" data-ip placeholder="from WAN"><input type="text" style="max-width:170px" data-k="sys.dns2" data-ip placeholder="from WAN"></div><div class="help">0.0.0.0 = use the servers the uplink provides.</div></div>
+ </div>
+ <div class="card"><h3>LAN segments</h3><p class="mut">Each LAN-role interface is its own routed subnet with its own DHCP pool. Edit them on the interface pages:</p><div class="tw"><table id="dhcpLans"></table></div></div>
+</section>
+
+<!-- ============ PORT FORWARD ============ -->
+<section id="p-fw" class="hide">
+ <h2>Port Forwarding</h2>
+ <div class="card">
+  <p class="mut">Forward a TCP/UDP port on the router to a device on a LAN. The router relays the connection, so the LAN device sees the router's LAN address as the source. Port 80/tcp (web UI) and 53, 67, 5353/udp are reserved.</p>
+  <div class="tw"><table id="pfTable"></table></div>
+  <div class="bar" style="margin-top:10px"><button class="btn" onclick="pfAdd()">Add rule</button></div>
+ </div>
+ <div class="card">
+  <h3>Remote administration</h3>
+  <div class="row"><label>Allow web admin from WAN</label><input type="checkbox" data-k="sys.remote_admin"><div class="help">Off = the admin page only answers on LAN addresses.</div></div>
+ </div>
+</section>
+
+<!-- ============ SYSTEM ============ -->
+<section id="p-system" class="hide">
+ <h2>System</h2>
+ <div class="card">
+  <div class="row"><label>Hostname</label><input type="text" maxlength="31" data-k="sys.hostname"></div>
+  <div class="row"><label>mDNS (hostname.local)</label><input type="checkbox" data-k="sys.mdns"></div>
+  <div class="row"><label>NTP server</label><input type="text" data-k="sys.ntp"></div>
+  <div class="row"><label>Timezone (POSIX TZ)</label><input type="text" data-k="sys.tz"><div class="help">e.g. <code>UTC0</code>, <code>CET-1CEST,M3.5.0,M10.5.0/3</code>, <code>EST5EDT,M3.2.0,M11.1.0</code>, <code>IST-2IDT,M3.4.4/26,M10.5.0</code></div></div>
+ </div>
+ <div class="card">
+  <h3>Administrator</h3>
+  <div class="row"><label>Username</label><input type="text" maxlength="31" data-k="sys.admin_user"></div>
+  <div class="row"><label>New password</label><div class="pwwrap"><input type="password" maxlength="63" data-k="sys.admin_pass" placeholder="unchanged"><button class="btn" onclick="pw(this)">show</button></div></div>
+ </div>
+</section>
+
+<section id="p-maint" class="hide">
+ <h2>Backup &amp; Firmware</h2>
+ <div class="card">
+  <h3>Configuration</h3>
+  <div class="bar"><a class="btn" href="/api/config?export=1">Download backup</a>
+   <label class="btn">Restore backup&hellip;<input type="file" accept=".json" class="hide" onchange="restoreCfg(this)"></label></div>
+ </div>
+ <div class="card">
+  <h3>Firmware upgrade</h3>
+  <p class="mut">Upload a <code>HaLowRouter.ino.bin</code> built for HT-RC3268. Settings are kept.</p>
+  <div class="bar"><input type="file" id="fwFile" accept=".bin"><button class="btn pri" onclick="flash()">Flash</button><span id="fwProg"></span></div>
+ </div>
+ <div class="card">
+  <h3>Reboot / reset</h3>
+  <div class="bar"><button class="btn" onclick="act('/api/reboot','Reboot now?')">Reboot</button>
+   <button class="btn dan" onclick="act('/api/factory','Erase all settings and restore factory defaults?')">Factory reset</button></div>
+  <p class="mut">You can also hold the BOOT button for 6 seconds while running to factory reset.</p>
+ </div>
+</section>
+
+<section id="p-tools" class="hide">
+ <h2>Diagnostics</h2>
+ <div class="card">
+  <h3>Ping</h3>
+  <div class="bar"><input type="text" id="pingHost" value="8.8.8.8" style="max-width:220px"><button class="btn" onclick="doPing()">Ping</button><span id="pingRes" class="mut"></span></div>
+ </div>
+ <div class="card">
+  <h3>HaLow scan</h3>
+  <div class="bar"><button class="btn" onclick="scanHalow()">Scan</button><span class="mut">Takes up to a minute. Only works while HaLow is in client or mesh-point mode.</span></div>
+  <div class="tw"><table id="halowScan"></table></div>
+ </div>
+</section>
+
+<section id="p-log" class="hide">
+ <h2>System Log</h2>
+ <div class="card"><div class="bar" style="margin-bottom:10px"><button class="btn" onclick="loadLog()">Refresh</button><button class="btn" onclick="post('/api/log/clear').then(loadLog)">Clear</button></div><pre id="logBox"></pre></div>
+</section>
+
+<div class="savebar hide" id="saveBar"><div class="bar"><button class="btn pri" onclick="save()">Save &amp; Apply</button><button class="btn" onclick="loadCfg()">Discard changes</button><span class="mut" id="dirtyMsg">Unsaved changes. Applying restarts the router (~15 s).</span></div></div>
+</main>
+</div>
+<div class="toast" id="toast"></div>
+
+<template id="lanTpl">
+ <div class="row"><label>Router IP</label><input type="text" data-l="ip" data-ip></div>
+ <div class="row"><label>Netmask</label><input type="text" data-l="mask" data-ip></div>
+ <div class="row"><label>NAT to WAN</label><input type="checkbox" data-l="nat"><div class="help">Off = plain routing (your upstream router then needs a route back to this subnet).</div></div>
+ <div class="row"><label>DHCP server</label><input type="checkbox" data-l="dhcp"></div>
+ <div class="row"><label>DHCP pool</label><div class="bar"><input type="text" style="max-width:170px" data-l="dhcp_start" data-ip><span>&ndash;</span><input type="text" style="max-width:170px" data-l="dhcp_end" data-ip></div></div>
+ <div class="row"><label>Lease time (minutes)</label><input type="number" min="1" data-l="lease_min"></div>
+</template>
+
+<script>
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+let C=null,S=null,dirty=false,page='status',chans=[],timer=null;
+
+// ---------- helpers ----------
+function toast(m,err){const t=$('#toast');t.textContent=m;t.className='toast'+(err?' err':'');t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',err?7000:3500)}
+async function api(u,o={}){o.headers=Object.assign({'X-Requested-With':'fetch'},o.headers||{});const r=await fetch(u,o);const ct=r.headers.get('content-type')||'';const b=ct.includes('json')?await r.json():await r.text();if(!r.ok)throw new Error(b.error||b||r.statusText);return b}
+const post=(u,body)=>api(u,{method:'POST',headers:{'X-Requested-With':'fetch','Content-Type':'application/json'},body:body||''});
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function getP(o,p){return p.split('.').reduce((a,k)=>a==null?a:a[k],o)}
+function setP(o,p,v){const ks=p.split('.');let a=o;ks.slice(0,-1).forEach(k=>a=a[k]);a[ks.at(-1)]=v}
+function dur(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'}
+function bytes(n){return n>1048576?(n/1048576).toFixed(1)+' MB':(n/1024).toFixed(0)+' KB'}
+function kv(el,rows){$(el).innerHTML=rows.filter(r=>r).map(([k,v])=>`<span>${k}</span><span>${v}</span>`).join('')}
+function table(el,head,rows,empty){$(el).innerHTML=rows.length?'<tr>'+head.map(h=>`<th>${h}</th>`).join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(c=>`<td>${c}</td>`).join('')+'</tr>').join(''):`<tr><td class="mut">${empty||'none'}</td></tr>`}
+const yes=(b,t='up',f='down')=>`<span class="dot ${b?'on':''}"></span>${b?t:f}`;
+function pw(b){const i=b.previousElementSibling;i.type=i.type==='password'?'text':'password';b.textContent=i.type==='password'?'show':'hide'}
+const ifName={eth:'Ethernet',wifi:'Wi-Fi 2.4 GHz',halow:'Wi-Fi HaLow',none:'none'};
+function wanIf(c){if(c.eth.mode==='wan')return'eth';if(['sta','mesh_point'].includes(c.halow.mode))return'halow';if(['sta','apsta'].includes(c.wifi.mode))return'wifi';return'none'}
+function ipOk(s){return /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(s)}
+
+// ---------- navigation ----------
+function go(p){page=p;$$('nav a').forEach(a=>a.classList.toggle('on',a.dataset.p===p));$$('main>section').forEach(s=>s.classList.toggle('hide',s.id!=='p-'+p));$('#nav').classList.remove('open');
+ if(p==='status'||p==='clients')refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();location.hash=p}
+$$('nav a').forEach(a=>a.onclick=()=>go(a.dataset.p));
+
+// ---------- config binding ----------
+function buildLans(){$$('[data-lan]').forEach(d=>{if(d.children.length)return;d.appendChild($('#lanTpl').content.cloneNode(true));const L=d.dataset.lan+'.lan';d.querySelectorAll('[data-l]').forEach(i=>i.dataset.k=L+'.'+i.dataset.l)})}
+function fill(){$$('[data-k]').forEach(i=>{const v=getP(C,i.dataset.k);if(i.type==='checkbox')i.checked=!!v;else i.value=v??''});updateVis();$('#hdrHost').textContent=C.sys.hostname}
+function readField(i){const k=i.dataset.k;let v;if(i.type==='checkbox')v=i.checked;else if('bool' in i.dataset)v=i.value==='true';else if(i.type==='number'||'num' in i.dataset)v=Number(i.value);else if(i.closest('.pwwrap'))v=i.value;else v=i.value.trim();setP(C,k,v)}
+document.addEventListener('change',e=>{const i=e.target;if(!i.dataset||!i.dataset.k||!C)return;readField(i);markDirty();updateVis();if(i.dataset.k==='halow.channel'||i.dataset.k==='halow.bw')syncChanSel()});
+document.addEventListener('input',e=>{const i=e.target;if(i.dataset&&i.dataset.k&&C&&i.type!=='checkbox'&&i.tagName!=='SELECT'){readField(i);markDirty()}});
+function markDirty(){dirty=true;$('#saveBar').classList.remove('hide')}
+function cond(c){return c.split('|').some(t=>{if(t==='#wan')return wanIf(C)!=='none';let m;if(m=t.match(/^(.+?)(==|!=|~)(.*)$/)){const v=String(getP(C,m[1]));return m[2]==='=='?v===m[3]:m[2]==='!='?v!==m[3]:v.includes(m[3])}return false})}
+function updateVis(){$$('[data-show]').forEach(e=>e.classList.toggle('hide',!cond(e.dataset.show)));$('#hlSsidLbl').textContent=C.halow.mode.startsWith('mesh')?'Mesh ID':'SSID';const w=wanIf(C);$('#wanIfName').innerHTML=w==='none'?'<span class="warn">none configured</span>':'<b>'+ifName[w]+'</b>'}
+async function loadCfg(){C=await api('/api/config');buildLans();fill();dirty=false;$('#saveBar').classList.add('hide');if(page==='fw')renderPf();if(page==='dhcp')renderDhcp();if(page==='wizard')renderWizard()}
+function validate(){const bad=$$('[data-ip]').filter(i=>!i.closest('.hide')&&i.value&&!ipOk(i.value));if(bad.length){bad[0].focus();throw new Error('Invalid IP address: '+bad[0].value)}
+ const wans=[C.eth.mode==='wan',['sta','mesh_point'].includes(C.halow.mode),['sta','apsta'].includes(C.wifi.mode)].filter(x=>x).length;if(wans>1)throw new Error('Only one interface can be the WAN uplink.')}
+async function save(){try{validate();const r=await post('/api/config',JSON.stringify(C));toast('Saved. '+(r.reboot?'Rebooting to apply...':''));dirty=false;$('#saveBar').classList.add('hide');if(r.reboot)waitReboot()}catch(e){toast(e.message,true)}}
+function waitReboot(){let n=0;const t=setInterval(async()=>{n++;try{await api('/api/status');clearInterval(t);toast('Router is back online.');loadCfg();refresh()}catch(e){if(n>40){clearInterval(t);toast('Router did not come back at this address. If you changed its IP, connect to the new one.',true)}}},2500)}
+window.onbeforeunload=()=>dirty?'Unsaved changes':undefined;
+
+// ---------- channels ----------
+async function loadChannels(rg){if(!C)return;rg=rg||C.halow.region;try{const r=await api('/api/channels?region='+encodeURIComponent(rg));chans=r.channels||[]}catch(e){chans=[]}
+ const s=$('#hlChan');s.innerHTML='<option value="">— select —</option>'+[1,2,4,8].map(bw=>{const l=chans.filter(c=>c.bw===bw);return l.length?`<optgroup label="${bw} MHz">`+l.map(c=>`<option value="${c.ch}/${c.bw}">ch ${c.ch} — ${(c.freq_khz/1000).toFixed(1)} MHz, ${c.bw} MHz, ${c.eirp} dBm</option>`).join('')+'</optgroup>':''}).join('');syncChanSel()}
+function syncChanSel(){const v=C.halow.channel+'/'+C.halow.bw;const s=$('#hlChan');s.value=[...s.options].some(o=>o.value===v)?v:''}
+function chanPicked(){const v=$('#hlChan').value;if(!v)return;const[ch,bw]=v.split('/').map(Number);C.halow.channel=ch;C.halow.bw=bw;fill();markDirty()}
+(function(){const s=$('[data-k="wifi.ap_channel"]');for(let i=1;i<=13;i++)s.add(new Option(i,i))})();
+
+// ---------- presets ----------
+function preset(k){const h=C.halow,w=C.wifi,e=C.eth;
+ if(k==='base'){e.mode='wan';h.mode='ap';w.mode='ap'}
+ if(k==='remote'){e.mode='lan';h.mode='sta';w.mode='ap';e.lan.ip='192.168.120.1';e.lan.dhcp_start='192.168.120.100';e.lan.dhcp_end='192.168.120.199';w.lan.ip='192.168.105.1';w.lan.dhcp_start='192.168.105.100';w.lan.dhcp_end='192.168.105.150'}
+ if(k==='wifiext'){e.mode='lan';h.mode='ap';w.mode='apsta'}
+ if(k==='meshgw'){e.mode='wan';h.mode='mesh_gw';w.mode='ap'}
+ if(k==='meshpt'){e.mode='lan';h.mode='mesh_point';w.mode='ap';e.lan.ip='192.168.120.1';e.lan.dhcp_start='192.168.120.100';e.lan.dhcp_end='192.168.120.199';w.lan.ip='192.168.105.1';w.lan.dhcp_start='192.168.105.100';w.lan.dhcp_end='192.168.105.150'}
+ C.wan.dhcp=true;fill();markDirty();renderWizard();toast('Preset applied to the forms. Review, then Save & Apply.')}
+function renderWizard(){if(!C)return;const w=wanIf(C);const lans=[];if(C.eth.mode==='lan')lans.push('Ethernet '+C.eth.lan.ip);if(['ap','apsta'].includes(C.wifi.mode))lans.push('Wi-Fi "'+esc(C.wifi.ap_ssid)+'" '+C.wifi.lan.ip);if(['ap','mesh_gw'].includes(C.halow.mode))lans.push('HaLow "'+esc(C.halow.ssid)+'" '+C.halow.lan.ip);
+ kv('#wzSummary',[['Uplink (WAN)',ifName[w]],['HaLow',C.halow.mode+' — '+esc(C.halow.ssid)+' ('+C.halow.region+')'],['LAN segments',lans.join('<br>')||'none']])}
+
+// ---------- DHCP table ----------
+function renderDhcp(){if(!C)return;const r=[];if(C.eth.mode==='lan')r.push(['eth',C.eth.lan]);if(['ap','apsta'].includes(C.wifi.mode))r.push(['wifi',C.wifi.lan]);if(['ap','mesh_gw'].includes(C.halow.mode))r.push(['halow',C.halow.lan]);
+ table('#dhcpLans',['Interface','Router IP','Netmask','DHCP pool','Lease','NAT'],r.map(([i,l])=>[`<a href="#" onclick="go('${i}');return false">${ifName[i]}</a>`,l.ip,l.mask,l.dhcp?l.dhcp_start+' – '+l.dhcp_end:'off',l.lease_min+' min',l.nat?'yes':'no']),'No LAN-role interfaces')}
+
+// ---------- port forwards ----------
+function renderPf(){if(!C)return;const pf=C.port_forwards;
+ $('#pfTable').innerHTML=pf.length?'<tr><th>On</th><th>Name</th><th>Proto</th><th>WAN port</th><th>LAN IP</th><th>LAN port</th><th>State</th><th></th></tr>'+pf.map((p,i)=>`<tr><td><input type="checkbox" data-k="port_forwards.${i}.enabled" ${p.enabled?'checked':''}></td><td><input type="text" style="width:110px" data-k="port_forwards.${i}.name" value="${esc(p.name)}"></td><td><select data-k="port_forwards.${i}.proto"><option ${p.proto==='tcp'?'selected':''}>tcp</option><option ${p.proto==='udp'?'selected':''}>udp</option></select></td><td><input type="number" style="width:90px" min="1" max="65535" data-k="port_forwards.${i}.ext_port" value="${p.ext_port}"></td><td><input type="text" style="width:140px" data-ip data-k="port_forwards.${i}.ip" value="${p.ip}"></td><td><input type="number" style="width:90px" min="1" max="65535" data-k="port_forwards.${i}.port" value="${p.port}"></td><td>${pfState(i)}</td><td><button class="btn dan" onclick="pfDel(${i})">&times;</button></td></tr>`).join(''):'<tr><td class="mut">No rules</td></tr>'}
+function pfState(i){const st=S&&S.port_forwards&&S.port_forwards[i];if(!st||dirty)return'<span class="mut">—</span>';return st.listening?yes(true,'active'+(st.sessions?' ('+st.sessions+')':'')):yes(false,'','not listening')}
+function pfAdd(){if(C.port_forwards.length>=16)return toast('Max 16 rules',true);C.port_forwards.push({enabled:true,name:'',proto:'tcp',ext_port:8080,ip:'192.168.150.100',port:80});renderPf();markDirty()}
+function pfDel(i){C.port_forwards.splice(i,1);renderPf();markDirty()}
+
+// ---------- status ----------
+async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=S.sys;$('#hdrFw').textContent='fw '+s.fw;
+ $('#cfgWarn').classList.toggle('hide',!s.config_warning);$('#cfgWarnTxt').textContent=s.config_warning||'';
+ kv('#stSys',[['Hostname',esc(s.hostname)],['Uptime',dur(s.uptime)],['Local time',s.time?new Date(s.time*1000).toLocaleString():'<span class="mut">not synced</span>'],['Free heap',bytes(s.heap_free)+' (min '+bytes(s.heap_min)+')'],['Free PSRAM',bytes(s.psram_free)],['Chip temp',s.temp_c.toFixed(1)+' °C'],['Last reset',s.reset_reason]]);
+ const w=S.wan;kv('#stWan',[['Interface',ifName[w.iface]],['Status',w.iface==='none'?'<span class="mut">no uplink configured</span>':yes(w.up,'connected','down'+(w.down_s?' for '+dur(w.down_s):''))],['Protocol',w.proto],['Address',w.ip+' / '+w.mask],['Gateway',w.gw],['DNS',w.dns1+', '+w.dns2]]);
+ const h=S.halow;kv('#stHalow',[['Mode','<span class="pill">'+h.mode+'</span>'],h.started&&['Status',yes(h.connected,h.mode==='ap'?'running':'connected','not connected')],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)]]);
+ const f=S.wifi;kv('#stWifi',[['Mode','<span class="pill">'+f.mode+'</span>'],f.ap_ssid&&['AP SSID',esc(f.ap_ssid)],f.ap_ip&&['AP address',f.ap_ip+' (ch '+f.ap_channel+')'],f.clients&&['AP clients',f.clients.length],f.sta_ssid&&['Uplink',esc(f.sta_ssid)+' — '+yes(f.sta_connected,'connected','not connected')],f.sta_rssi!=null&&['Uplink signal',f.sta_rssi+' dBm, ch '+f.sta_channel]]);
+ const e=S.eth;kv('#stEth',[['Mode','<span class="pill">'+e.mode+'</span>'],e.mode!=='off'&&['W5500',e.present?'detected':'<span class="down">not detected</span>'],e.present&&['Link',yes(e.link,e.speed+' Mbps '+(e.full_duplex?'full':'half')+' duplex')],e.present&&['IP',e.ip],e.mac&&['MAC',e.mac]]);
+ table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
+ table('#clHalow',h.peers?['Peer MAC','RSSI','RX bytes','TX ok/fail']:['MAC','State','AID','RSSI','Noise'],h.peers?h.peers.map(p=>[p.mac,p.rssi+' dBm',bytes(p.rx_bytes),p.tx_ok+' / '+p.tx_fail]):(h.clients||[]).map(c=>[c.mac,c.state,c.aid,c.rssi!=null?c.rssi+' dBm':'—',c.noise!=null?c.noise+' dBm':'—']));
+ table('#clWifi',['MAC','RSSI'],(f.clients||[]).map(c=>[c.mac,c.rssi+' dBm']));
+ table('#clLeases',['Interface','MAC','IP','Last DHCP'],S.leases.map(l=>[ifName[l.iface],l.mac,l.ip,dur(l.age_s)+' ago']),'No leases yet')}
+
+// ---------- tools ----------
+async function scanHalow(){table('#halowScan',[],[],'Scanning...');try{const r=await api('/api/scan/halow');if(r.error)throw new Error(r.error);table('#halowScan',['SSID','BSSID','Ch','RSSI','Noise','Security',''],r.results.map(n=>[esc(n.ssid),n.bssid,n.channel||'—',n.rssi+' dBm',n.noise+' dBm',n.security,`<button class="btn" data-s="${esc(n.ssid)}" onclick="useHalow(this.dataset.s)">Use</button>`]),'No networks found')}catch(e){table('#halowScan',[],[],esc(e.message))}}
+function useHalow(s){C.halow.ssid=s;C.halow.mode='sta';fill();markDirty();go('halow');toast('HaLow set to client of "'+s+'". Enter the password, then Save.')}
+async function scanWifi(){table('#wifiScan',[],[],'Scanning...');try{const r=await api('/api/scan/wifi');if(r.error)throw new Error(r.error);table('#wifiScan',['SSID','Ch','RSSI','Security',''],r.results.sort((a,b)=>b.rssi-a.rssi).map(n=>[esc(n.ssid),n.channel,n.rssi+' dBm',n.open?'open':'secured',`<button class="btn" onclick="C.wifi.sta_ssid=this.dataset.s;fill();markDirty()" data-s="${esc(n.ssid)}">Use</button>`]),'No networks found')}catch(e){table('#wifiScan',[],[],esc(e.message))}}
+async function doPing(){const r=$('#pingRes');r.textContent='pinging...';try{const p=await api('/api/ping?count=4&host='+encodeURIComponent($('#pingHost').value));r.innerHTML=`${p.ip}: ${p.recv}/${p.sent} replies`+(p.recv?`, min/avg/max ${p.min}/${p.avg}/${p.max} ms`:'')}catch(e){r.textContent=e.message}}
+async function loadLog(){const b=$('#logBox');b.textContent=await api('/api/log');b.scrollTop=b.scrollHeight}
+async function act(u,q){if(!confirm(q))return;try{await post(u);toast('Done, restarting...');waitReboot()}catch(e){toast(e.message,true)}}
+async function restoreCfg(inp){const f=inp.files[0];if(!f)return;try{const t=await f.text();JSON.parse(t);if(!confirm('Restore this configuration and reboot?'))return;const r=await post('/api/config',t);toast('Restored, rebooting...');waitReboot()}catch(e){toast(e.message,true)}inp.value=''}
+function flash(){const f=$('#fwFile').files[0];if(!f)return toast('Choose a .bin file first',true);if(!confirm('Flash '+f.name+' ('+bytes(f.size)+')?'))return;
+ const fd=new FormData();fd.append('firmware',f,f.name);const x=new XMLHttpRequest();x.open('POST','/api/ota?size='+f.size);x.setRequestHeader('X-Requested-With','fetch');
+ x.upload.onprogress=e=>$('#fwProg').textContent=Math.round(e.loaded*100/e.total)+'%';
+ x.onload=()=>{let r={};try{r=JSON.parse(x.responseText)}catch(e){}if(x.status===200&&r.ok){$('#fwProg').textContent='done';toast('Firmware updated, rebooting...');waitReboot()}else toast('Update failed: '+(r.error||x.status),true)};
+ x.onerror=()=>toast('Upload failed',true);x.send(fd)}
+
+// ---------- boot ----------
+loadCfg().then(()=>{const h=location.hash.slice(1);go(h&&$('#p-'+h)?h:'status')}).catch(e=>toast(e.message,true));
+setInterval(()=>{if((page==='status'||page==='clients')&&!document.hidden)refresh()},4000);
+</script>
+</body>
+</html>

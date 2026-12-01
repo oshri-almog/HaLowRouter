@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "RC32_W5500_Hat")(type "KiCad")(uri "${KIPRJMOD}/RC32_W5500_Hat.pretty")(options "")(descr "RC32 hat parts"))
+)

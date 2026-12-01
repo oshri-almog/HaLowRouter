@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HaLowRouter Web Flasher</title>
+<meta name="description" content="Flash the HaLowRouter firmware onto a Heltec RC32 (HT-RC3268) from your browser.">
+<script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
+<style>
+:root{--bg:#f3f5f8;--card:#fff;--fg:#1d2430;--mut:#5f6b7c;--line:#dde2e9;--acc:#1f6feb;--side:#1d2430;--warn:#9a6700;--warnbg:#fff8e1}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#12161d;--card:#1a1f28;--fg:#e4e8ee;--mut:#8b95a5;--line:#2a313d;--acc:#4c9be8;--side:#0d1117;--warn:#e0a443;--warnbg:#2a2210}}
+:root[data-theme="dark"]{--bg:#12161d;--card:#1a1f28;--fg:#e4e8ee;--mut:#8b95a5;--line:#2a313d;--acc:#4c9be8;--side:#0d1117;--warn:#e0a443;--warnbg:#2a2210}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{background:var(--side);color:#fff;padding:14px 16px}
+header .in{max-width:980px;margin:0 auto;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header b{font-size:17px}header a{color:#aab4c2;text-decoration:none;margin-left:auto}header a:hover{color:#fff}
+main{max-width:980px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:26px;margin:0 0 6px}h2{font-size:19px;margin:0 0 12px}
+p.lead{color:var(--mut);margin:0 0 22px;max-width:720px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px;margin-bottom:18px}
+.flash{display:flex;gap:24px;flex-wrap:wrap;align-items:flex-start}
+.flash .btnwrap{min-width:220px}
+.flash ol{margin:0;padding-left:20px;flex:1;min-width:260px}
+.flash li{margin-bottom:6px}
+esp-web-install-button button[slot=activate]{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:12px 22px;font:600 15px system-ui,sans-serif;cursor:pointer}
+esp-web-install-button button[slot=activate]:hover{filter:brightness(1.1)}
+.note{background:var(--warnbg);color:var(--fg);border-left:4px solid var(--warn);padding:10px 14px;border-radius:6px;margin-top:14px;font-size:14px}
+.mut{color:var(--mut);font-size:14px}
+code{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:1px 5px;font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+td,th{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.tw{overflow-x:auto}
+.gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+.gal a{display:block;color:var(--fg);text-decoration:none;font-size:13px}
+.gal img{width:100%;height:170px;object-fit:cover;object-position:top left;border:1px solid var(--line);border-radius:8px;display:block;margin-bottom:5px}
+.gal a:hover img{border-color:var(--acc)}
+a{color:var(--acc)}
+</style>
+</head>
+<body>
+<header><div class="in"><b>HaLowRouter</b><span style="color:#aab4c2">firmware for the Heltec RC32 + W5500 hat</span><a href="https://github.com/oshri-almog/HaLowRouter">GitHub &rarr;</a></div></header>
+<main>
+<h1>Web flasher</h1>
+<p class="lead">Install HaLowRouter on a Heltec RC32 (HT-RC3268: ESP32-S3R8 + MM6108 Wi-Fi HaLow) straight from this page. No toolchain needed. It needs a desktop browser with Web Serial: Chrome, Edge or Opera.</p>
+
+<div class="card">
+ <h2>Install firmware <span class="mut" id="ver"></span></h2>
+ <div class="flash">
+  <div class="btnwrap">
+   <esp-web-install-button manifest="flasher/manifest.json">
+    <button slot="activate">Connect &amp; install</button>
+    <span slot="unsupported">Your browser can't talk to serial ports. Open this page in desktop Chrome or Edge.</span>
+    <span slot="not-allowed">Serial access needs HTTPS. Open the github.io address of this page.</span>
+   </esp-web-install-button>
+  </div>
+  <ol>
+   <li>Connect the RC32 to this computer with a USB-C data cable.</li>
+   <li>Click <b>Connect &amp; install</b> and pick the board's serial port.</li>
+   <li>First install: tick <b>Erase device</b>. Updating a unit that already runs HaLowRouter: leave it unticked to keep your settings.</li>
+   <li>Wait about a minute until it reports success. The board restarts on its own.</li>
+  </ol>
+ </div>
+ <div class="note">If the port doesn't appear or connecting times out, put the board in download mode: hold <b>BOOT</b>, tap <b>RST</b>, release <b>BOOT</b>, then try again. Press <b>RST</b> once after flashing in that case.</div>
+</div>
+
+<div class="card">
+ <h2>After flashing</h2>
+ <ol>
+  <li>Join the Wi-Fi network <code>HaLowRouter-XXXX</code> (password <code>halowsetup</code>). XXXX is the end of the board's MAC address.</li>
+  <li>Open <a href="http://192.168.4.1/">http://192.168.4.1/</a> and log in as <code>admin</code> / <code>admin</code>.</li>
+  <li>Open <b>Quick Setup</b> and pick a role: <i>Base station</i> on the unit with internet, <i>Remote / client</i> on the far unit. Use the same HaLow SSID, password and region on both.</li>
+  <li>Change the admin password on the <b>System</b> page.</li>
+ </ol>
+ <p class="mut">The full guide, including the W5500 Ethernet hat and two-unit setups, is in the <a href="https://github.com/oshri-almog/HaLowRouter/blob/main/docs/SETUP.md">setup guide</a>.</p>
+</div>
+
+<div class="card">
+ <h2>What gets written</h2>
+ <div class="tw"><table>
+  <tr><th>Offset</th><th>File</th><th>Purpose</th></tr>
+  <tr><td><code>0x0</code></td><td>bootloader.bin</td><td>ESP32-S3 second-stage bootloader</td></tr>
+  <tr><td><code>0x8000</code></td><td>partitions.bin</td><td>8 MB partition table (two 3.2 MB OTA slots)</td></tr>
+  <tr><td><code>0xe000</code></td><td>boot_app0.bin</td><td>Selects the first app slot</td></tr>
+  <tr><td><code>0x10000</code></td><td>firmware.bin</td><td>HaLowRouter application</td></tr>
+ </table></div>
+ <p class="mut">Settings live in the NVS partition at <code>0x9000</code>, which is only cleared when you choose Erase. The same files, plus a single merged image for <code>esptool</code>, are attached to each <a href="https://github.com/oshri-almog/HaLowRouter/releases">GitHub release</a>.</p>
+</div>
+
+<div class="card">
+ <h2>Web UI</h2>
+ <div class="gal">
+  <a href="screenshots/01-overview.png"><img src="screenshots/01-overview.png" alt="Overview page" loading="lazy">Overview</a>
+  <a href="screenshots/02-clients.png"><img src="screenshots/02-clients.png" alt="Clients and leases page" loading="lazy">Clients &amp; Leases</a>
+  <a href="screenshots/03-quick-setup.png"><img src="screenshots/03-quick-setup.png" alt="Quick Setup page" loading="lazy">Quick Setup</a>
+  <a href="screenshots/04-halow.png"><img src="screenshots/04-halow.png" alt="Wi-Fi HaLow page" loading="lazy">Wi-Fi HaLow</a>
+  <a href="screenshots/05-wifi.png"><img src="screenshots/05-wifi.png" alt="Wi-Fi 2.4 GHz page" loading="lazy">Wi-Fi 2.4 GHz</a>
+  <a href="screenshots/06-ethernet.png"><img src="screenshots/06-ethernet.png" alt="Ethernet page" loading="lazy">Ethernet</a>
+  <a href="screenshots/07-wan.png"><img src="screenshots/07-wan.png" alt="WAN / Uplink page" loading="lazy">WAN / Uplink</a>
+  <a href="screenshots/08-dhcp-dns.png"><img src="screenshots/08-dhcp-dns.png" alt="DHCP and DNS page" loading="lazy">DHCP &amp; DNS</a>
+  <a href="screenshots/09-port-forwarding.png"><img src="screenshots/09-port-forwarding.png" alt="Port Forwarding page" loading="lazy">Port Forwarding</a>
+  <a href="screenshots/10-system.png"><img src="screenshots/10-system.png" alt="System page" loading="lazy">System</a>
+  <a href="screenshots/11-backup-firmware.png"><img src="screenshots/11-backup-firmware.png" alt="Backup and Firmware page" loading="lazy">Backup &amp; Firmware</a>
+  <a href="screenshots/12-diagnostics.png"><img src="screenshots/12-diagnostics.png" alt="Diagnostics page" loading="lazy">Diagnostics</a>
+  <a href="screenshots/13-log.png"><img src="screenshots/13-log.png" alt="System Log page" loading="lazy">System Log</a>
+  <a href="screenshots/01-overview-dark.png"><img src="screenshots/01-overview-dark.png" alt="Overview page in dark mode" loading="lazy">Overview (dark mode)</a>
+ </div>
+</div>
+</main>
+<script>
+fetch('flasher/manifest.json').then(r=>r.json()).then(m=>{document.getElementById('ver').textContent='v'+m.version}).catch(()=>{});
+</script>
+</body>
+</html>

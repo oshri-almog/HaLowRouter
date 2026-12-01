@@ -1,0 +1,7 @@
+cycle 1: traffic to REMOTE back after 26 s; REMOTE uptime 53 s, watchdog restarts in log: 0
+cycle 2: traffic to REMOTE back after 44 s; REMOTE uptime 103 s, watchdog restarts in log: 0
+cycle 3: traffic to REMOTE back after 44 s; REMOTE uptime 153 s, watchdog restarts in log: 0
+cycle 4: traffic to REMOTE back after 45 s; REMOTE uptime 204 s, watchdog restarts in log: 0
+cycle 5: traffic to REMOTE back after 44 s; REMOTE uptime 254 s, watchdog restarts in log: 0
+cycle 6: traffic to REMOTE back after 45 s; REMOTE uptime 305 s, watchdog restarts in log: 0
+6/6 cycles recovered

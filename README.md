@@ -1,0 +1,111 @@
+# HaLowRouter
+
+Router firmware with a full web UI for the **Heltec RC32 (HT-RC3268: ESP32-S3R8 + Morse Micro MM6108
+Wi-Fi HaLow)**, plus an open-hardware **W5500 Ethernet hat** for it.
+
+Two RC32s make a long-range (sub-GHz, 802.11ah) IP link: plug one into your internet router, put the
+other wherever you need a network, and devices there get DHCP, DNS and internet through the HaLow
+link. Each unit routes between three interfaces (Wi-Fi HaLow, 2.4 GHz Wi-Fi and Ethernet), and you
+choose the role of each one in the browser.
+
+**[Web flasher](https://oshri-almog.github.io/HaLowRouter/)** · **[Setup guide](docs/SETUP.md)** ·
+**[Releases](https://github.com/oshri-almog/HaLowRouter/releases)** · **[Hardware](hardware/README.md)** ·
+**[Firmware details](firmware/README.md)** · **[Test report](firmware/tests/TEST_REPORT.md)**
+
+![Overview page](docs/screenshots/01-overview.png)
+
+## Features
+
+- **Any interface can be the uplink (WAN):** Ethernet, 2.4 GHz Wi-Fi client, HaLow client or HaLow
+  mesh point; DHCP or static.
+- **Every other interface is a routed LAN** with its own subnet, DHCP server and NAT (NAPT).
+- **Wi-Fi HaLow:** access point, client, 802.11s mesh gateway or mesh point; 9 regions; a channel picker
+  driven by the radio's regulatory database; 1/2/4/8 MHz; WPA3-SAE or open; TX power limit; mesh peer
+  whitelist; scan.
+- **2.4 GHz Wi-Fi:** AP, client uplink with scan, or both at once.
+- **Ethernet (W5500 on SPI3):** WAN or LAN, with configurable pins.
+- **Router services:** port forwarding (16 TCP/UDP rules), DNS proxy with local names (`router.lan`),
+  mDNS, NTP, uplink watchdog, HaLow link watchdog.
+- **Admin:** Basic auth, CSRF and DNS-rebinding protection, remote admin off by default, OTA firmware
+  update, config backup/restore, factory reset (web, button or serial), system log, ping, serial console.
+- **Quick Setup presets:** base station, remote/client, Wi-Fi uplink, mesh gateway, mesh point.
+
+## Quick start
+
+1. Open the **[web flasher](https://oshri-almog.github.io/HaLowRouter/)** in desktop Chrome or Edge,
+   connect the RC32 over USB-C and click **Connect & install**.
+2. Join the Wi-Fi network `HaLowRouter-XXXX` (password `halowsetup`) and open http://192.168.4.1/
+   (login `admin` / `admin`).
+3. Set your HaLow **region**, change the passwords, and pick a role in **Quick Setup**: *Base station*
+   on the unit with internet, *Remote / client* on the other.
+
+The [setup guide](docs/SETUP.md) covers the hat, flashing options, every page of the UI, updates and
+troubleshooting.
+
+```
+ Internet router ──eth── [RC32 Base station] ))) HaLow 902-928 MHz ((( [RC32 Remote] ──eth/Wi-Fi── devices
+```
+
+## Screenshots
+
+| | | |
+|---|---|---|
+| [![Overview](docs/screenshots/01-overview.png)](docs/screenshots/01-overview.png) Overview | [![Clients](docs/screenshots/02-clients.png)](docs/screenshots/02-clients.png) Clients & Leases | [![Quick Setup](docs/screenshots/03-quick-setup.png)](docs/screenshots/03-quick-setup.png) Quick Setup |
+| [![HaLow](docs/screenshots/04-halow.png)](docs/screenshots/04-halow.png) Wi-Fi HaLow | [![Wi-Fi](docs/screenshots/05-wifi.png)](docs/screenshots/05-wifi.png) Wi-Fi 2.4 GHz | [![Ethernet](docs/screenshots/06-ethernet.png)](docs/screenshots/06-ethernet.png) Ethernet |
+| [![WAN](docs/screenshots/07-wan.png)](docs/screenshots/07-wan.png) WAN / Uplink | [![DHCP](docs/screenshots/08-dhcp-dns.png)](docs/screenshots/08-dhcp-dns.png) DHCP & DNS | [![Port forwarding](docs/screenshots/09-port-forwarding.png)](docs/screenshots/09-port-forwarding.png) Port Forwarding |
+| [![System](docs/screenshots/10-system.png)](docs/screenshots/10-system.png) System | [![Backup](docs/screenshots/11-backup-firmware.png)](docs/screenshots/11-backup-firmware.png) Backup & Firmware | [![Diagnostics](docs/screenshots/12-diagnostics.png)](docs/screenshots/12-diagnostics.png) Diagnostics |
+| [![Log](docs/screenshots/13-log.png)](docs/screenshots/13-log.png) System Log | [![Dark mode](docs/screenshots/01-overview-dark.png)](docs/screenshots/01-overview-dark.png) Dark mode | |
+
+The screenshots show the real UI served by `firmware/tools/mock_server.py` with sample data. Run
+`python firmware/tools/screenshots.py` to regenerate them.
+
+## W5500 Ethernet hat
+
+A 23.8 × 31 mm, 2-layer, hand-solderable board that plugs onto the RC32 and carries an NXG-W5500-MOD
+(W5500 + RJ45). It has an optional on-board 3.3 V LDO. The KiCad 10 project, Gerbers, schematic,
+assembly drawing, a 1:1 fit-check print and the generator script are in [hardware/](hardware/README.md).
+
+<img src="hardware/docs/hat_top_render.png" alt="W5500 hat, top render" width="320"> <img src="hardware/docs/hat_bottom_render.png" alt="W5500 hat, bottom render" width="320">
+
+## Project status
+
+| Area | Status |
+|---|---|
+| HaLow, 2.4 GHz Wi-Fi, routing, DHCP, DNS, port forwarding, OTA, web UI | Tested on two RC32 units with a hardware-in-the-loop suite (11 groups, all passing). See the [test report](firmware/tests/TEST_REPORT.md). |
+| Internet through a two-unit HaLow link | Tested: DHCP, DNS, ping and HTTP through both units' NAT. About 1 Mbit/s HTTP at 4-8 MHz on a bench. |
+| W5500 Ethernet | Firmware support complete, and absence detection tested. **Not yet verified on hardware**: the test module didn't answer on SPI. |
+| W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `firmware/HaLowRouter/` | Arduino sketch (C++): config, network manager, DNS proxy, port forwarding, web server |
+| `firmware/web/index.html` | The web UI (single file, embedded gzipped into the firmware) |
+| `firmware/build.ps1` | Windows build/flash script: fetches arduino-cli, the Heltec core and the toolchain |
+| `firmware/tools/` | UI embedder, mock API server, screenshot script, serial console |
+| `firmware/tests/` | Hardware-in-the-loop test suite, logs and test report |
+| `hardware/` | W5500 hat: KiCad project, Gerbers, PDFs, renders, generator script |
+| `docs/` | Setup guide, screenshots, and the web flasher (GitHub Pages) |
+
+## Building
+
+```powershell
+cd firmware
+.\build.ps1             # first run downloads the toolchain, then compiles
+.\build.ps1 -Port COM5  # compile and flash
+```
+
+Details, the Arduino IDE route and the source layout are in [firmware/README.md](firmware/README.md).
+
+## Credits and license
+
+Built on Heltec's [ESP_HaLow](https://github.com/HelTecAutomation/ESP_HaLow) Arduino core, which includes
+Morse Micro's HaLow driver and Espressif's ESP-IDF. Release binaries contain those components under their
+own licenses. The web flasher uses [ESP Web Tools](https://esphome.github.io/esp-web-tools/).
+
+The firmware, tools, documentation and hardware design in this repository are released under the
+[MIT License](LICENSE).
+
+Wi-Fi HaLow operates in licence-exempt sub-GHz bands whose rules differ by country. You are responsible
+for selecting the correct region and complying with local regulations.
