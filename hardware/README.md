@@ -58,6 +58,12 @@ The HaLow module already uses GPIO 1, 3, 8, 9, 10, 11, 12, 13 and 14 (it sits on
 | U1 | 0/1 | AP2112K-3.3TRG1 (SOT-23-5) | Optional, LDO option only |
 | C1, C2 | 0/2 | 1 µF 0805 ≥10 V | Optional, LDO option only |
 
+## JLCPCB assembly of the SMD parts
+
+`fab/jlc/BOM_JLC.csv` and `fab/jlc/CPL_JLC.csv` cover C1, C2, C3 and U1 (top side). Regenerate them with
+`python hardware/scripts/export_jlc.py`, or add `--no-ldo` to assemble C3 only.
+J1, J2 (through-hole) and the JP1 solder bridge are left for you to do by hand.
+
 ## Assembly order
 
 1. **Test the fit first.** Print `docs/print_1to1_fit_check.pdf` at **100 % / actual size**, push the two 1×10 headers through the paper into the RC32 top sockets, and check that the pad circles line up.
