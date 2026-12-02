@@ -32,7 +32,7 @@ CFG = {
             "wan_watchdog_min": 0, "mdns": True},
     "wan": {"dhcp": True, "ip": "192.168.1.2", "mask": "255.255.255.0", "gw": "192.168.1.1", "dns1": "1.1.1.1",
             "dns2": "8.8.8.8"},
-    "eth": {"mode": "wan", "lan": lan(110),
+    "eth": {"mode": "wan", "chip": "auto", "lan": lan(110),
             "pins": {"cs": 42, "sck": 41, "mosi": 40, "miso": 38, "rst": 39, "int": 4}, "spi_mhz": 20},
     "wifi": {"mode": "ap", "ap_ssid": "HaLowRouter-DDC4", "ap_pass": "halowsetup", "ap_channel": 6,
              "ap_hidden": False, "ap_max_clients": 8, "lan": lan(4), "sta_ssid": "", "sta_pass": "",
@@ -66,12 +66,12 @@ def channels(region):
 def status():
     up = int(time.time() - START)
     return {
-        "sys": {"fw": "1.0.0", "hostname": CFG["sys"]["hostname"], "uptime": up, "heap_free": 126831,
+        "sys": {"fw": "1.1.0", "hostname": CFG["sys"]["hostname"], "uptime": up, "heap_free": 126831,
                 "heap_min": 66855, "psram_free": 8345552, "cpu_mhz": 240, "reset_reason": "power-on",
                 "temp_c": 47.2, "time": int(time.time())},
         "wan": {"iface": "eth", "up": True, "proto": "dhcp", "ip": "192.168.1.57", "mask": "255.255.255.0",
                 "gw": "192.168.1.1", "dns1": "192.168.1.1", "dns2": "8.8.8.8", "down_s": 0},
-        "eth": {"mode": "wan", "present": True, "link": True, "speed": 100, "full_duplex": True,
+        "eth": {"mode": "wan", "present": True, "chip": "w5500", "link_detect": True, "link": True, "speed": 100, "full_duplex": True,
                 "mac": "2A:84:85:9D:DD:C7", "ip": "192.168.1.57"},
         "wifi": {"mode": "ap", "ap_ssid": CFG["wifi"]["ap_ssid"], "ap_mac": "2A:84:85:9D:DD:C4", "ap_ip": "192.168.4.1",
                  "ap_channel": 6, "clients": [{"mac": "DA:64:0C:CC:51:6F", "rssi": -41},
@@ -98,7 +98,7 @@ def status():
     }
 
 
-LOG = """12-01 21:18:28 HaLowRouter 1.0.0 booting (reset: 1)
+LOG = """12-01 21:18:28 HaLowRouter 1.1.0 booting (reset: 1)
 12-01 21:18:29 config: loaded (1275 bytes)
 12-01 21:18:29 net: WAN=eth eth=wan wifi=ap halow=ap
 12-01 21:18:29 eth: W5500 probe VERSIONR=0x04 (ok)

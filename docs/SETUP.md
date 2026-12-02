@@ -19,7 +19,7 @@ web UI.
 | Heltec **RC32** (HT-RC3268: ESP32-S3R8 + MM6108 HaLow) | One per site. A point-to-point link needs two. |
 | HaLow antenna for your band | **Never transmit without an antenna**: it can damage the radio. |
 | USB-C **data** cable | Charge-only cables don't show a serial port. |
-| W5500 Ethernet hat (optional) | Gives the unit a wired port. See [hardware/](../hardware/README.md). Without it, the unit routes between HaLow and 2.4 GHz Wi-Fi. |
+| W5500 Ethernet hat, or a W5100 module (optional) | Gives the unit a wired port. See [hardware/](../hardware/README.md) and [Using a W5100 module](#using-a-w5100-module-instead). Without one, the unit routes between HaLow and 2.4 GHz Wi-Fi. |
 | A desktop browser with Web Serial | Chrome, Edge or Opera, for the web flasher. |
 
 **Regulatory note.** Wi-Fi HaLow uses sub-GHz ISM bands that differ by country (US 902-928 MHz,
@@ -52,6 +52,35 @@ Wiring, if you hand-wire a W5500 module instead of using the hat:
 | INT | 4 |
 | VIN | 3V3 |
 | GND | GND |
+
+### Using a W5100 module instead
+
+The common red W5100 module (HanRun jack, 10-pin header `G +5 R SS CK MO MI G P+ P-`) also works,
+using the same GPIOs:
+
+| W5100 module pin | RC32 |
+|---|---|
+| `+5` | 5V |
+| `G` | GND |
+| `R` (reset) | GPIO 39 |
+| `SS` | GPIO 42 |
+| `CK` | GPIO 41 |
+| `MO` | GPIO 40 |
+| `MI` | GPIO 38 |
+| `P+`, `P-` | leave unconnected |
+
+- **Power it from 5 V, not 3.3 V.** The module has its own 3.3 V regulator and draws about 150-180 mA.
+  On 3.3 V it browns out.
+- **Wire `R` to GPIO 39.** The module has no proper power-on reset, and the firmware resets it at boot.
+- **Give it the SPI pins to itself.** The W5100 never releases MISO.
+- Leave **Ethernet → Chip** on *Auto-detect* (or pick *W5100*). The log shows `eth: W5100 probe ok`
+  when it answers. There is no INT pin, so the INT setting is ignored and the driver polls.
+- The W5100 runs at most at 13 MHz SPI. With long jumper wires, set **SPI clock** to 8 MHz if you see
+  errors.
+- The W5100 can't tell whether a cable is plugged in, so the UI shows the link as "not reported".
+- Some batches of these modules have a wrong termination resistor pack behind the RJ45: marked `511`
+  instead of `510` or `49R9`. With it, the link is unreliable or never comes up. Replacing it with 49.9 Ω
+  or 51 Ω resistors fixes it.
 
 The HaLow radio already uses GPIO 1, 3 and 8-14, and GPIO 26-37 are flash/PSRAM pins, so don't move the
 W5500 onto those. The firmware rejects such pin choices. After boot, the **System Log** shows
@@ -196,8 +225,8 @@ channel.
 
 ![Ethernet](screenshots/06-ethernet.png)
 
-Mode (Disabled, WAN uplink, LAN with DHCP server), the LAN settings, and **Hardware (advanced)**: the
-W5500 pins and SPI clock. Only change the pins if you wired the module differently.
+Mode (Disabled, WAN uplink, LAN with DHCP server), **Chip** (Auto-detect, W5500, or W5100), the LAN
+settings, and **Hardware (advanced)**: the SPI pins and clock. Only change the pins if you wired the module differently.
 
 ### WAN / Uplink
 
@@ -276,7 +305,8 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
 | Can't open 192.168.4.1 | Make sure you're on the `HaLowRouter-XXXX` network. Phones may switch back to mobile data on a network without internet: open the Wi-Fi settings and tap the network, or turn off mobile data while you configure. A VPN app on the phone can also capture the router's subnet. |
 | The remote doesn't associate | Same region, channel, SSID and password on both units. Check the antennas. On the base's **Clients** page, look for the remote. Run **Diagnostics → HaLow scan** on the remote. |
 | Link is up but slow or lossy | Units very close together at full power saturate each other: lower **Max TX power**. Over distance, try a narrower channel (2 or 1 MHz). |
-| Ethernet shows "not detected" | The W5500 didn't answer on SPI. The log line `eth: W5500 probe VERSIONR=0x..` says what was read. Check 3V3 power (JP1 on the hat), solder joints and pins. |
+| Ethernet shows "not detected" | No chip answered on SPI. The log lines `eth: W5500 probe ...` and `eth: W5100 probe ...` say what was tried. Check power (3V3 via JP1 on the hat; 5 V for a W5100 module), solder joints, the reset wire and the pins. |
+| W5100 detected but no traffic | Check the termination resistor pack behind the RJ45 (see the W5100 section), lower the SPI clock to 8 MHz, and look at the frame and error counters on the Overview page. |
 | Devices behind the remote can't be reached from home | Expected with double NAT. Use port forwards on both units. |
 | Some subnet is unreachable from one device | Overlap with another network or a VPN route on that device. Move the router's LANs to unused subnets. |
 | Locked out after a config change | Factory reset with the BOOT button, or use the serial console. |

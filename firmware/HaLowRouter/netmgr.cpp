@@ -3,6 +3,7 @@
 #include <HaLow.h>
 #include <WiFi.h>
 #include <ETH.h>
+#include "eth_w5100.h"
 #include <SPI.h>
 
 #include <esp_netif.h>
@@ -37,6 +38,8 @@ static const char *const kLanName[LAN_COUNT] = {"eth", "wifi", "halow"};
 static SPIClass s_ethSpi(HSPI);       // SPI3: HaLow owns SPI2
 static bool s_ethStarted = false;
 static bool s_ethLinkUp = false;
+static EthChip s_ethChip = ETH_CHIP_AUTO;   // chip actually started (AUTO = none)
+static bool s_ethWanRx = true;   // W5100 WAN: frames seen recently (see ethW5100WanCheck)
 static bool s_wifiStarted = false;
 // Wi-Fi client reconnect with exponential backoff (see onNetEvent / netLoop)
 static uint32_t s_staRetryAt = 0;      // millis() of the next attempt (0 = none pending)
@@ -160,7 +163,7 @@ static uint32_t wanIpIfLinked() {
   switch (configWanIf(cfg)) {
     case WAN_HALOW: return HaLow.status() == WL_CONNECTED ? ip : 0;
     case WAN_WIFI: return WiFi.STA.connected() ? ip : 0;
-    case WAN_ETH: return ETH.linkUp() ? ip : 0;
+    case WAN_ETH: return ETH.linkUp() && s_ethWanRx ? ip : 0;   // W5100: linkUp() is not cable state
     default: return 0;
   }
 }
@@ -265,7 +268,7 @@ static void applyRoutingCb(void *) {
 static void scheduleRouting() { tcpip_callback(applyRoutingCb, nullptr); }
 
 // ---------------------------------------------------------------------------
-// Ethernet (W5500)
+// Ethernet (W5500 or W5100)
 // ---------------------------------------------------------------------------
 
 static void ethLeaseCb(void *, uint8_t ip[4], uint8_t mac[6]) {
@@ -324,14 +327,18 @@ static void ethDhcpStartCb(void *) {
 
 // Reset the W5500 and read its VERSIONR register (0x0039, always 0x04) over raw
 // SPI. 0x00 / 0xFF means no SPI communication (wiring, power or pin numbers).
-static int w5500Probe(const EthCfg &e) {
+static void ethHwReset(const EthCfg &e) {
   if (e.pinRst >= 0) {
     pinMode(e.pinRst, OUTPUT);
     digitalWrite(e.pinRst, LOW);
     delay(2);
     digitalWrite(e.pinRst, HIGH);
-    delay(60);
+    delay(70);   // W5100: PLL lock <= 10 ms; W5100S needs ~61 ms
   }
+}
+
+static int w5500Probe(const EthCfg &e) {
+  ethHwReset(e);
   pinMode(e.pinCs, OUTPUT);
   digitalWrite(e.pinCs, HIGH);
   s_ethSpi.begin(e.pinSck, e.pinMiso, e.pinMosi);
@@ -357,15 +364,56 @@ static void ethDhcpDnsCb(void *) {
 static void ethBegin() {
   if (cfg.eth.mode == ETH_OFF) return;
   const EthCfg &e = cfg.eth;
-  int ver = w5500Probe(e);
-  logf("eth: W5500 probe VERSIONR=0x%02X (%s)", ver, ver == 0x04 ? "ok" : "no response");
-  if (!ETH.begin(ETH_PHY_W5500, 1, e.pinCs, e.pinInt, e.pinRst, s_ethSpi, e.spiMhz)) {
-    logf("eth: W5500 init FAILED (check wiring / power, pins CS=%d SCK=%d MOSI=%d MISO=%d RST=%d INT=%d)",
+  // Find the chip. A W5500 answers VERSIONR=0x04; a W5100 answers its RTR/RCR
+  // reset values after a soft reset. Each probe is harmless to the other chip.
+  EthChip chip = ETH_CHIP_AUTO;
+  if (e.chip != ETH_CHIP_W5100) {
+    int ver = w5500Probe(e);
+    logf("eth: W5500 probe VERSIONR=0x%02X (%s)", ver, ver == 0x04 ? "ok" : "no response");
+    if (ver == 0x04) chip = ETH_CHIP_W5500;
+  }
+  if (chip == ETH_CHIP_AUTO && e.chip != ETH_CHIP_W5500) {
+    if (e.chip == ETH_CHIP_W5100) {   // the W5500 probe did not run: reset and start the bus here
+      ethHwReset(e);
+      pinMode(e.pinCs, OUTPUT);
+      digitalWrite(e.pinCs, HIGH);
+      s_ethSpi.begin(e.pinSck, e.pinMiso, e.pinMosi);
+    }
+    bool found = w5100Probe(s_ethSpi, e.pinCs);
+    logf("eth: W5100 probe %s", found ? "ok" : "no response");
+    if (found) chip = ETH_CHIP_W5100;
+  }
+  if (chip == ETH_CHIP_AUTO) {
+    // Nothing answered. Still try the configured (or W5500) driver: its own init
+    // check fails cleanly, and a chip that was just slow to power up may answer.
+    chip = e.chip == ETH_CHIP_W5100 ? ETH_CHIP_W5100 : ETH_CHIP_W5500;
+    logf("eth: no Ethernet chip answered on SPI (check wiring / power, pins CS=%d SCK=%d MOSI=%d MISO=%d RST=%d INT=%d)",
          e.pinCs, e.pinSck, e.pinMosi, e.pinMiso, e.pinRst, e.pinInt);
-    ETH.end();   // otherwise the half-started driver keeps polling and logging errors
+  }
+  bool w5100 = chip == ETH_CHIP_W5100;
+  // Checked before ETH.begin(): without the wrap the real W5500 driver would run
+  // against the W5100, fail its own init and only report a generic failure.
+  if (w5100 && !w5100WrapActive()) {
+    logf("eth: this firmware was linked without the W5100 driver (--wrap flags missing; build with build.ps1)");
     s_ethSpi.end();
     return;
   }
+  uint8_t mhz = w5100 && e.spiMhz > 13 ? 13 : e.spiMhz;   // W5100: SCLK >= 70 ns; 13 MHz leaves rounding margin
+  w5100Select(w5100, &s_ethSpi, e.pinCs, e.pinRst, (uint32_t)mhz * 1000000u);
+  // The W5100 driver always polls (common W5100 modules have no INT pin), so it
+  // gets no IRQ pin; the W5500 uses INT when one is configured.
+  bool ok = ETH.begin(ETH_PHY_W5500, 1, e.pinCs, w5100 ? -1 : e.pinInt, e.pinRst, s_ethSpi, mhz);
+  if (!ok) {
+    logf("eth: %s init FAILED (check wiring / power, pins CS=%d SCK=%d MOSI=%d MISO=%d RST=%d INT=%d)",
+         w5100 ? "W5100" : "W5500", e.pinCs, e.pinSck, e.pinMosi, e.pinMiso, e.pinRst, e.pinInt);
+    ETH.end();   // otherwise the half-started driver keeps polling and logging errors
+    s_ethSpi.end();
+    w5100Select(false, nullptr, -1, -1, 0);
+    return;
+  }
+  s_ethChip = chip;
+  logf("eth: %s driver started, SPI %u MHz%s", w5100 ? "W5100" : "W5500", mhz,
+       w5100 ? " (polled; the W5100 has no link status)" : "");
   s_ethStarted = true;
   ETH.setHostname(cfg.sys.hostname);
   if (e.mode == ETH_LAN) {
@@ -664,6 +712,58 @@ static void halowLinkCheck() {
   else s_gwPing = nullptr;
 }
 
+// W5100 as WAN: the chip has no link-status register, so ETH.linkUp() only means
+// "the chip answers on SPI" and an unplugged cable would look like a live uplink.
+// Count the uplink as up only while frames arrive. After 10 s of silence, ping the
+// gateway so its ARP / ICMP replies show up as traffic; after 30 s without any
+// frame netWanUp() goes false, which the status page and the WAN watchdog see.
+static const uint32_t ETH_WAN_PING_AFTER_MS = 10000, ETH_WAN_DEAD_AFTER_MS = 30000;
+static esp_ping_handle_t s_ethPing = nullptr;
+static volatile bool s_ethPingDone = false;
+static uint32_t s_ethRxSeen = 0, s_ethRxAt = 0;
+
+static void ethPingEnd(esp_ping_handle_t, void *) { s_ethPingDone = true; }
+
+static void ethW5100WanCheck(uint32_t now) {
+  if (s_ethPing && s_ethPingDone) {
+    esp_ping_delete_session(s_ethPing);
+    s_ethPing = nullptr;
+  }
+  if (!s_ethStarted || s_ethChip != ETH_CHIP_W5100 || configWanIf(cfg) != WAN_ETH) {
+    s_ethWanRx = true;
+    s_ethRxAt = 0;
+    return;
+  }
+  W5100Stats st;
+  w5100GetStats(&st);
+  if (!s_ethRxAt || st.rxFrames != s_ethRxSeen) {
+    s_ethRxSeen = st.rxFrames;
+    s_ethRxAt = now ? now : 1;
+  }
+  uint32_t quiet = now - s_ethRxAt;
+  bool rx = quiet < ETH_WAN_DEAD_AFTER_MS;
+  if (rx != s_ethWanRx) {
+    s_ethWanRx = rx;
+    logf(rx ? "eth: WAN frames arriving again"
+            : "eth: no frames from the WAN for 30 s (cable or upstream down?); WAN counted as down");
+  }
+  if (quiet < ETH_WAN_PING_AFTER_MS || s_ethPing) return;
+  struct netif *w = wanNetif();
+  uint32_t gw = w ? ip4_addr_get_u32(netif_ip4_gw(w)) : 0;
+  if (!gw) return;
+  esp_ping_config_t pc = ESP_PING_DEFAULT_CONFIG();
+  pc.count = 3;
+  pc.interval_ms = 1000;
+  pc.timeout_ms = 1000;
+  pc.task_stack_size = 3072;
+  ip_addr_set_ip4_u32(&pc.target_addr, gw);
+  IP_SET_TYPE(&pc.target_addr, IPADDR_TYPE_V4);
+  esp_ping_callbacks_t cbs = {nullptr, nullptr, nullptr, ethPingEnd};
+  s_ethPingDone = false;
+  if (esp_ping_new_session(&pc, &cbs, &s_ethPing) == ESP_OK) esp_ping_start(s_ethPing);
+  else s_ethPing = nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // Public
 // ---------------------------------------------------------------------------
@@ -726,6 +826,9 @@ void netLoop() {
   // HaLow uplink health (every 10 s)
   static uint8_t linkTick = 0;
   if (++linkTick >= 10) { linkTick = 0; halowLinkCheck(); }
+
+  // W5100 Ethernet uplink health (no link-status register)
+  ethW5100WanCheck(now);
 
   // Re-assert routes / NAPT / port forwards every 2 s (all idempotent)
   static uint8_t n = 0;
@@ -814,6 +917,20 @@ String netStatusJson() {
   cJSON *eth = cJSON_AddObjectToObject(root, "eth");
   cJSON_AddStringToObject(eth, "mode", ethModeName(cfg.eth.mode));
   cJSON_AddBoolToObject(eth, "present", s_ethStarted);
+  cJSON_AddStringToObject(eth, "chip", s_ethStarted ? ethChipName(s_ethChip) : "");
+  // the W5100 has no PHY status register: its "link" only means the chip answers
+  cJSON_AddBoolToObject(eth, "link_detect", !(s_ethStarted && s_ethChip == ETH_CHIP_W5100));
+  if (s_ethStarted && s_ethChip == ETH_CHIP_W5100) {
+    W5100Stats st;
+    w5100GetStats(&st);
+    cJSON *w = cJSON_AddObjectToObject(eth, "w5100");
+    cJSON_AddBoolToObject(w, "alive", st.alive);
+    cJSON_AddNumberToObject(w, "rx_frames", st.rxFrames);
+    cJSON_AddNumberToObject(w, "tx_frames", st.txFrames);
+    cJSON_AddNumberToObject(w, "rx_errors", st.rxErrors);
+    cJSON_AddNumberToObject(w, "tx_errors", st.txErrors);
+    cJSON_AddNumberToObject(w, "resets", st.resets);
+  }
   cJSON_AddBoolToObject(eth, "link", s_ethStarted && ETH.linkUp());
   if (s_ethStarted) {
     cJSON_AddNumberToObject(eth, "speed", ETH.linkSpeed());

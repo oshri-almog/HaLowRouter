@@ -392,6 +392,8 @@ def g_validate():
         ("port forward to router itself", {"port_forwards": [{"proto": "udp", "ext_port": 5300, "ip": "192.168.4.1", "port": 53}]}, "router itself"),
         ("port forward to non-LAN host", {"port_forwards": [{"proto": "tcp", "ext_port": 2222, "ip": "8.8.8.8", "port": 22}]}, "not inside any LAN"),
         ("hostname with dot", {"sys": {"hostname": "a.b"}}, "hostname may only"),
+        ("unknown Ethernet chip", {"eth": {"chip": "enc28j60"}}, "eth.chip"),
+        ("Ethernet chip not a string", {"eth": {"chip": 5100}}, "must be a string"),
     ]
     for name, patch, needle in cases:
         def t(patch=patch, needle=needle):
@@ -403,6 +405,17 @@ def g_validate():
           lambda: R.post("/api/config?apply=0", "{not json").json().get("error") == "malformed JSON")
     check("rejected configs leave saved config untouched",
           lambda: R.get("/api/config?export=1").json() == before)
+
+    def chip_roundtrip():
+        # GET /api/config shows the running config, so each value is applied (reboot)
+        # before it is read back. BASE has Ethernet off, so the chip value is harmless.
+        seen = []
+        for v in ("W5100", "w5500", before["eth"].get("chip", "auto")):
+            R.apply({"eth": {"chip": v}})
+            seen.append((v, R.get("/api/config?export=1").json()["eth"].get("chip")))
+        ok = [x[1] for x in seen] == ["w5100", "w5500", before["eth"].get("chip", "auto")]
+        return ok and R.get("/api/config?export=1").json() == before, seen
+    check("eth.chip accepts auto / w5500 / w5100 (case-insensitive) and round-trips", chip_roundtrip)
 
 
 def g_net():
@@ -440,8 +453,13 @@ def g_net():
     out = adb(f"ping -c 30 -s 1400 -W 3 {sr['wan']['ip']} | tail -2")
     loss = int(out.split("% packet loss")[0].split()[-1]) if "% packet loss" in out else 100
     check("phone -> REMOTE large ICMP (1400 B) x30 across HaLow, <=10% loss", lambda: (loss <= 10, " | ".join(out.strip().splitlines())))
-    check("Ethernet absent: status reports W5500 not present",
-          lambda: sb["eth"]["present"] is False and sr["eth"]["present"] is False)
+    if os.environ.get("HIL_ETH") == "w5100":   # a W5100 module is wired to REMOTE (COM5)
+        check("Ethernet: REMOTE detects the W5100 and reports it",
+              lambda: (sr["eth"]["present"] and sr["eth"]["chip"] == "w5100" and sr["eth"]["link_detect"] is False
+                       and sr["eth"]["w5100"]["alive"], sr["eth"]))
+    else:
+        check("Ethernet absent: status reports no chip present",
+              lambda: sb["eth"]["present"] is False and sr["eth"]["present"] is False and sr["eth"]["chip"] == "")
 
 
 def g_dns():

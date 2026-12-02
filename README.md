@@ -23,7 +23,8 @@ choose the role of each one in the browser.
   driven by the radio's regulatory database; 1/2/4/8 MHz; WPA3-SAE or open; TX power limit; mesh peer
   whitelist; scan.
 - **2.4 GHz Wi-Fi:** AP, client uplink with scan, or both at once.
-- **Ethernet (W5500 on SPI3):** WAN or LAN, with configurable pins.
+- **Ethernet on SPI3:** a W5500 (the hat) or a common W5100 module, detected automatically; WAN or LAN,
+  with configurable pins.
 - **Router services:** port forwarding (16 TCP/UDP rules), DNS proxy with local names (`router.lan`),
   mDNS, NTP, uplink watchdog, HaLow link watchdog.
 - **Admin:** Basic auth, CSRF and DNS-rebinding protection, remote admin off by default, OTA firmware
@@ -74,6 +75,7 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | HaLow, 2.4 GHz Wi-Fi, routing, DHCP, DNS, port forwarding, OTA, web UI | Tested on two RC32 units with a hardware-in-the-loop suite (11 groups, all passing). See the [test report](firmware/tests/TEST_REPORT.md). |
 | Internet through a two-unit HaLow link | Tested: DHCP, DNS, ping and HTTP through both units' NAT. About 1 Mbit/s HTTP at 4-8 MHz on a bench. |
 | W5500 Ethernet | Firmware support complete, and absence detection tested. **Not yet verified on hardware**: the test module didn't answer on SPI. |
+| W5100 Ethernet (v1.1.0) | Tested on a red W5100 module wired to an RC32: auto-detect and forced mode, LAN and static WAN, ping, DNS, web UI, OTA update over Ethernet, 8 and 13 MHz SPI, 10/10 cold boots, 100 Mbit/s UDP floods, module power loss (recovered through /RESET) and cable unplug on the WAN (down after 30 s, up on replug), and a PC on the W5100 LAN getting a DHCP lease and reaching the internet through both units' NAT and the HaLow link (about 1.3 Mbit/s HTTPS), with no driver errors. |
 | W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
 
 ## Repository layout

@@ -10,7 +10,7 @@ Each unit has three interfaces, and you set the role of each one in the web UI:
 |---|---|
 | **Wi-Fi HaLow** (sub-GHz, MM6108) | off · Access point · Client (STA) · 802.11s Mesh gateway · Mesh point |
 | **Wi-Fi 2.4 GHz** (ESP32-S3) | off · Access point · Client · AP + client |
-| **Ethernet** (W5500 on SPI3) | off · WAN (DHCP or static client) · LAN (static IP + DHCP server) |
+| **Ethernet** (W5500 or W5100 on SPI3) | off · WAN (DHCP or static client) · LAN (static IP + DHCP server) |
 
 One interface in a client role is the **WAN (uplink)**. Every interface in an AP or LAN role is a
 **routed LAN segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of the WAN.
@@ -126,7 +126,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 |---|---|
 | `HaLowRouter/HaLowRouter.ino` | setup/loop, NTP, mDNS, reset button |
 | `HaLowRouter/config.*` | config struct, defaults, JSON (cJSON) ↔ NVS, validation |
-| `HaLowRouter/netmgr.*` | brings up HaLow/Wi-Fi/W5500; handles the default route, NAPT, DHCP servers, port forwards, leases, status JSON, scans |
+| `HaLowRouter/netmgr.*` | brings up HaLow/Wi-Fi/Ethernet (probes W5500, then W5100); handles the default route, NAPT, DHCP servers, port forwards, leases, status JSON, scans |
 | `HaLowRouter/dnsproxy.*` | lwIP raw-UDP DNS forwarder with local names |
 | `HaLowRouter/webui.*` | WebServer routes, auth, OTA, ping |
 | `HaLowRouter/logbuf.*` | 8 KB ring-buffer log shown in the UI |
@@ -152,7 +152,7 @@ python firmware\tests\hil.py
 python firmware\tests\hil.py api validate
 ```
 
-## Pin map (W5500 hat)
+## Pin map (W5500 hat, or a W5100 module wired the same way)
 
 | Signal | GPIO |
 |---|---|
@@ -160,7 +160,22 @@ python firmware\tests\hil.py api validate
 | RST / INT | 39 / 4 |
 
 HaLow (MM6108) uses SPI2 on GPIO 1, 3 (LDO enable), 8, 9, 10-14, and the firmware turns on its LDO.
-You can change the W5500 pins under **Ethernet → Hardware (advanced)**.
+You can change the pins under **Ethernet → Hardware (advanced)**.
+
+### W5100 modules
+
+The Arduino core only ships W5500, DM9051 and KSZ8851 drivers, so `HaLowRouter/eth_w5100.cpp` adds a
+W5100 MAC/PHY driver for ESP-IDF's `esp_eth`. It plugs in through two linker wraps
+(`-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500`, set by `build.ps1`): when a W5100
+is selected, the core's `ETH.begin(ETH_PHY_W5500, ...)` builds the W5100 driver instead, and everything
+above it (events, DHCP, NAT) stays shared. The Arduino IDE doesn't add these flags; to build there, put
+`build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500` in a
+`platform.local.txt` next to the core's `platform.txt`. Without them, the log says the W5100 driver is
+missing.
+
+**Ethernet → Chip** is *Auto-detect* by default: the W5500 is probed first (VERSIONR), then the W5100
+(soft reset, then the RTR reset value). The W5100 driver runs socket 0 in MACRAW mode, polls every 2 ms
+(the common modules have no INT pin), and caps SPI at 13 MHz.
 
 ## Limitations
 
@@ -205,3 +220,20 @@ You can change the W5500 pins under **Ethernet → Hardware (advanced)**.
 - **Limits**: 8 HaLow stations per AP (library limit), 16 DHCP clients per pool (`LWIP_DHCPS_MAX_STATION_NUM`),
   and the 2.4 GHz AP supports up to 10 clients.
 - **Wi-Fi channel**: in Wi-Fi AP + client mode, the AP uses the uplink's channel.
+- **No IP reassembly**: the core's lwIP is built without IPv4 reassembly, so the router itself doesn't
+  answer fragmented packets (for example a ping larger than 1472 bytes to the router's own address).
+  Traffic it forwards is not affected.
+- **W5100**:
+  - The chip has no link-status register. The UI shows the link as "not reported", and the driver only
+    reports link down when the chip stops answering on SPI.
+  - When the W5100 is the WAN, the firmware watches for incoming frames instead. After 10 s of silence
+    it pings the gateway, and after 30 s without any frame it counts the uplink as down. The status page
+    and the uplink watchdog then see it.
+  - If the chip stops answering (for example after a power glitch), the driver resets it through /RESET
+    and sets it up again.
+  - Each data byte costs a 4-byte SPI frame. On the bench (13 MHz SPI) HTTP from the router ran at
+    about 1.1 Mbit/s, and a 1472-byte ping took about 15 ms. That is still about what the HaLow link
+    carries.
+  - The W5100 never releases MISO, so nothing else may share its SPI bus.
+  - The chip's MAC filter would drop multicast, so it receives all frames and the driver filters them
+    in software.

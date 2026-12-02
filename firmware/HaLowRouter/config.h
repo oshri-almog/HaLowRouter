@@ -5,13 +5,14 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.1.0"
 
 #define MAX_PORT_FORWARDS 16
 
 // ---- Interface modes ---------------------------------------------------------
 
 enum EthMode : uint8_t { ETH_OFF = 0, ETH_WAN, ETH_LAN };
+enum EthChip : uint8_t { ETH_CHIP_AUTO = 0, ETH_CHIP_W5500, ETH_CHIP_W5100 };
 enum WifiMode : uint8_t { WIFI_OFF_M = 0, WIFI_AP_M, WIFI_STA_M, WIFI_APSTA_M };
 enum HalowMode : uint8_t { HALOW_OFF = 0, HALOW_AP, HALOW_STA, HALOW_MESH_GW, HALOW_MESH_POINT };
 enum WanIf : uint8_t { WAN_NONE = 0, WAN_ETH, WAN_WIFI, WAN_HALOW };
@@ -44,6 +45,7 @@ struct PortForward {
 
 struct EthCfg {
   EthMode mode;
+  EthChip chip;   // auto = probe W5500, then W5100
   LanCfg lan;
   int8_t pinCs, pinSck, pinMosi, pinMiso, pinRst, pinInt;
   uint8_t spiMhz;
@@ -125,3 +127,4 @@ extern String configWarning;
 const char *halowModeName(HalowMode m);
 const char *wifiModeName(WifiMode m);
 const char *ethModeName(EthMode m);
+const char *ethChipName(EthChip c);

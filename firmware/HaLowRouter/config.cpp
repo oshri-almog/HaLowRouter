@@ -40,6 +40,13 @@ const char *ethModeName(EthMode m) {
     default: return "off";
   }
 }
+const char *ethChipName(EthChip c) {
+  switch (c) {
+    case ETH_CHIP_W5500: return "w5500";
+    case ETH_CHIP_W5100: return "w5100";
+    default: return "auto";
+  }
+}
 
 // Mode strings are matched case-insensitively; anything unknown is an error
 // (silently mapping it to "off" could disable the only management interface).
@@ -64,6 +71,13 @@ static bool ethModeFrom(const char *s, EthMode &out) {
   if (!strcasecmp(s, "off")) out = ETH_OFF;
   else if (!strcasecmp(s, "wan")) out = ETH_WAN;
   else if (!strcasecmp(s, "lan")) out = ETH_LAN;
+  else return false;
+  return true;
+}
+static bool ethChipFrom(const char *s, EthChip &out) {
+  if (!strcasecmp(s, "auto")) out = ETH_CHIP_AUTO;
+  else if (!strcasecmp(s, "w5500")) out = ETH_CHIP_W5500;
+  else if (!strcasecmp(s, "w5100")) out = ETH_CHIP_W5100;
   else return false;
   return true;
 }
@@ -122,6 +136,7 @@ void configDefaults(RouterConfig &c) {
 
   // Ethernet: W5500 hat pinout (see hardware/README.md)
   c.eth.mode = ETH_WAN;
+  c.eth.chip = ETH_CHIP_AUTO;
   lanDefaults(c.eth.lan, 110);
   c.eth.pinCs = 42;
   c.eth.pinSck = 41;
@@ -202,6 +217,7 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
 
   cJSON *eth = cJSON_AddObjectToObject(root, "eth");
   cJSON_AddStringToObject(eth, "mode", ethModeName(c.eth.mode));
+  cJSON_AddStringToObject(eth, "chip", ethChipName(c.eth.chip));
   cJSON_AddItemToObject(eth, "lan", lanToJson(c.eth.lan));
   cJSON *pins = cJSON_AddObjectToObject(eth, "pins");
   cJSON_AddNumberToObject(pins, "cs", c.eth.pinCs);
@@ -354,7 +370,7 @@ static bool overlaps(uint32_t aIp, uint32_t aMask, uint32_t bIp, uint32_t bMask)
   return (aIp & m) == (bIp & m);
 }
 
-// GPIOs the W5500 must not use on the HT-RC3268: HaLow SPI/control (1,3,8-14),
+// GPIOs the W5500/W5100 must not use on the HT-RC3268: HaLow SPI/control (1,3,8-14),
 // BOOT/reset button (0), USB (19,20), flash/PSRAM (26-32), and invalid numbers.
 static bool badEthPin(int p, bool optional) {
   if (optional && p == -1) return false;
@@ -450,16 +466,16 @@ static bool validate(const RouterConfig &c, String &err) {
     }
   }
   if (c.eth.mode != ETH_OFF) {
-    if (c.eth.spiMhz < 1 || c.eth.spiMhz > 40) { err = "W5500 SPI clock must be 1-40 MHz"; return false; }
+    if (c.eth.spiMhz < 1 || c.eth.spiMhz > 40) { err = "Ethernet SPI clock must be 1-40 MHz (the W5100 is capped at 13 MHz)"; return false; }
     int8_t pins[6] = {c.eth.pinCs, c.eth.pinSck, c.eth.pinMosi, c.eth.pinMiso, c.eth.pinRst, c.eth.pinInt};
     const char *pn[6] = {"CS", "SCK", "MOSI", "MISO", "RST", "INT"};
     for (int i = 0; i < 6; i++) {
       if (badEthPin(pins[i], i >= 4)) {
-        err = String("W5500 ") + pn[i] + " pin " + pins[i] + " is reserved (HaLow 1,3,8-14, BOOT 0, USB 19/20, flash/PSRAM 26-37) or invalid";
+        err = String("Ethernet ") + pn[i] + " pin " + pins[i] + " is reserved (HaLow 1,3,8-14, BOOT 0, USB 19/20, flash/PSRAM 26-37) or invalid";
         return false;
       }
       for (int j = 0; j < i; j++)
-        if (pins[i] >= 0 && pins[i] == pins[j]) { err = String("W5500 ") + pn[i] + " and " + pn[j] + " use the same GPIO"; return false; }
+        if (pins[i] >= 0 && pins[i] == pins[j]) { err = String("Ethernet ") + pn[i] + " and " + pn[j] + " use the same GPIO"; return false; }
     }
   }
   for (int i = 0; i < c.pfCount; i++) {
@@ -522,6 +538,8 @@ bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, 
   }
   if (ok && (o = cJSON_GetObjectItem(root, "eth"))) {
     if ((s = jstr(o, "mode")) && !ethModeFrom(s, c->eth.mode)) { err = String("eth.mode: unknown value '") + s + "'"; ok = false; }
+    if (ok && cJSON_GetObjectItem(o, "chip") && !jstr(o, "chip")) { err = "eth.chip must be a string"; ok = false; }
+    if (ok && (s = jstr(o, "chip")) && !ethChipFrom(s, c->eth.chip)) { err = String("eth.chip: unknown value '") + s + "' (auto, w5500 or w5100)"; ok = false; }
     ok = ok && lanFromJson(cJSON_GetObjectItem(o, "lan"), c->eth.lan, err);
     cJSON *p = cJSON_GetObjectItem(o, "pins");
     if (ok && cJSON_IsObject(p)) {

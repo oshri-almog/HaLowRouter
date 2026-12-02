@@ -192,19 +192,22 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 
 <!-- ============ ETH ============ -->
 <section id="p-eth" class="hide">
- <h2>Ethernet (W5500)</h2>
+ <h2>Ethernet (W5500 / W5100)</h2>
  <div class="card">
   <div class="row"><label>Mode</label><select data-k="eth.mode">
    <option value="off">Disabled</option><option value="wan">WAN uplink (to your router / modem)</option><option value="lan">LAN (serve devices, DHCP server)</option></select></div>
+  <div class="row" data-show="eth.mode!=off"><label>Chip</label><select data-k="eth.chip">
+   <option value="auto">Auto-detect</option><option value="w5500">W5500</option><option value="w5100">W5100 / W5100S</option></select>
+   <div class="help">Auto-detect tries the W5500 first, then the W5100. The W5100 is polled (no INT pin needed), runs at up to 13 MHz and cannot report the cable link state.</div></div>
   <div data-show="eth.mode==wan"><p class="mut">IP settings for the uplink are on the <a href="#" onclick="go('wan');return false">WAN / Uplink</a> page.</p></div>
  </div>
  <div class="card" data-show="eth.mode==lan"><h3>Ethernet LAN</h3><div data-lan="eth"></div></div>
  <div class="card" data-show="eth.mode!=off">
   <h3>Hardware (advanced)</h3>
-  <p class="mut">Defaults match the RC32 W5500 hat. Only change these if you wired the module differently.</p>
+  <p class="mut">Defaults match the RC32 W5500 hat. A hand-wired W5100 module uses the same pins (its header has no INT). Only change these if you wired the module differently.</p>
   <div class="row"><label>CS / SCK / MOSI</label><div class="bar"><input type="number" style="width:80px" data-k="eth.pins.cs"><input type="number" style="width:80px" data-k="eth.pins.sck"><input type="number" style="width:80px" data-k="eth.pins.mosi"></div></div>
   <div class="row"><label>MISO / RST / INT</label><div class="bar"><input type="number" style="width:80px" data-k="eth.pins.miso"><input type="number" style="width:80px" data-k="eth.pins.rst"><input type="number" style="width:80px" data-k="eth.pins.int"></div></div>
-  <div class="row"><label>SPI clock (MHz)</label><input type="number" min="1" max="40" data-k="eth.spi_mhz"><div class="help">Lower to 10-14 MHz if the link is unreliable.</div></div>
+  <div class="row"><label>SPI clock (MHz)</label><input type="number" min="1" max="40" data-k="eth.spi_mhz"><div class="help">Lower to 10-14 MHz if the link is unreliable. The W5100 is always capped at 13 MHz.</div></div>
  </div>
 </section>
 
@@ -401,7 +404,7 @@ async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=
  const w=S.wan;kv('#stWan',[['Interface',ifName[w.iface]],['Status',w.iface==='none'?'<span class="mut">no uplink configured</span>':yes(w.up,'connected','down'+(w.down_s?' for '+dur(w.down_s):''))],['Protocol',w.proto],['Address',w.ip+' / '+w.mask],['Gateway',w.gw],['DNS',w.dns1+', '+w.dns2]]);
  const h=S.halow;kv('#stHalow',[['Mode','<span class="pill">'+h.mode+'</span>'],h.started&&['Status',yes(h.connected,h.mode==='ap'?'running':'connected','not connected')],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)]]);
  const f=S.wifi;kv('#stWifi',[['Mode','<span class="pill">'+f.mode+'</span>'],f.ap_ssid&&['AP SSID',esc(f.ap_ssid)],f.ap_ip&&['AP address',f.ap_ip+' (ch '+f.ap_channel+')'],f.clients&&['AP clients',f.clients.length],f.sta_ssid&&['Uplink',esc(f.sta_ssid)+' — '+yes(f.sta_connected,'connected','not connected')],f.sta_rssi!=null&&['Uplink signal',f.sta_rssi+' dBm, ch '+f.sta_channel]]);
- const e=S.eth;kv('#stEth',[['Mode','<span class="pill">'+e.mode+'</span>'],e.mode!=='off'&&['W5500',e.present?'detected':'<span class="down">not detected</span>'],e.present&&['Link',yes(e.link,e.speed+' Mbps '+(e.full_duplex?'full':'half')+' duplex')],e.present&&['IP',e.ip],e.mac&&['MAC',e.mac]]);
+ const e=S.eth;kv('#stEth',[['Mode','<span class="pill">'+e.mode+'</span>'],e.mode!=='off'&&['Chip',e.present?esc((e.chip||'').toUpperCase())+' detected':'<span class="down">not detected</span>'],e.present&&['Link',e.link_detect===false?(e.w5100&&!e.w5100.alive?yes(false,'','chip not answering'):'not reported by the W5100'):yes(e.link,e.speed+' Mbps '+(e.full_duplex?'full':'half')+' duplex')],e.w5100&&['Frames',e.w5100.rx_frames+' in / '+e.w5100.tx_frames+' out'+(e.w5100.rx_errors+e.w5100.tx_errors?', '+(e.w5100.rx_errors+e.w5100.tx_errors)+' errors':'')],e.present&&['IP',e.ip],e.mac&&['MAC',e.mac]]);
  table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
  table('#clHalow',h.peers?['Peer MAC','RSSI','RX bytes','TX ok/fail']:['MAC','State','AID','RSSI','Noise'],h.peers?h.peers.map(p=>[p.mac,p.rssi+' dBm',bytes(p.rx_bytes),p.tx_ok+' / '+p.tx_fail]):(h.clients||[]).map(c=>[c.mac,c.state,c.aid,c.rssi!=null?c.rssi+' dBm':'—',c.noise!=null?c.noise+' dBm':'—']));
  table('#clWifi',['MAC','RSSI'],(f.clients||[]).map(c=>[c.mac,c.rssi+' dBm']));

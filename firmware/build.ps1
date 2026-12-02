@@ -88,7 +88,8 @@ $CleanArg = @(); if ($Clean) { $CleanArg = @("--clean") }
 Invoke-Native { & $cli --config-file $CliCfg compile @CleanArg --fqbn $Fqbn --output-dir $Out `
   --build-property "build.partitions=default_8MB" --build-property "upload.maximum_size=3342336" `
   --build-property "compiler.c.extra_flags=-MMD -c $PrefixMap" `
-  --build-property "compiler.cpp.extra_flags=-MMD -c $PrefixMap" $Sketch }
+  --build-property "compiler.cpp.extra_flags=-MMD -c $PrefixMap" `
+  --build-property "build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500" $Sketch }
 if ($LASTEXITCODE) { throw "compile failed" }
 
 # 5b) one image for a blank chip (web flasher / esptool at 0x0):

@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.1.0 (2026-12-02)
+
+### Added
+- **W5100 Ethernet support**, for the common red W5100 modules and W5100S chips. A new `esp_eth`
+  MAC/PHY driver (`eth_w5100.cpp`) runs socket 0 in MACRAW mode and is polled, so no INT pin is
+  needed. It recovers the socket after RX/TX errors and re-initialises the chip after a power glitch.
+- **Ethernet → Chip** setting: Auto-detect (default), W5500 or W5100. Auto-detect probes the W5500
+  first, then the W5100.
+- The status shows the detected chip; for a W5100 it also shows frame and error counters.
+
+### Changed
+- Pin and SPI-clock validation messages now say "Ethernet" instead of "W5500".
+- `build.ps1` links with the `--wrap` flags the W5100 driver needs.
+
+### Tested
+- On a red W5100 module wired to an RC32: auto-detect and forced chip, LAN and static WAN, ping,
+  DNS, web UI, 100 parallel requests and 2 minutes of continuous API polling with no RX/TX errors or
+  resets. About 1.1 Mbit/s HTTP from the router at 13 MHz SPI (0.94 Mbit/s at 8 MHz).
+- OTA update over the W5100 (upload at about 1.4 Mbit/s), 10 reboots in a row, and 100 Mbit/s UDP
+  floods: the router stays up and is fully responsive again within seconds.
+- Pulling the module's 5 V: the driver notices within a second or two, resets the chip through
+  /RESET when power returns, and traffic resumes.
+- Unplugging the cable with the W5100 as WAN: the uplink counts as down after 30 s and comes back as
+  soon as frames arrive again.
+- A PC on the W5100 LAN gets a DHCP lease and reaches the internet through the remote unit, the HaLow
+  link and the base unit (about 1.3 Mbit/s HTTPS download).
+
 ## v1.0.0 (2026-12-02)
 
 First public release.
