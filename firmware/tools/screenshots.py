@@ -36,6 +36,7 @@ PAGES = [
     ("11-backup-firmware", "maint", None),
     ("12-diagnostics", "tools", "ping+scan"),
     ("13-log", "log", None),
+    ("14-usb-network", "usb", None),
 ]
 
 

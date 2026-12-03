@@ -96,21 +96,26 @@ check power, solder joints and the pin map.
 3. On the first install, tick **Erase device**. When updating, leave it unticked to keep your settings.
 4. If the port doesn't connect, put the board in download mode: hold **BOOT**, tap **RST**, release
    **BOOT**, and try again. Press **RST** after flashing in that case.
+5. If the unit has the USB network on, its USB-Serial/JTAG port is gone. Press **Reboot for flashing**
+   (Network → USB network) in the web UI, or type `dfu` on the new serial port. The board reboots once
+   with the USB network paused. Then connect to the port that comes back.
+
+The web flasher installs the RC32 image only. For a XIAO, use Option B with the XIAO image.
 
 ### Option B: esptool
 
-Download `HaLowRouter-vX.Y.Z-merged.bin` from the
+Download `HaLowRouter-vX.Y.Z-merged.bin` (on a XIAO: `HaLowRouter-xiao-vX.Y.Z-merged.bin`) from the
 [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) and write it at `0x0`:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.0.0-merged.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.2.0-merged.bin
 ```
 
 The merged image also covers the settings partition, so it resets the configuration. To update and keep
 your settings, flash the separate parts from the release instead:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.0.0.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.2.0.bin
 ```
 
 ### Option C: build from source
@@ -181,7 +186,9 @@ or the WAN, and you can't save a config that leaves no way to reach the admin pa
 
 ### USB HaLow adapter: Seeed XIAO ESP32S3 + Wi-Fi HaLow Module
 
-> **Hardware tests pending.** This build compiles but has not been run on a XIAO yet.
+> **Tested on one XIAO** (region US) as a HaLow client of an RC32 base station, with the USB network
+> on Windows 11, with an earlier 1.2.0 build (before the DHCP address memory was added). Android,
+> Linux and macOS hosts have not been tested with the XIAO.
 
 A Seeed XIAO ESP32S3 with the *Wi-Fi HaLow Module for XIAO* can join your HaLow network as a client
 and give the PC (or Raspberry Pi, or phone) it is plugged into a network connection over USB:
@@ -190,9 +197,11 @@ and give the PC (or Raspberry Pi, or phone) it is plugged into a network connect
  [RC32 Base station] ))) HaLow ((( [XIAO + HaLow module] ──USB-C── PC  (192.168.170.x, DHCP)
 ```
 
-- It needs its own firmware build: `firmware\build.ps1 -Board xiao`, then write
-  `build\xiao\HaLowRouter-xiao-merged.bin` at `0x0` with esptool (Option B above, use the XIAO's
-  serial port). RC32 images do not run on the XIAO, and the web upload refuses them.
+- It needs its own firmware: write `HaLowRouter-xiao-vX.Y.Z-merged.bin` from the
+  [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) at `0x0` with esptool
+  (Option B above, on the XIAO's serial port), or build it with `firmware\build.ps1 -Board xiao`
+  (`build\xiao\HaLowRouter-xiao-merged.bin`). The web flasher installs the RC32 image only. RC32
+  images do not run on the XIAO, and the web upload refuses them.
 - It starts as a HaLow client of SSID `HaLowRouter` / password `halowrouter`, region US, with the
   USB network on. Plug it into the PC, open http://192.168.170.1/ (`admin` / `admin`), set the region
   and your HaLow network on **Wi-Fi HaLow**, and press Save & Apply.
@@ -280,16 +289,18 @@ settings, and **Hardware (advanced)**: the SPI pins and clock. Only change the p
 
 ### USB network
 
+![USB network](screenshots/14-usb-network.png)
+
 Off by default. Set **Mode** to *LAN* and **Save & Apply** to turn the USB-C port into a USB network
 adapter (or over the serial console: `config set {"usb":{"mode":"lan"}}`). After the reboot:
 
-- **Windows 11:** the *USB Serial Device (COMx)* of the board disappears; a new composite device
-  appears with a new COM port (the console) and a network adapter, *UsbNcm Host Device*, which gets an
+- **Windows 11** (tested with an RC32 and a XIAO): the *USB Serial Device (COMx)* of the board disappears; a new composite device
+  appears with a new COM port (the console) and a network adapter, *HaLowRouter HaLowRouter USB network*, which gets an
   address from 192.168.170.100-199. Open http://192.168.170.1. Windows 10 uses the same driver
-  (best effort).
-- **Linux / Raspberry Pi:** a new `ethX` / `enx...` interface (driver `cdc_ncm`) plus `/dev/ttyACM0`.
+  (not tested).
+- **Linux / Raspberry Pi (not tested):** a new `ethX` / `enx...` interface (driver `cdc_ncm`) plus `/dev/ttyACM0`.
   NetworkManager and dhcpcd pick up the lease on their own.
-- **Android:** plug it in with a USB-C cable or an OTG adapter. Recent phones show it as Ethernet and
+- **Android** (tested with an RC32): plug it in with a USB-C cable or an OTG adapter. Recent phones show it as Ethernet and
   can use it for internet.
 - **macOS:** should appear as a USB 10/100 LAN adapter (not tested).
 
@@ -362,7 +373,9 @@ example `CET-1CEST,M3.5.0,M10.5.0/3`), and the admin username and password.
 ![Backup and firmware](screenshots/11-backup-firmware.png)
 
 **Download backup** / **Restore backup** (the configuration as JSON), **Firmware upgrade** (upload
-`HaLowRouter-vX.Y.Z.bin` from a release; it's the same file the build calls `HaLowRouter.ino.bin`),
+`HaLowRouter-vX.Y.Z.bin` from a release, or `HaLowRouter-xiao-vX.Y.Z.bin` on a XIAO; the build calls
+them `build\HaLowRouter.ino.bin` and `build\xiao\HaLowRouter-xiao.bin`. From v1.2.0 on the upload
+refuses an image for another board),
 **Reboot** and **Factory reset**.
 
 ### Diagnostics
@@ -383,7 +396,14 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
 - **Firmware update over the network:** download `HaLowRouter-vX.Y.Z.bin` from the
   [releases page](https://github.com/oshri-almog/HaLowRouter/releases) and upload it under **Backup &
   Firmware → Firmware upgrade**. Settings are kept. This also works across the HaLow link, for example
-  to update the remote from the base's network.
+  to update the remote from the base's network. On a XIAO, upload `HaLowRouter-xiao-vX.Y.Z.bin`.
+  **Never upload a `*-xiao*.bin` file to an RC32:** an RC32 on v1.1.0 or older does not check the
+  board. It installs the image and loses HaLow, Wi-Fi and Ethernet until it is reflashed over USB on
+  site. Update every RC32 to the RC32 1.2.0 image first.
+- **Updating from v1.1.0 or older:** a saved Wi-Fi AP channel 12 or 13 is moved to 11 at boot, and a
+  unit with an enabled UDP 5356 port forward keeps its rules and starts with client-list sharing off.
+  Both are reported as a config warning. A backup file from an older version with Wi-Fi channel 12 or
+  13 cannot be restored: change `wifi.ap_channel` in the file first.
 - **Backup:** **Backup & Firmware → Download backup**. Restore it with **Restore backup** on the same page. It contains your
   Wi-Fi and HaLow passwords, so store it safely.
 - **Factory reset**, any of these:

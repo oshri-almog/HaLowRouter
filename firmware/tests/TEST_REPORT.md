@@ -123,9 +123,79 @@ the main ones:
 - The W5500 on COM5 did not answer on SPI. It needs a wiring or solder check before Ethernet can
   be tested on hardware.
 
+## v1.2.0 runs (2026-12-03)
+
+The same two RC32 units, both on 1.2.0 (BASE was updated over serial with the split parts, so its
+settings were kept), an Android phone as the test client, and a Seeed XIAO ESP32S3 + Wi-Fi HaLow
+Module on the PC's USB port as a third HaLow station of BASE. A W5100 module was wired to REMOTE
+(`HIL_ETH=w5100`). The suite now has 13 groups (new: `clients` and `usb`).
+
+| Run | Groups | Result |
+|---|---|---|
+| Full run 1 | all 13 | 173 passed, 3 failed, 2 skipped |
+| Rerun | net, halow, ota, stress | 33 passed, 3 failed |
+| Rerun | net, ota, halow | 32 passed, 1 failed |
+| Rerun (twice) | net | 14/14 |
+| Full run 2 | all 13 | 172 passed, 4 failed, 2 skipped |
+| Final rerun | clients, fwd, wifi, ota, stress | 37 passed, 0 failed, 1 skipped |
+| Stable DHCP regression | api, net, dns, clients, fwd, sys, e2e, ota | 82 passed, 2 failed, 1 blocked, 1 skipped |
+| Stable DHCP rerun | net, clients | 27 passed, 1 failed, 1 skipped |
+
+Every group passed in at least one run.
+- **HaLow loss.** Most failures were lost pings or low throughput across HaLow: the 20-ping test
+  through BASE, channels 28 and 44 / 8 MHz, the static HaLow client and the 300-ping stress test.
+  Each passed in another run. The RAM guard's drop counters stayed at zero, and turning the XIAO's
+  HaLow off did not change the loss. The two RC32s sit at about -1 dBm from each other (see the
+  measured performance above).
+- **Other failures**, all passed in later runs: the Ethernet check in the first two runs (bench setup
+  of the W5100), the max-stations test (the XIAO took REMOTE's only slot), and one garbage-image OTA
+  request that timed out over HaLow.
+- **Test-suite fixes** in `hil.py`: the XIAO took 192.168.150.100, the address the suite assumed for
+  REMOTE, so the suite now reads REMOTE's address from its console; the phone joins BASE's AP with a
+  shell command (it works behind the lock screen); the max-stations test counts every station; the
+  port-forward test re-checks its target after BASE reboots; the factory-reset test restores the
+  W5100 setup (8 MHz SPI) when `HIL_ETH=w5100` is set; damaged serial replies are retried.
+- **Skipped:** REMOTE's own devices on BASE (REMOTE had no client), and internet from the USB address
+  (the XIAO had *Offer default gateway* off on the test PC). **Blocked:** DNS forwarding upstream
+  once, with no answer from the uplink at that moment.
+- **Stable DHCP** (on BASE): REMOTE and the XIAO kept their addresses across reboots, also when the
+  XIAO asked first; a Wi-Fi AP client kept its address, also after its reservation had expired. In
+  the regression the DNS failure (unit names, case-insensitive) passed on rerun, and the 20-ping test
+  to REMOTE also failed before the change (7% loss to REMOTE, 0% to the XIAO over the same link).
+
+### USB network adapter
+
+| Unit | Host | Result |
+|---|---|---|
+| RC32 (REMOTE) | Windows 11 | 15/15 `usb` checks. No driver install; the PC reached the internet through USB, HaLow and BASE at about 4.1 Mbit/s. With *Offer default gateway* off the PC kept its own internet. |
+| RC32 (REMOTE) | Android phone, powered OTG cable | Shown as `eth0` with a DHCP lease, used as the default network with internet. About 2.1 Mbit/s fetching the web UI. No USB stalls; 4 frames dropped, probably while the phone attached. |
+| XIAO | Windows 11 | 14 passed, 1 skipped in both full runs (the internet check, gateway off). About 3 Mbit/s web UI throughput. |
+
+- The ping sizes around the 64-byte USB packet boundary (1374-1472 byte payloads) pass.
+- Flashing without the buttons on an RC32: `arduino-cli upload ... UploadMode=cdc` (full flash in
+  35 s), the `dfu` command, *Reboot for flashing* and the 1200-baud touch.
+- Boot-loop safe mode on an RC32: after three forced crashes the fourth boot came up on the plain
+  USB-Serial/JTAG port; a reboot turned USB networking back on.
+- Not tested: Linux / Raspberry Pi, Windows 10, macOS.
+
+### Seeed XIAO ESP32S3 + Wi-Fi HaLow Module
+
+- Flashed with esptool over its USB-Serial/JTAG port without the buttons (staging image), then
+  `usb.mode` set to `lan` from the console.
+- The boot log shows the Morse backend, the 2.4 GHz radio off and the SAR-ADC entropy source on. It
+  joined BASE (region US) as a HaLow client about 11 s after boot. From the XIAO, pings to BASE and
+  to the internet and DNS lookups worked.
+- *Reboot for flashing* brought the USB-Serial/JTAG port back, esptool reached the chip, and a
+  reset turned USB networking back on.
+- It restarted once during a run: its gateway watchdog recovering after BASE rebooted.
+- It ran a 1.2.0 build from before the stable-DHCP change. The release image builds and passes the
+  link-time checks but was not run on the XIAO.
+- Not tested: Android and Linux hosts, web OTA on the XIAO, the HaLow crash-loop guard, regions CA
+  and AU.
+
 ## Files
 
-- `tests/hil.py`: the hardware test suite (11 groups). `tests/stall.py`: AP-reboot recovery test.
+- `tests/hil.py`: the hardware test suite (13 groups). `tests/stall.py`: AP-reboot recovery test.
   `tests/followup.py`: isolation checks.
 - `tests/logs/`: logs of the final runs.
 - `tests/review_findings.json`: the first review's confirmed findings.

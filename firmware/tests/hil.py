@@ -220,7 +220,7 @@ SHELL_JOIN_OK = None   # did `cmd wifi connect-network` route shell traffic on t
 def phone_join_base(timeout=90):
     """Make the phone (re)join BASE's AP. Newer Android routes shell traffic over a network
     joined with `cmd wifi connect-network` (that also works behind a locked screen); older
-    versions (the S10's Android 12) only do so for a network picked in the Settings UI, so
+    versions (such as Android 12) only do so for a network picked in the Settings UI, so
     tap it there when the shell join is not enough."""
     def joined():
         return '"HaLowRouter-DDC4"' in adb("cmd wifi status") and "192.168.4." in adb("ip -4 addr show wlan0") \

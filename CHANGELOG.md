@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.2.0 (unreleased)
+## v1.2.0 (2026-12-03)
 
 ### Added
 - **Network-wide client list.** The *Clients & Leases* page now lists every device in the whole
@@ -8,7 +8,8 @@
   the gateway's devices and those of the other remotes. Units exchange their lists over UDP port 5356
   (each unit reports to its uplink gateway every 10 s, and the gateway answers with its view of the
   network). New *Routers in this network* table with each unit's address, parent, firmware and last
-  report.
+  report. Devices are kept for up to 2 hours after they were last seen. The exchange is not
+  authenticated (display data only), and one message is limited to 16 datagrams (about 200 devices).
 - **Ethernet devices** table (devices with a lease, and devices with static addresses seen in the ARP
   table). A USB table appears automatically once a unit reports devices on a USB network interface.
 - **Hostname** and **Connected through** (router unit + interface) columns in every client table.
@@ -26,25 +27,33 @@
   - `usb.offer_gateway` (default on): off = DHCP offers no default gateway, so the host keeps its own
     internet connection and over USB reaches only the router itself (web UI, DNS, API); the router's
     other LANs need a static route on the host via the router's USB address.
-  - Windows 11, Linux and Android bind their built-in NCM drivers; Windows 10 is matched through a
-    Microsoft OS 2.0 descriptor (WINNCM). macOS should work (untested).
+  - Windows 11 and Android bind their built-in NCM drivers (tested). Linux (`cdc_ncm`) should bind its
+    driver too, and Windows 10 is matched through a Microsoft OS 2.0 descriptor (WINNCM); neither is
+    tested, nor is macOS.
   - The console and flashing move to the new serial port. Opening it at 1200 baud (or
-    `arduino-cli upload ... :UploadMode=cdc`, which waits for the port), the `dfu` command or the web
-    UI's *Reboot for flashing* button reboot the board once with USB networking paused: the
+    `arduino-cli upload ... :UploadMode=cdc`, which waits for the port), esptool's DTR/RTS reset
+    sequence, the `dfu` command or the web UI's *Reboot for flashing* button (`POST /api/usb/flashmode`)
+    reboot the board once with USB networking paused: the
     USB-Serial/JTAG port comes back and the board is flashed on it as usual, without the BOOT button.
     The next reset turns USB networking back on.
   - A boot guard and a restart handler give the USB port back to USB-Serial/JTAG whenever the
     firmware restarts or USB networking is off.
+  - Safe mode: after 3 crashes in a row within 2 minutes of boot, the next boot keeps USB networking
+    off, so the USB-Serial/JTAG port stays reachable. `usb.paused` in `/api/status` (`maintenance` or
+    `safe_mode`) and the Overview page show such a boot.
   - TX stall watchdog (reconnects the device if the host stops taking data, with back-off), and
     frame/drop/stall counters in a new `usb` object of `/api/status` and on the Overview page.
   - The USB host appears on the *Clients & Leases* page (interface `usb`).
   - Uses TinyUSB master @ `9adcc9304f` (pruned, vendored in `firmware/libraries/TinyUSB_HaLow`).
-- **Seeed XIAO ESP32S3 + Wi-Fi HaLow Module** (hardware tests pending): a separate build,
+  - USB IDs: Espressif VID 0x303A with the development PID 0x4071 (no dedicated PID yet).
+- **Seeed XIAO ESP32S3 + Wi-Fi HaLow Module** : a separate build,
   `build.ps1 -Board xiao`, that turns the XIAO into a USB HaLow adapter: HaLow client uplink, USB
   network LAN (on by default), 2.4 GHz Wi-Fi radio never initialised, no Ethernet, HaLow regions
   US/CA/AU only (the module's Morse Micro BCF `bcf_mf16858`, linked from `firmware/boards/xiao/`).
-  Output in `firmware/build/xiao/`. `-XiaoStaging` builds a first-flash image with the USB network
-  off and remote admin on.
+  Output in `firmware/build/xiao/` (`HaLowRouter-xiao.bin` for web OTA, `HaLowRouter-xiao-merged.bin`
+  for a first flash at 0x0). It starts as a HaLow client of the default HaLow network (region US),
+  hostname `halow-xiao-XXXX`. `-XiaoStaging` builds a first-flash image into
+  `firmware/build/xiao-staging/` with the USB network off and remote admin on.
 - **Morse HaLow backend** (`halow_morse.cpp`): HaLow station on the Morse Micro driver libraries
   (`mmhal`/`mmwlan`/`mmipal`) without Heltec's `HaLow` library. Used by the XIAO build, and available
   for the RC32 with `build.ps1 -HalowBackend morse` (HaLow off / client only). It runs in its own task
@@ -63,6 +72,12 @@
   Wi-Fi, Ethernet the firmware supports; the web UI hides what is unavailable), `wifi.radio_init`;
   on Morse builds `halow.backend_state`, `halow.error`, `halow.power_save`, `halow.bcf`. The boot log
   prints the image tag.
+- Web UI: the header shows the board and HaLow backend next to the firmware version. *Quick Setup* has
+  a *USB HaLow adapter* preset on boards without 2.4 GHz Wi-Fi (XIAO). The USB LAN is checked for
+  overlap with the other LANs before saving.
+- Serial console test commands, not listed by `help`: `crashtest` crashes and restarts the unit (to
+  test the safe mode that keeps USB networking off for one boot after 3 crashes in a row), and on
+  Morse builds `halowtest guard` tests the HaLow bring-up guard.
 
 ### Changed
 - `build.ps1` passes `--libraries firmware/libraries` (vendored TinyUSB). Arduino IDE users copy
@@ -73,8 +88,11 @@
   (reported as a config warning); remove or change the rule to turn sharing on.
 - `build.ps1` takes `-Board rc32|xiao`, `-HalowBackend heltec|morse`, `-XiaoStaging` and
   `-ExtraDefines`; without them it builds the RC32 image exactly as before (same output folder). Other
-  variants build into `firmware/build/<variant>/` and the post-link checks verify the image tag and the
-  flash header of every variant.
+  variants build into `firmware/build/<name>/` (`rc32-morse`, `xiao` or `xiao-staging`; `-ExtraDefines`
+  appends `-custom`, and on the default RC32 build gives `rc32-heltec-custom`), with that name in the
+  file names (`HaLowRouter-<name>.bin`, `HaLowRouter-<name>-merged.bin`). `-Clean` on the default build
+  keeps those folders. The post-link checks verify the image tag, the flash header and the HaLow RAM
+  guard wraps of every variant.
 - On the Morse backend the HaLow interface is IPv4 only (Heltec's library also autoconfigures IPv6).
   Morse HaLow scans report the channel number from the regulatory database.
 - The Wi-Fi AP channel is limited to 1-11 (was 1-13). The firmware sets no Wi-Fi country, and the
@@ -88,9 +106,10 @@
   leases in RAM, so after a restart (settings applied, OTA update, power cut) a remote unit or other
   device often came back on another address and port forwards to it stopped working. Each unit now
   keeps the last address of up to 64 devices in flash (`dhcpkeep.cpp`): when a DHCP server starts,
-  those addresses are reserved (at most half the pool), and a device gets its remembered address
+  those addresses are reserved (at most 8 per LAN and at most half the pool), and a device gets its remembered address
   back, or else the address it asks for, if it is free and in the pool. An address a device declines
-  as in use is dropped. A factory reset clears the table.
+  as in use is dropped, and for 10 minutes it is not kept for any device. The table is written to
+  flash at most 10 times an hour. A factory reset clears the table.
 - **Internal RAM exhaustion under LAN traffic** (both HaLow backends). Every HaLow packet is held in
   internal RAM, and the Morse driver's packet pools are limited only by count, so a phone on the Wi-Fi
   AP sending faster than the HaLow link drains could take free internal RAM from about 100 KB to under
@@ -100,6 +119,47 @@
   packet, and below 16 KB most new HaLow RX frames are dropped. The Wi-Fi driver gets 16 dynamic TX
   buffers instead of 32. Counters are in a new `mem` object of `/api/status`. Under a combined phone
   download + UDP flood test the lowest free internal RAM stayed at 27-35 KB and HaLow stayed connected.
+- **Web UI: a failed firmware upload showed "Update failed: update failed: ...".** The message now
+  appears once (for example "Update failed: wrong firmware for this board: ..."), or as
+  "Update failed: HTTP <code>" when the reply has no error text.
+
+### Docs
+- **Live web UI demo** on GitHub Pages (`docs/demo/`, linked from the README, the firmware README and
+  the web flasher page). It is the real web UI against a router simulated in the browser, as an RC32
+  base unit or a XIAO adapter: settings, reboots, scans, ping, firmware upload checks, backup and
+  factory reset. Nothing leaves the browser. `firmware/tools/build_demo.py` rebuilds
+  `docs/demo/index.html` from `firmware/web/index.html`.
+- `firmware/tools/mock_server.py --board xiao` simulates a XIAO unit; the RC32 sample now includes a
+  remote unit's shared client list.
+- Setup guide: new sections for the USB network and the XIAO adapter; the *Clients & Leases* and
+  *DHCP & DNS* sections describe the network-wide client list and the `.lan` names.
+
+### Tested
+- Two RC32 units (base station and remote) on 1.2.0 with the hardware-in-the-loop suite and an
+  Android phone as the test client: two full runs (13 groups, 178 checks each) and reruns of the
+  affected groups. Every group passed in at least one run. The failures were test-suite problems
+  (fixed in `hil.py`) or HaLow packet loss between two radios a few centimetres apart.
+- Stable DHCP addresses on the base station: the remote and the XIAO kept their addresses across
+  reboots, also when the XIAO asked first, and a Wi-Fi AP client got its address back after its
+  reservation had expired. Regression (api, net, dns, clients, fwd, sys, e2e, ota): 82 passed,
+  2 failed. The DNS failure passed on rerun; the 20-ping test across HaLow also failed before the
+  change.
+- USB network on an RC32: Windows 11 (15/15 HIL `usb` checks, internet through the HaLow link at
+  about 4 Mbit/s; turning *Offer default gateway* off also tested) and an Android phone on a powered
+  OTG cable (Ethernet, internet). Flashing without the buttons in all four ways, and the boot-loop
+  safe mode after three forced crashes.
+- Seeed XIAO ESP32S3 + Wi-Fi HaLow Module: flashed without the buttons, joined an RC32 base station
+  as a HaLow client (region US, 2.4 GHz radio off), USB network on Windows 11 (14 HIL `usb` checks
+  passed, the internet check skipped), *Reboot for flashing*, and reconnecting after the base station
+  rebooted. It ran as a third HaLow station during the full HIL runs. This was an earlier 1.2.0
+  build, before the DHCP address memory was added; the release image builds and passes the
+  link-time checks but was not run on the XIAO.
+- An RC32 refuses a XIAO image in a web firmware update.
+- Morse backend on an RC32: WPA3 association, DHCP, NAPT and DNS for a USB host, HaLow scan,
+  reconnecting about 7 s after the base station rebooted, and web updates from Heltec to Morse and
+  back.
+- Not tested: the USB network on Linux, Windows 10 and macOS; the XIAO with Android or Linux hosts;
+  web OTA on the XIAO; the HaLow crash-loop guard; regions CA and AU on the XIAO.
 
 ## v1.1.0 (2026-12-02)
 

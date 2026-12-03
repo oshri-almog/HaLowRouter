@@ -38,5 +38,7 @@ antenna on the U.FL connector.
 ## License
 
 The BCF is Morse Micro material under the Morse Micro Binary Distribution License
-(use with hardware containing a Morse Micro chip; the module has an MM6108). Check the
-license's redistribution terms before attaching the `.a` or `.mbin` to a public release.
+([LICENSE-MorseMicroBDL.txt](LICENSE-MorseMicroBDL.txt), copied from Heltec's ESP_HaLow core). It
+may be redistributed complete and unmodified, only for use with hardware that has a Morse Micro
+HaLow chip (the module has an MM6108), with a copy of the license. The XIAO release images contain
+it, and the license is attached to each release.

@@ -62,6 +62,7 @@ a{color:var(--acc)}
   </ol>
  </div>
  <div class="note">If the port doesn't appear or connecting times out, put the board in download mode: hold <b>BOOT</b>, tap <b>RST</b>, release <b>BOOT</b>, then try again. Press <b>RST</b> once after flashing in that case.</div>
+ <div class="note">This page installs the RC32 image only. For the Seeed XIAO ESP32S3 + Wi-Fi HaLow Module, write <code>HaLowRouter-xiao-vX.Y.Z-merged.bin</code> from the <a href="https://github.com/oshri-almog/HaLowRouter/releases/latest">latest release</a> at <code>0x0</code> with <code>esptool</code>, as in the <a href="https://github.com/oshri-almog/HaLowRouter/blob/main/docs/SETUP.md#usb-halow-adapter-seeed-xiao-esp32s3--wi-fi-halow-module">setup guide</a>. If a unit has the USB network on, press <b>Reboot for flashing</b> on its <b>USB network</b> page (or type <code>dfu</code> on its serial port) first, then connect to the serial port that appears.</div>
 </div>
 
 <div class="card">
@@ -82,9 +83,9 @@ a{color:var(--acc)}
   <tr><td><code>0x0</code></td><td>bootloader.bin</td><td>ESP32-S3 second-stage bootloader</td></tr>
   <tr><td><code>0x8000</code></td><td>partitions.bin</td><td>8 MB partition table (two 3.2 MB OTA slots)</td></tr>
   <tr><td><code>0xe000</code></td><td>boot_app0.bin</td><td>Selects the first app slot</td></tr>
-  <tr><td><code>0x10000</code></td><td>firmware.bin</td><td>HaLowRouter application</td></tr>
+  <tr><td><code>0x10000</code></td><td>firmware.bin</td><td>HaLowRouter application (RC32 build)</td></tr>
  </table></div>
- <p class="mut">Settings live in the NVS partition at <code>0x9000</code>, which is only cleared when you choose Erase. The same files, plus a single merged image for <code>esptool</code>, are attached to each <a href="https://github.com/oshri-almog/HaLowRouter/releases">GitHub release</a>.</p>
+ <p class="mut">Settings live in the NVS partition at <code>0x9000</code>, which is only cleared when you choose Erase. The same files (the application as <code>HaLowRouter-vX.Y.Z.bin</code>) and a merged image for <code>esptool</code>, plus the XIAO images from v1.2.0 on, are attached to each <a href="https://github.com/oshri-almog/HaLowRouter/releases">GitHub release</a>.</p>
 </div>
 
 <div class="card">
@@ -103,6 +104,7 @@ a{color:var(--acc)}
   <a href="screenshots/11-backup-firmware.png"><img src="screenshots/11-backup-firmware.png" alt="Backup and Firmware page" loading="lazy">Backup &amp; Firmware</a>
   <a href="screenshots/12-diagnostics.png"><img src="screenshots/12-diagnostics.png" alt="Diagnostics page" loading="lazy">Diagnostics</a>
   <a href="screenshots/13-log.png"><img src="screenshots/13-log.png" alt="System Log page" loading="lazy">System Log</a>
+  <a href="screenshots/14-usb-network.png"><img src="screenshots/14-usb-network.png" alt="USB network page" loading="lazy">USB network</a>
   <a href="screenshots/01-overview-dark.png"><img src="screenshots/01-overview-dark.png" alt="Overview page in dark mode" loading="lazy">Overview (dark mode)</a>
  </div>
 </div>

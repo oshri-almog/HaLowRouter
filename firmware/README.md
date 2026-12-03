@@ -102,7 +102,7 @@ The output is `firmware\build\HaLowRouter.ino.bin`. Upload this file under **Bac
 Firmware upgrade** for later updates. `firmware\build\HaLowRouter-merged.bin` is a full image for a
 blank board (write it at `0x0`). Prebuilt files are on the
 [releases page](https://github.com/oshri-almog/HaLowRouter/releases), and the
-[web flasher](https://oshri-almog.github.io/HaLowRouter/) installs them from the browser.
+[web flasher](https://oshri-almog.github.io/HaLowRouter/) installs the RC32 image from the browser.
 
 Other builds (each in its own folder under `firmware\build`, the default build is unchanged):
 `.\build.ps1 -Board xiao` for the Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (see
@@ -326,8 +326,10 @@ USB device: **CDC-NCM** (network) and **CDC-ACM** (console). The router treats i
 
 ## Seeed XIAO ESP32S3 + Wi-Fi HaLow Module
 
-> **Hardware tests pending.** The XIAO build compiles and passes the link-time checks below, but it
-> has not been run on a XIAO yet.
+> **Tested on one XIAO** (region US) as a HaLow client of an RC32 base station, with the USB network
+> on Windows 11; see the [test report](tests/TEST_REPORT.md#v120-runs-2026-12-03). That run used an
+> earlier 1.2.0 build, before the DHCP address memory was added. Not tested: Android and Linux hosts,
+> web OTA on the XIAO, and the HaLow crash-loop guard.
 
 The Seeed XIAO ESP32S3 with the *Wi-Fi HaLow Module for XIAO* (Quectel FGH100M-H = Morse Micro
 MF16858, MM6108 chip) runs HaLowRouter as a **USB HaLow adapter**: it joins a HaLow network as a
@@ -403,7 +405,9 @@ is allowed.
 - Power the XIAO from USB: the module's PA is fed from the 5 V pin, so on battery only it transmits
   far too weakly. Never transmit without an antenna on the U.FL connector.
 - GPIO 1-5 and 7-9 belong to the module (GPIO3 is its IRQ line); GPIO 6, 43 and 44 are free.
-- The first flash is done with esptool (or the merged image) over the XIAO's USB-Serial/JTAG port.
+- The first flash is done with esptool over the XIAO's USB-Serial/JTAG port: write the release's
+  `HaLowRouter-xiao-vX.Y.Z-merged.bin` (or the build's `build\xiao\HaLowRouter-xiao-merged.bin`) at
+  `0x0`. The web flasher installs the RC32 image only.
   `.\build.ps1 -Board xiao -XiaoStaging` builds an image that starts with the USB network off and
   remote admin on (console on USB-Serial/JTAG), for bringing up a new unit before switching
   `usb.mode` to `lan`.
@@ -415,7 +419,8 @@ is allowed.
 - **USB network adapter**: full speed only (12 Mbit/s bus, about 5 Mbit/s of IP traffic). With it on,
   the USB-Serial/JTAG port is gone until the next boot with it off, so flash through the 1200-baud
   touch, web OTA or BOOT+RST. No USB WAN (tethering to a phone) yet. Windows 10's NCM driver has a
-  known problem with host-to-device transfers that are an exact multiple of 64 bytes.
+  known problem with host-to-device transfers that are an exact multiple of 64 bytes. Tested on
+  Windows 11 and Android only; Linux, Windows 10 and macOS are not tested.
 - **This is an L3 router, not a bridge.** Each interface is its own subnet. Transparent L2 bridging
   of Ethernet over HaLow needs 4-address/WDS support, which the Heltec library does not expose.
 - **Throughput**: Heltec measures about 6.5 Mbit/s TCP at 8 MHz bandwidth, and range trades against
