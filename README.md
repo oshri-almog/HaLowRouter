@@ -25,8 +25,12 @@ choose the role of each one in the browser.
 - **2.4 GHz Wi-Fi:** AP, client uplink with scan, or both at once.
 - **Ethernet on SPI3:** a W5500 (the hat) or a common W5100 module, detected automatically; WAN or LAN,
   with configurable pins.
-- **Router services:** port forwarding (16 TCP/UDP rules), DNS proxy with local names (`router.lan`),
-  mDNS, NTP, uplink watchdog, HaLow link watchdog.
+- **USB network adapter (optional):** plug a PC, Raspberry Pi or Android phone into the USB-C port and
+  it gets a routed LAN (CDC-NCM, about 5 Mbit/s) plus a serial console on the same cable.
+- **Network-wide client list:** every unit lists every device in the network (HaLow, Wi-Fi, Ethernet)
+  with its hostname and the router it is connected through; the units share their lists over UDP.
+- **Router services:** port forwarding (16 TCP/UDP rules), DNS proxy with local names (`router.lan`,
+  `<device>.lan`), mDNS, NTP, uplink watchdog, HaLow link watchdog.
 - **Admin:** Basic auth, CSRF and DNS-rebinding protection, remote admin off by default, OTA firmware
   update, config backup/restore, factory reset (web, button or serial), system log, ping, serial console.
 - **Quick Setup presets:** base station, remote/client, Wi-Fi uplink, mesh gateway, mesh point.
@@ -76,6 +80,8 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | Internet through a two-unit HaLow link | Tested: DHCP, DNS, ping and HTTP through both units' NAT. About 1 Mbit/s HTTP at 4-8 MHz on a bench. |
 | W5500 Ethernet | Firmware support complete, and absence detection tested. **Not yet verified on hardware**: the test module didn't answer on SPI. |
 | W5100 Ethernet (v1.1.0) | Tested on a red W5100 module wired to an RC32: auto-detect and forced mode, LAN and static WAN, ping, DNS, web UI, OTA update over Ethernet, 8 and 13 MHz SPI, 10/10 cold boots, 100 Mbit/s UDP floods, module power loss (recovered through /RESET) and cable unplug on the WAN (down after 30 s, up on replug), and a PC on the W5100 LAN getting a DHCP lease and reaching the internet through both units' NAT and the HaLow link (about 1.3 Mbit/s HTTPS), with no driver errors. |
+| USB network adapter (v1.2.0) | Firmware complete and builds; **hardware tests pending** (Windows 11, Android, Linux; Windows 10 best effort). Off by default. |
+| Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (v1.2.0) | Separate build (`build.ps1 -Board xiao`): a USB HaLow adapter (HaLow client uplink, USB network LAN, 2.4 GHz Wi-Fi off, regions US/CA/AU) on a license-free Morse Micro driver backend. Builds and passes the compile-only checks; **hardware tests pending**. See [firmware/README.md](firmware/README.md#seeed-xiao-esp32s3--wi-fi-halow-module). |
 | W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
 
 ## Repository layout
@@ -85,6 +91,8 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | `firmware/HaLowRouter/` | Arduino sketch (C++): config, network manager, DNS proxy, port forwarding, web server |
 | `firmware/web/index.html` | The web UI (single file, embedded gzipped into the firmware) |
 | `firmware/build.ps1` | Windows build/flash script: fetches arduino-cli, the Heltec core and the toolchain |
+| `firmware/boards/xiao/` | XIAO ESP32S3 board files: variant header, partition table, the module's Morse Micro BCF |
+| `firmware/libraries/` | Vendored, pruned TinyUSB (USB network adapter), passed to the build with `--libraries` |
 | `firmware/tools/` | UI embedder, mock API server, screenshot script, serial console |
 | `firmware/tests/` | Hardware-in-the-loop test suite, logs and test report |
 | `hardware/` | W5500 hat: KiCad project, Gerbers, PDFs, renders, generator script |
@@ -96,6 +104,7 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 cd firmware
 .\build.ps1             # first run downloads the toolchain, then compiles
 .\build.ps1 -Port COM5  # compile and flash
+.\build.ps1 -Board xiao # Seeed XIAO ESP32S3 + Wi-Fi HaLow Module build (hardware tests pending)
 ```
 
 Details, the Arduino IDE route and the source layout are in [firmware/README.md](firmware/README.md).
@@ -104,7 +113,7 @@ Details, the Arduino IDE route and the source layout are in [firmware/README.md]
 
 Built on Heltec's [ESP_HaLow](https://github.com/HelTecAutomation/ESP_HaLow) Arduino core, which includes
 Morse Micro's HaLow driver and Espressif's ESP-IDF. Release binaries contain those components under their
-own licenses. The web flasher uses [ESP Web Tools](https://esphome.github.io/esp-web-tools/).
+own licenses. The USB network adapter uses [TinyUSB](https://github.com/hathach/tinyusb) (MIT). The web flasher uses [ESP Web Tools](https://esphome.github.io/esp-web-tools/).
 
 The firmware, tools, documentation and hardware design in this repository are released under the
 [MIT License](LICENSE).

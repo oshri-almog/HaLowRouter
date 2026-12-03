@@ -1,6 +1,6 @@
-// HaLow.h must come first: it sets LWIP_NETIF_LINK_CALLBACK before lwIP headers
+// halow_if.h must come first: it sets LWIP_NETIF_LINK_CALLBACK before lwIP headers
 // so struct netif matches the precompiled libraries.
-#include <HaLow.h>
+#include "halow_if.h"
 #include <WiFi.h>
 #include <ETH.h>
 #include "eth_w5100.h"
@@ -27,13 +27,25 @@
 #include "netmgr.h"
 #include "logbuf.h"
 #include "portfwd.h"
+#include "clients.h"
+#include "usbnet.h"
+#include "imgtag.h"
+#include "memguard.h"
+#include <esp_heap_caps.h>
+#if HLR_HALOW_MORSE
+#include <bootloader_random.h>
+#endif
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
-enum LanIdx { LAN_ETH = 0, LAN_WIFI = 1, LAN_HALOW = 2, LAN_COUNT = 3 };
-static const char *const kLanName[LAN_COUNT] = {"eth", "wifi", "halow"};
+enum LanIdx { LAN_ETH = 0, LAN_WIFI = 1, LAN_HALOW = 2, LAN_USB = 3, LAN_COUNT = 4 };
+static const char *const kLanName[LAN_COUNT] = {"eth", "wifi", "halow", "usb"};
+// the client registry uses LAN indexes as its interface ids
+static_assert((int)LAN_ETH == (int)CIF_ETH && (int)LAN_WIFI == (int)CIF_WIFI && (int)LAN_HALOW == (int)CIF_HALOW &&
+                  (int)LAN_USB == (int)CIF_USB && (int)LAN_COUNT == (int)CIF_COUNT,
+              "LanIdx != ClientIf");
 
 static SPIClass s_ethSpi(HSPI);       // SPI3: HaLow owns SPI2
 static bool s_ethStarted = false;
@@ -49,12 +61,13 @@ static bool s_halowStarted = false;
 static bool s_halowDhcpOn = false;
 static uint32_t s_wanLostSince = 0;   // millis() when WAN went down (0 = up)
 
-// ETH DHCP server (the Wi-Fi AP uses esp_netif's, HaLow has its own)
-static dhcps_t *s_ethDhcps = nullptr;
-static uint32_t s_ethDhcpsIp = 0;
+// Raw lwIP DHCP servers for the ETH and USB LANs (the Wi-Fi AP uses esp_netif's,
+// HaLow has its own). Only touched from the tcpip thread.
+static dhcps_t *s_lanDhcps[LAN_COUNT] = {};
+static uint32_t s_lanDhcpsIp[LAN_COUNT] = {};
 
 // Applied routing state (only touched from the tcpip thread)
-static uint32_t s_naptIp[LAN_COUNT] = {0, 0, 0};
+static uint32_t s_naptIp[LAN_COUNT] = {};
 static uint32_t s_upstreamApplied = 0;
 static uint32_t s_lanDnsApplied = 0;   // DNS handed out by LAN DHCP servers (proxy off)
 
@@ -88,6 +101,7 @@ static void leaseRecord(uint8_t iface, const uint8_t mac[6], uint32_t ip) {
   s_leases[slot].ip = ip;
   s_leases[slot].seenMs = millis();
   portEXIT_CRITICAL(&s_leaseMux);
+  clientsNoteLease(iface, mac, ip);
 }
 
 static String macStr(const uint8_t *m) {
@@ -96,7 +110,9 @@ static String macStr(const uint8_t *m) {
   return String(b);
 }
 
+#if !HLR_HALOW_MORSE   // mesh peers only
 static bool parseMac(const char *s, uint8_t out[6]) { return configParseMac(s, out); }
+#endif
 
 // ---------------------------------------------------------------------------
 // Interface helpers
@@ -107,6 +123,7 @@ static bool lanActive(int i) {
     case LAN_ETH: return cfg.eth.mode == ETH_LAN;
     case LAN_WIFI: return cfg.wifi.mode == WIFI_AP_M || cfg.wifi.mode == WIFI_APSTA_M;
     case LAN_HALOW: return cfg.halow.mode == HALOW_AP || cfg.halow.mode == HALOW_MESH_GW;
+    case LAN_USB: return cfg.usb.mode == USB_LAN;
   }
   return false;
 }
@@ -114,6 +131,7 @@ static bool lanActive(int i) {
 static const LanCfg &lanCfg(int i) {
   if (i == LAN_ETH) return cfg.eth.lan;
   if (i == LAN_WIFI) return cfg.wifi.lan;
+  if (i == LAN_USB) return cfg.usb.lan;
   return cfg.halow.lan;
 }
 
@@ -126,7 +144,8 @@ static struct netif *lanNetif(int i) {
   switch (i) {
     case LAN_ETH: return s_ethStarted ? implOf(ETH.netif()) : nullptr;
     case LAN_WIFI: return s_wifiStarted ? implOf(WiFi.AP.netif()) : nullptr;
-    case LAN_HALOW: return s_halowStarted ? HaLow.netif() : nullptr;
+    case LAN_HALOW: return s_halowStarted ? HLR_HALOW.netif() : nullptr;
+    case LAN_USB: return usbnetLinkUp() ? usbnetNetif() : nullptr;   // down while no host is attached
   }
   return nullptr;
 }
@@ -135,7 +154,7 @@ static struct netif *wanNetif() {
   switch (configWanIf(cfg)) {
     case WAN_ETH: return s_ethStarted ? implOf(ETH.netif()) : nullptr;
     case WAN_WIFI: return s_wifiStarted ? implOf(WiFi.STA.netif()) : nullptr;
-    case WAN_HALOW: return s_halowStarted ? HaLow.netif() : nullptr;
+    case WAN_HALOW: return s_halowStarted ? HLR_HALOW.netif() : nullptr;
     default: return nullptr;
   }
 }
@@ -161,7 +180,7 @@ static uint32_t wanIpIfLinked() {
   uint32_t ip = netifIp(n);
   if (!ip || !netif_is_link_up(n)) return 0;
   switch (configWanIf(cfg)) {
-    case WAN_HALOW: return HaLow.status() == WL_CONNECTED ? ip : 0;
+    case WAN_HALOW: return HLR_HALOW.status() == WL_CONNECTED ? ip : 0;
     case WAN_WIFI: return WiFi.STA.connected() ? ip : 0;
     case WAN_ETH: return ETH.linkUp() && s_ethWanRx ? ip : 0;   // W5100: linkUp() is not cable state
     default: return 0;
@@ -208,6 +227,30 @@ bool netIsLanClient(IPAddress peer) {
 bool netIsWanAddress(IPAddress addr) {
   uint32_t w = netifIp(wanNetif());
   return w && w == (uint32_t)addr;
+}
+
+int netLanOfNetif(const struct netif *n) {
+  if (!n) return -1;
+  for (int i = 0; i < LAN_COUNT; i++)
+    if (lanNetif(i) == n) return i;
+  return -1;
+}
+
+bool netIsWanNetif(const struct netif *n) { return n && n == wanNetif(); }
+
+bool netLanUp(int lan) { return lan >= 0 && lan < LAN_COUNT && netifIp(lanNetif(lan)) != 0; }
+
+uint32_t netWanGateway() {
+  if (!netWanUp()) return 0;
+  struct netif *w = wanNetif();
+  return w ? ip4_addr_get_u32(netif_ip4_gw(w)) : 0;
+}
+
+bool netWanMac(uint8_t mac[6]) {
+  struct netif *w = wanNetif();
+  if (!w || w->hwaddr_len != 6) return false;
+  memcpy(mac, w->hwaddr, 6);
+  return true;
 }
 
 // DNS server handed out to DHCP clients on a LAN
@@ -271,12 +314,13 @@ static void scheduleRouting() { tcpip_callback(applyRoutingCb, nullptr); }
 // Ethernet (W5500 or W5100)
 // ---------------------------------------------------------------------------
 
-static void ethLeaseCb(void *, uint8_t ip[4], uint8_t mac[6]) {
-  leaseRecord(LAN_ETH, mac, IPAddress(ip[0], ip[1], ip[2], ip[3]));
+// cb_arg = LAN index
+static void lanLeaseCb(void *arg, uint8_t ip[4], uint8_t mac[6]) {
+  leaseRecord((uint8_t)(uintptr_t)arg, mac, IPAddress(ip[0], ip[1], ip[2], ip[3]));
 }
 
 // dhcps_start() binds its UDP PCB to an address only; also bind it to the
-// ETH netif so it never answers DHCP broadcasts from another interface.
+// LAN's netif so it never answers DHCP broadcasts from another interface.
 static void bindDhcpsPcb(struct netif *n, uint32_t ip) {
   for (struct udp_pcb *pcb = udp_pcbs; pcb; pcb = pcb->next) {
     if (pcb->local_port == 67 && ip4_addr_get_u32(ip_2_ip4(&pcb->local_ip)) == ip) {
@@ -286,43 +330,59 @@ static void bindDhcpsPcb(struct netif *n, uint32_t ip) {
   }
 }
 
-static void ethDhcpStartCb(void *) {
-  if (cfg.eth.mode != ETH_LAN || !cfg.eth.lan.dhcp) return;
-  struct netif *n = implOf(ETH.netif());
+// (Re)start the raw DHCP server of the ETH or USB LAN (arg = LAN index). Runs in
+// the tcpip thread whenever that LAN's interface comes up; idempotent.
+static void lanDhcpStartCb(void *arg) {
+  int i = (int)(uintptr_t)arg;
+  if ((i != LAN_ETH && i != LAN_USB) || !lanActive(i) || !lanCfg(i).dhcp) return;
+  struct netif *n = i == LAN_ETH ? implOf(ETH.netif()) : lanNetif(i);
   uint32_t ip = netifIp(n);
   if (!ip) return;
-  if (s_ethDhcps && s_ethDhcpsIp == ip) { bindDhcpsPcb(n, ip); return; }
-  if (s_ethDhcps && s_ethDhcpsIp) { dhcps_stop(s_ethDhcps, n); s_ethDhcpsIp = 0; }
-  if (!s_ethDhcps && !(s_ethDhcps = dhcps_new())) { logf("eth: dhcps_new failed"); return; }
+  dhcps_t *&d = s_lanDhcps[i];
+  if (d && s_lanDhcpsIp[i] == ip) { bindDhcpsPcb(n, ip); return; }
+  if (d && s_lanDhcpsIp[i]) { dhcps_stop(d, n); s_lanDhcpsIp[i] = 0; }
+  if (!d && !(d = dhcps_new())) { logf("%s: dhcps_new failed", kLanName[i]); return; }
 
-  const LanCfg &l = cfg.eth.lan;
+  const LanCfg &l = lanCfg(i);
   dhcps_lease_t lease;
   lease.enable = true;
   lease.start_ip.addr = (uint32_t)l.dhcpStart;
   lease.end_ip.addr = (uint32_t)l.dhcpEnd;
-  dhcps_set_option_info(s_ethDhcps, REQUESTED_IP_ADDRESS, &lease, sizeof(lease));
+  dhcps_set_option_info(d, REQUESTED_IP_ADDRESS, &lease, sizeof(lease));
   ip4_addr_t mask;
   mask.addr = (uint32_t)l.mask;
-  dhcps_set_option_info(s_ethDhcps, SUBNET_MASK, &mask, sizeof(mask));
+  dhcps_set_option_info(d, SUBNET_MASK, &mask, sizeof(mask));
   dhcps_time_t lt = l.leaseMin;
-  dhcps_set_option_info(s_ethDhcps, IP_ADDRESS_LEASE_TIME, &lt, sizeof(lt));
+  dhcps_set_option_info(d, IP_ADDRESS_LEASE_TIME, &lt, sizeof(lt));
   dhcps_offer_t offerDns = OFFER_DNS;
-  dhcps_set_option_info(s_ethDhcps, DOMAIN_NAME_SERVER, &offerDns, sizeof(offerDns));
+  dhcps_set_option_info(d, DOMAIN_NAME_SERVER, &offerDns, sizeof(offerDns));
+  // Router option (3). IDF 5.1 dhcpserver: ROUTER_SOLICITATION_ADDRESS sets the
+  // dhcps_offer flags (dhcps_new() default: all set); the router option is only
+  // added while OFFER_ROUTER is set (dhcps_router_enabled()). usb.offer_gateway=false
+  // clears it, so the USB host keeps its own default route and only reaches the
+  // router's subnet. The ETH LAN is left exactly as before (default).
+  bool offerRouter = !(i == LAN_USB && !cfg.usb.offerGateway);
+  if (!offerRouter) {
+    dhcps_offer_t off = 0;
+    dhcps_set_option_info(d, ROUTER_SOLICITATION_ADDRESS, &off, sizeof(off));
+  }
   ip_addr_t dns;
-  ip_addr_set_ip4_u32(&dns, (uint32_t)lanDnsFor(LAN_ETH));
+  ip_addr_set_ip4_u32(&dns, (uint32_t)lanDnsFor(i));
   IP_SET_TYPE(&dns, IPADDR_TYPE_V4);
-  dhcps_dns_setserver(s_ethDhcps, &dns);
-  dhcps_set_new_lease_cb(s_ethDhcps, ethLeaseCb, nullptr);
+  dhcps_dns_setserver(d, &dns);
+  dhcps_set_new_lease_cb(d, lanLeaseCb, (void *)(uintptr_t)i);
 
   ip4_addr_t sip;
   sip.addr = ip;
-  if (dhcps_start(s_ethDhcps, n, sip) != ERR_OK) {
-    logf("eth: DHCP server start failed");
+  if (dhcps_start(d, n, sip) != ERR_OK) {
+    logf("%s: DHCP server start failed", kLanName[i]);
     return;
   }
-  s_ethDhcpsIp = ip;
+  s_lanDhcpsIp[i] = ip;
   bindDhcpsPcb(n, ip);
-  logf("eth: DHCP server %s - %s", l.dhcpStart.toString().c_str(), l.dhcpEnd.toString().c_str());
+  clientsDhcpServerStarted();
+  logf("%s: DHCP server %s - %s%s", kLanName[i], l.dhcpStart.toString().c_str(), l.dhcpEnd.toString().c_str(),
+       offerRouter ? "" : " (no gateway offered)");
 }
 
 // Reset the W5500 and read its VERSIONR register (0x0039, always 0x04) over raw
@@ -353,15 +413,20 @@ static int w5500Probe(const EthCfg &e) {
   return v;
 }
 
-static void ethDhcpDnsCb(void *) {
-  if (!s_ethDhcps) return;
-  ip_addr_t dns;
-  ip_addr_set_ip4_u32(&dns, (uint32_t)lanDnsFor(LAN_ETH));
-  IP_SET_TYPE(&dns, IPADDR_TYPE_V4);
-  dhcps_dns_setserver(s_ethDhcps, &dns);
+static void lanDhcpDnsCb(void *) {
+  for (int i = 0; i < LAN_COUNT; i++) {
+    if (!s_lanDhcps[i]) continue;
+    ip_addr_t dns;
+    ip_addr_set_ip4_u32(&dns, (uint32_t)lanDnsFor(i));
+    IP_SET_TYPE(&dns, IPADDR_TYPE_V4);
+    dhcps_dns_setserver(s_lanDhcps[i], &dns);
+  }
 }
 
 static void ethBegin() {
+#ifdef HLR_BOARD_XIAO
+  return;   // no Ethernet on the XIAO: its free GPIOs are taken by the HaLow module
+#endif
   if (cfg.eth.mode == ETH_OFF) return;
   const EthCfg &e = cfg.eth;
   // Find the chip. A W5500 answers VERSIONR=0x04; a W5100 answers its RTR/RCR
@@ -453,6 +518,7 @@ static void wifiApDhcpSetup() {
   if (l.dhcp) {
     esp_err_t err = esp_netif_dhcps_start(ap);
     bool started = err == ESP_OK || err == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED;
+    if (started) clientsDhcpServerStarted();
     if (le == ESP_OK)
       logf("wifi: AP DHCP server %s - %s (%s)", l.dhcpStart.toString().c_str(), l.dhcpEnd.toString().c_str(),
            started ? "ok" : esp_err_to_name(err));
@@ -470,14 +536,93 @@ static void staConnect() {
   WiFi.begin(w.staSsid, w.staPass[0] ? w.staPass : nullptr, ch);
 }
 
+#if HLR_HALOW_MORSE
+// ---------------------------------------------------------------------------
+// Hardware entropy for the Morse backend.
+//
+// Everything random in the Morse stack (the SAE/WPA3 commit scalar and mask, the
+// EAPOL nonces, the seed of its CTR_DRBG) comes from esp_random() via
+// mmhal_random_u32(). On the ESP32-S3, esp_random() is only a true RNG while the
+// Wi-Fi/BT RF subsystem is running; with the 2.4 GHz radio off (always on the XIAO,
+// and on an RC32 + Morse build with wifi.mode "off") it is a pseudo-random generator,
+// and the HaLow key exchange would not be secure. bootloader_random_enable() turns
+// on the SAR-ADC internal-noise entropy source that IDF documents for exactly this
+// case ("RF subsystem disabled"), so SAE is secure with the radio off.
+//
+// The SAR-ADC source must not run while the RF subsystem or the ADC is in use:
+//  - Wi-Fi stays off for the whole boot (config changes apply at a reboot): the
+//    source stays on. The chip temperature sensor is installed first, because its
+//    one-time install claims and resets the APB SAR-ADC block; later readings only
+//    touch the separate TSENS registers. Nothing else uses the ADC.
+//  - Wi-Fi will start (RC32 + Morse): the source is on only while the HaLow driver
+//    starts and seeds its DRBG, and wifiBegin() turns it off right before WiFi.mode();
+//    from then on the running RF subsystem feeds esp_random().
+// The default RC32 build (Heltec library) does not do any of this.
+// ---------------------------------------------------------------------------
+static bool s_sarEntropy = false;
+
+static void entropyBegin() {
+  bool keep = !configBoardHasWifi() || cfg.wifi.mode == WIFI_OFF_M;
+  if (keep) (void)temperatureRead();
+  bootloader_random_enable();
+  s_sarEntropy = true;
+  logf("rng: SAR-ADC entropy source on (%s)", keep ? "2.4 GHz radio off" : "until Wi-Fi starts");
+}
+
+static void entropyEndForRf() {
+  if (!s_sarEntropy) return;
+  bootloader_random_disable();
+  s_sarEntropy = false;
+  logf("rng: SAR-ADC entropy source off, Wi-Fi RF takes over");
+}
+#endif
+
+#ifndef HLR_WIFI_DYN_TX_BUFS
+#define HLR_WIFI_DYN_TX_BUFS 16
+#endif
+// Initialise the Wi-Fi driver ourselves, before the Arduino library does it with its own
+// buffer counts (WiFiGeneric.cpp wifiLowLevelInit: 32 dynamic TX buffers). TX buffers are
+// copies in internal DMA RAM (~1.7 KB each) held until the frame is sent or acked, so a
+// busy or sleeping AP client could pin ~55 KB of internal RAM; HaLow-fed traffic does not
+// need 32. RX buffers are left as Arduino sets them (they prefer PSRAM). esp_wifi_init()
+// returns early once initialised, so Arduino's later call keeps this configuration.
+static void wifiPreInit() {
+  if (!Network.begin()) return;   // event loop + esp_netif, idempotent
+  wifi_init_config_t wc = WIFI_INIT_CONFIG_DEFAULT();
+  wc.static_rx_buf_num = 4;
+  wc.dynamic_rx_buf_num = 32;
+  wc.tx_buf_type = 1;
+  wc.static_tx_buf_num = 0;
+  wc.dynamic_tx_buf_num = HLR_WIFI_DYN_TX_BUFS;
+  wc.cache_tx_buf_num = 0;
+  esp_err_t e = esp_wifi_init(&wc);
+  if (e != ESP_OK) logf("wifi: driver pre-init failed (%s), using the library defaults", esp_err_to_name(e));
+}
+
 static void wifiBegin() {
   WifiCfg &w = cfg.wifi;
+#ifdef HLR_BOARD_XIAO
+  // The XIAO build keeps the 2.4 GHz radio fully off: the Wi-Fi driver is never
+  // initialised (validation only allows wifi.mode "off"). If anything did start it,
+  // stop it again.
+  wifi_mode_t cur;
+  if (esp_wifi_get_mode(&cur) == ESP_OK) {
+    esp_wifi_stop();
+    esp_wifi_deinit();
+  }
+  logf("wifi: 2.4 GHz radio off (XIAO build)");
+  return;
+#endif
   if (w.mode == WIFI_OFF_M) {
     WiFi.mode(WIFI_OFF);
     return;
   }
   WiFi.setHostname(cfg.sys.hostname);
+#if HLR_HALOW_MORSE
+  entropyEndForRf();   // the SAR-ADC entropy source must be off before the RF subsystem starts
+#endif
   wifi_mode_t m = w.mode == WIFI_AP_M ? WIFI_AP : w.mode == WIFI_STA_M ? WIFI_STA : WIFI_AP_STA;
+  wifiPreInit();
   if (!WiFi.mode(m)) { logf("wifi: mode set failed"); return; }
   WiFi.setSleep(false);
   s_wifiStarted = true;
@@ -508,6 +653,45 @@ static void wifiBegin() {
 // HaLow
 // ---------------------------------------------------------------------------
 
+#if HLR_HALOW_MORSE
+// Morse backend (halow_morse.cpp): HaLow station only. Runs in the "halow" task.
+static void halowEvent(HlrHalowEvent ev) {
+  logf("halow: %s", HalowM.eventName(ev));
+  if (ev == HLR_HEV_GOT_IP && configWanIf(cfg) == WAN_HALOW) {
+    learnWanDns(HalowM.dnsIP(0), HalowM.dnsIP(1));
+  }
+  scheduleRouting();
+}
+
+static void halowBegin() {
+  HalowCfg &h = cfg.halow;
+  if (h.mode == HALOW_OFF) return;
+
+#ifdef HT_RC3268
+  pinMode(HALOW_LDO_CTRL, OUTPUT);
+  digitalWrite(HALOW_LDO_CTRL, HALOW_LDO_ENABLE);
+  delay(20);
+#endif
+
+  // validation allows only "off" and "sta" on Morse builds
+  HalowMorseParams p{};
+  strlcpy(p.region, h.region, sizeof(p.region));
+  strlcpy(p.ssid, h.ssid, sizeof(p.ssid));
+  strlcpy(p.pass, h.pass, sizeof(p.pass));
+  p.dhcp = cfg.wan.dhcp;
+  p.ip = cfg.wan.ip;
+  p.mask = cfg.wan.mask;
+  p.gw = cfg.wan.gw;
+  p.dns1 = cfg.wan.dns1;
+  p.dns2 = cfg.wan.dns2;
+  p.txPowerDbm = h.txPowerDbm;
+  HalowM.beginSta(p, halowEvent, 10000);   // <= 10 s, then setup() continues regardless
+  memset(p.pass, 0, sizeof(p.pass));
+  logf("halow: STA '%s' region %s (%s), Morse backend %s", h.ssid, h.region, cfg.wan.dhcp ? "DHCP" : "static",
+       HalowM.stateName());
+  // s_halowStarted is set by netLoop() once the backend is running
+}
+#else
 static void halowLeaseCb(IPAddress ip, const uint8_t mac[6]) {
   leaseRecord(LAN_HALOW, mac, (uint32_t)ip);
 }
@@ -546,6 +730,7 @@ static void halowBegin() {
   }
 
   HaLow.init(h.region);
+  memguardHalowUp();
   if (h.txPowerDbm) {
     // can only lower the power below the regulatory maximum; useful for short links
     // and bench setups where full power saturates the other radio's receiver
@@ -582,6 +767,7 @@ static void halowBegin() {
   s_halowStarted = ok;
   if (ok && isLan) HaLow.setDhcpLeaseCallback(halowLeaseCb);
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Events
@@ -592,7 +778,7 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
     case ARDUINO_EVENT_ETH_CONNECTED:
       s_ethLinkUp = true;
       logf("eth: link up %u Mbps %s", ETH.linkSpeed(), ETH.fullDuplex() ? "full" : "half");
-      tcpip_callback(ethDhcpStartCb, nullptr);
+      tcpip_callback(lanDhcpStartCb, (void *)(uintptr_t)LAN_ETH);
       break;
     case ARDUINO_EVENT_ETH_DISCONNECTED:
       s_ethLinkUp = false;
@@ -601,7 +787,7 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
     case ARDUINO_EVENT_ETH_GOT_IP:
       logf("eth: got IP %s gw %s", ETH.localIP().toString().c_str(), ETH.gatewayIP().toString().c_str());
       if (cfg.eth.mode == ETH_WAN) learnWanDns(ETH.dnsIP(0), ETH.dnsIP(1));
-      tcpip_callback(ethDhcpStartCb, nullptr);
+      tcpip_callback(lanDhcpStartCb, (void *)(uintptr_t)LAN_ETH);
       break;
     case ARDUINO_EVENT_ETH_LOST_IP: logf("eth: lost IP"); break;
     case ARDUINO_EVENT_WIFI_STA_CONNECTED: logf("wifi: connected to '%s'", cfg.wifi.staSsid); break;
@@ -665,7 +851,7 @@ static void gwPingOk(esp_ping_handle_t, void *) { s_gwPingOk = true; }
 static void gwPingEnd(esp_ping_handle_t, void *) { s_gwPingDone = true; }
 
 static void halowLinkCheck() {
-  bool watching = configWanIf(cfg) == WAN_HALOW && s_halowStarted && HaLow.status() == WL_CONNECTED;
+  bool watching = configWanIf(cfg) == WAN_HALOW && s_halowStarted && HLR_HALOW.status() == WL_CONNECTED;
   if (s_gwPing) {
     if (!s_gwPingDone) return;              // previous probe still running
     esp_ping_delete_session(s_gwPing);
@@ -771,12 +957,32 @@ static void ethW5100WanCheck(uint32_t now) {
 void netBegin() {
   memset(s_leases, 0, sizeof(s_leases));
   Network.onEvent(onNetEvent);
-  logf("net: WAN=%s eth=%s wifi=%s halow=%s", wanName(), ethModeName(cfg.eth.mode), wifiModeName(cfg.wifi.mode),
-       halowModeName(cfg.halow.mode));
+  logf("net: WAN=%s eth=%s wifi=%s halow=%s usb=%s", wanName(), ethModeName(cfg.eth.mode), wifiModeName(cfg.wifi.mode),
+       halowModeName(cfg.halow.mode), usbModeName(cfg.usb.mode));
   // HaLow first: it needs the most contiguous internal RAM for its buffers.
+  // USB last: it takes the USB port over from USB-Serial/JTAG (console moves).
+#if HLR_HALOW_MORSE
+  // esp_netif / lwIP tcpip thread + default event loop, without touching the Wi-Fi
+  // radio. Must exist before mmipal_init (it would otherwise start its own tcpip
+  // thread) and for the USB LAN when HaLow is off and Wi-Fi is never started (XIAO).
+  if (!Network.begin()) logf("net: esp_netif init FAILED");
+  entropyBegin();   // before the HaLow driver seeds its DRBG (see entropyBegin)
+#endif
+  HEAPWATCH("netBegin start");
   halowBegin();
+  HEAPWATCH("after halowBegin");
   wifiBegin();
+  HEAPWATCH("after wifiBegin");
   ethBegin();
+  HEAPWATCH("after ethBegin");
+  usbnetBegin();
+  HEAPWATCH("after usbnetBegin");
+  scheduleRouting();
+}
+
+// usbnetLoop(): the USB host attached (NCM data interface selected) or left
+void netUsbLinkChanged(bool up) {
+  if (up) tcpip_callback(lanDhcpStartCb, (void *)(uintptr_t)LAN_USB);
   scheduleRouting();
 }
 
@@ -785,6 +991,16 @@ void netLoop() {
   uint32_t now = millis();
   if (now - lastTick < 1000) return;
   lastTick = now;
+  HEAPWATCH("loop");
+#ifdef HLR_HEAPWATCH
+  {
+    static uint32_t lastMinLogged = UINT32_MAX;
+    uint32_t mn = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    bool dropped = mn + 2048 < lastMinLogged;
+    if (dropped) lastMinLogged = mn;
+    if (memguardChanged() || dropped) memguardLog();
+  }
+#endif
 
   // Wi-Fi client reconnect (backoff scheduled by the disconnect event)
   if (s_staRetryAt && (int32_t)(now - s_staRetryAt) >= 0) {
@@ -792,6 +1008,19 @@ void netLoop() {
     if (!WiFi.STA.connected()) staConnect();
   }
 
+#if HLR_HALOW_MORSE
+  // Morse backend: HaLow counts as started once its bring-up task finished
+  if (!s_halowStarted && HalowM.state() == HalowMorseClass::RUNNING) {
+    s_halowStarted = true;
+    scheduleRouting();
+  }
+  static bool slowLogged = false;
+  if (!slowLogged && HalowM.startingForMs() > 60000) {
+    slowLogged = true;
+    logf("halow: bring-up has not finished after 60 s (MM6108 not answering?); reboot to retry");
+  }
+  (void)s_halowDhcpOn;
+#else
   // HaLow AP / mesh gateway: start its DHCP server once the interface is up
   // (DNS proxy off: HaLow's DHCP server cannot change the DNS it hands out later,
   //  so give the WAN up to 60 s to provide the real upstream DNS first.)
@@ -800,9 +1029,11 @@ void netLoop() {
     const LanCfg &l = cfg.halow.lan;
     if (HaLow.isDhcpServerEnabled() || HaLow.enableDhcpServer(l.dhcpStart, l.dhcpEnd, lanDnsFor(LAN_HALOW))) {
       s_halowDhcpOn = true;
+      clientsDhcpServerStarted();
       logf("halow: DHCP server %s - %s", l.dhcpStart.toString().c_str(), l.dhcpEnd.toString().c_str());
     }
   }
+#endif
 
   // DNS proxy off: LAN clients are told the upstream DNS directly. That is only
   // known once the WAN is up (and can change on renewal), so push it to the
@@ -818,7 +1049,7 @@ void netLoop() {
         dns.ip.u_addr.ip4.addr = d;
         esp_netif_set_dns_info(WiFi.AP.netif(), ESP_NETIF_DNS_MAIN, &dns);   // live update, leases kept
       }
-      if (s_ethDhcps) tcpip_callback(ethDhcpDnsCb, nullptr);
+      tcpip_callback(lanDhcpDnsCb, nullptr);   // ETH / USB raw DHCP servers
       logf("dns: LAN clients now get %s", IPAddress(d).toString().c_str());
     }
   }
@@ -856,6 +1087,12 @@ void netLoop() {
 
 static void addIp(cJSON *o, const char *k, IPAddress ip) { cJSON_AddStringToObject(o, k, ip.toString().c_str()); }
 
+// "host": hostname captured from the device's DHCP requests, when known
+static void addHost(cJSON *o, uint8_t iface, const uint8_t mac[6]) {
+  char h[CLIENT_HOST_MAX + 1];
+  if (clientsHostname(iface, mac, h, sizeof(h))) cJSON_AddStringToObject(o, "host", h);
+}
+
 static String printAndFree(cJSON *root) {
   char *s = cJSON_PrintUnformatted(root);
   String out(s ? s : "{}");
@@ -891,12 +1128,30 @@ String netStatusJson() {
   cJSON_AddNumberToObject(sys, "heap_free", ESP.getFreeHeap());
   cJSON_AddNumberToObject(sys, "heap_min", ESP.getMinFreeHeap());
   cJSON_AddNumberToObject(sys, "psram_free", ESP.getFreePsram());
+  memguardJson(cJSON_AddObjectToObject(root, "mem"));
   cJSON_AddNumberToObject(sys, "cpu_mhz", ESP.getCpuFreqMHz());
   cJSON_AddStringToObject(sys, "reset_reason", resetReasonStr());
   if (configWarning.length()) cJSON_AddStringToObject(sys, "config_warning", configWarning.c_str());
   cJSON_AddNumberToObject(sys, "temp_c", temperatureRead());
   time_t t = time(nullptr);
   cJSON_AddNumberToObject(sys, "time", t > 1700000000 ? (double)t : 0);
+  // board / HaLow backend and what they support (the web UI hides what cannot be used)
+  cJSON_AddStringToObject(sys, "board", HLR_BOARD_NAME);
+  cJSON_AddStringToObject(sys, "halow_backend", HLR_HALOW_NAME);
+  cJSON_AddStringToObject(sys, "image_tag", hlr_image_tag);
+  {
+    cJSON *caps = cJSON_AddObjectToObject(sys, "caps");
+    cJSON *hm = cJSON_AddArrayToObject(caps, "halow_modes");
+    for (int m = HALOW_OFF; m <= HALOW_MESH_POINT; m++)
+      if (configHalowModeAllowed((HalowMode)m)) cJSON_AddItemToArray(hm, cJSON_CreateString(halowModeName((HalowMode)m)));
+    int nr;
+    const char *const *rl = configBoardRegions(nr);
+    if (rl) cJSON_AddItemToObject(caps, "regions", cJSON_CreateStringArray(rl, nr));
+    else cJSON_AddNullToObject(caps, "regions");
+    cJSON_AddBoolToObject(caps, "wifi", configBoardHasWifi());
+    cJSON_AddBoolToObject(caps, "eth", configBoardHasEth());
+    cJSON_AddBoolToObject(caps, "halow_scan", true);
+  }
 
   // WAN
   cJSON *wan = cJSON_AddObjectToObject(root, "wan");
@@ -942,6 +1197,10 @@ String netStatusJson() {
   // Wi-Fi
   cJSON *wifi = cJSON_AddObjectToObject(root, "wifi");
   cJSON_AddStringToObject(wifi, "mode", wifiModeName(cfg.wifi.mode));
+  {
+    wifi_mode_t wm;
+    cJSON_AddBoolToObject(wifi, "radio_init", esp_wifi_get_mode(&wm) == ESP_OK);   // Wi-Fi driver initialised
+  }
   if (s_wifiStarted) {
     if (lanActive(LAN_WIFI)) {
       cJSON_AddStringToObject(wifi, "ap_ssid", cfg.wifi.apSsid);
@@ -955,6 +1214,7 @@ String netStatusJson() {
           cJSON *c = cJSON_CreateObject();
           cJSON_AddStringToObject(c, "mac", macStr(list.sta[i].mac).c_str());
           cJSON_AddNumberToObject(c, "rssi", list.sta[i].rssi);
+          addHost(c, LAN_WIFI, list.sta[i].mac);
           cJSON_AddItemToArray(cl, c);
         }
       }
@@ -975,12 +1235,44 @@ String netStatusJson() {
   cJSON *hl = cJSON_AddObjectToObject(root, "halow");
   cJSON_AddStringToObject(hl, "mode", halowModeName(cfg.halow.mode));
   cJSON_AddBoolToObject(hl, "started", s_halowStarted);
+#if HLR_HALOW_MORSE
+  if (cfg.halow.mode != HALOW_OFF) {
+    cJSON_AddStringToObject(hl, "backend_state", HalowM.stateName());
+    if (HalowM.error()[0]) cJSON_AddStringToObject(hl, "error", HalowM.error());
+    cJSON_AddStringToObject(hl, "power_save", "off");
+  }
+#endif
   if (s_halowStarted) {
-    cJSON_AddBoolToObject(hl, "connected", HaLow.status() == WL_CONNECTED);
+    cJSON_AddBoolToObject(hl, "connected", HLR_HALOW.status() == WL_CONNECTED);
     if (configWanIf(cfg) == WAN_HALOW) cJSON_AddNumberToObject(hl, "link_check_fails", s_gwFails);
-    cJSON_AddStringToObject(hl, "mac", HaLow.macAddress().c_str());
-    addIp(hl, "ip", HaLow.localIP());
+    cJSON_AddStringToObject(hl, "mac", HLR_HALOW.macAddress().c_str());
+    addIp(hl, "ip", HLR_HALOW.localIP());
     cJSON_AddStringToObject(hl, "region", cfg.halow.region);
+#if HLR_HALOW_MORSE
+    String lib, fw, chip, bd, bv;
+    if (HalowM.version(lib, fw, chip)) {
+      cJSON_AddStringToObject(hl, "morselib", lib.c_str());
+      cJSON_AddStringToObject(hl, "morse_fw", fw.c_str());
+      cJSON_AddStringToObject(hl, "chip", chip.c_str());
+    }
+    if (HalowM.bcf(bd, bv)) cJSON_AddStringToObject(hl, "bcf", (bd + " " + bv).c_str());
+    cJSON_AddStringToObject(hl, "ssid", cfg.halow.ssid);   // station only on Morse builds
+    if (HalowM.status() == WL_CONNECTED) {
+      cJSON_AddStringToObject(hl, "bssid", HalowM.BSSIDstr().c_str());
+      int16_t rssi;
+      int8_t noise;
+      uint8_t bw;
+      uint32_t freqHz;
+      if (HalowM.linkStats(rssi, noise, bw, freqHz)) {
+        cJSON_AddNumberToObject(hl, "rssi", rssi);
+        cJSON_AddNumberToObject(hl, "noise", noise);
+        cJSON_AddNumberToObject(hl, "bw", bw);
+        cJSON_AddNumberToObject(hl, "freq_khz", (double)freqHz / 1000);
+      } else {
+        cJSON_AddNumberToObject(hl, "rssi", HalowM.RSSI());
+      }
+    }
+#else
     struct mmwlan_version ver;
     if (mmwlan_get_version(&ver) == MMWLAN_SUCCESS) {
       cJSON_AddStringToObject(hl, "morselib", ver.morselib_version);
@@ -1007,6 +1299,7 @@ String netStatusJson() {
           cJSON_AddNumberToObject(c, "bw", r.bw_mhz);
         }
         cJSON_AddNumberToObject(c, "last_seen_ms", mmwlan_ap_get_sta_last_seen_ms(sta[i].mac_addr));
+        addHost(c, LAN_HALOW, sta[i].mac_addr);
         cJSON_AddItemToArray(cl, c);
       }
     } else if (cfg.halow.mode == HALOW_STA) {
@@ -1038,9 +1331,38 @@ String netStatusJson() {
         cJSON_AddNumberToObject(p, "rx_bytes", ls[i].rx_bytes);
         cJSON_AddNumberToObject(p, "tx_ok", ls[i].tx_ok);
         cJSON_AddNumberToObject(p, "tx_fail", ls[i].tx_fail);
+        addHost(p, LAN_HALOW, ls[i].peer);
         cJSON_AddItemToArray(pl, p);
       }
     }
+#endif
+  }
+
+  // USB network adapter
+  {
+    cJSON *u = cJSON_AddObjectToObject(root, "usb");
+    UsbNetStatus st;
+    usbnetGetStatus(st);
+    cJSON_AddStringToObject(u, "mode", usbModeName(cfg.usb.mode));
+    cJSON_AddBoolToObject(u, "started", st.started);
+    cJSON_AddBoolToObject(u, "mounted", st.mounted);
+    cJSON_AddBoolToObject(u, "suspended", st.suspended);
+    cJSON_AddBoolToObject(u, "link", st.linkUp);
+    if (cfg.usb.mode == USB_LAN) {
+      if (!st.paused) {   // the MACs are picked when USB networking starts
+        cJSON_AddStringToObject(u, "mac", macStr(st.mac).c_str());
+        cJSON_AddStringToObject(u, "host_mac", macStr(st.hostMac).c_str());
+      }
+      addIp(u, "ip", cfg.usb.lan.ip);
+      cJSON_AddBoolToObject(u, "offer_gateway", cfg.usb.offerGateway);
+      if (st.error) cJSON_AddStringToObject(u, "error", st.error);
+      if (st.paused) cJSON_AddStringToObject(u, "paused", st.paused);
+    }
+    cJSON_AddNumberToObject(u, "rx_frames", st.rxFrames);
+    cJSON_AddNumberToObject(u, "tx_frames", st.txFrames);
+    cJSON_AddNumberToObject(u, "rx_drops", st.rxDrops);
+    cJSON_AddNumberToObject(u, "tx_drops", st.txDrops);
+    cJSON_AddNumberToObject(u, "stall_resets", st.stallResets);
   }
 
   // LANs
@@ -1077,11 +1399,46 @@ String netStatusJson() {
     cJSON_AddStringToObject(o, "mac", macStr(copy[i].mac).c_str());
     addIp(o, "ip", IPAddress(copy[i].ip));
     cJSON_AddNumberToObject(o, "age_s", (millis() - copy[i].seenMs) / 1000);
+    addHost(o, copy[i].iface, copy[i].mac);
     cJSON_AddItemToArray(ls, o);
   }
   return printAndFree(root);
 }
 
+#if HLR_HALOW_MORSE
+String netHalowScanJson() {
+  cJSON *root = cJSON_CreateObject();
+  if (!s_halowStarted) {
+    cJSON_AddStringToObject(root, "error", "HaLow is not running");
+    return printAndFree(root);
+  }
+  static const int MAXN = 32;
+  HalowScanEntry *res = (HalowScanEntry *)(psramFound() ? ps_malloc(sizeof(HalowScanEntry) * MAXN)
+                                                        : malloc(sizeof(HalowScanEntry) * MAXN));
+  if (!res) {
+    cJSON_AddStringToObject(root, "error", "out of memory");
+    return printAndFree(root);
+  }
+  String err;
+  int n = HalowM.scan(res, MAXN, 60000, err);
+  cJSON *arr = cJSON_AddArrayToObject(root, "results");
+  for (int i = 0; i < n; i++) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "ssid", res[i].ssid);
+    cJSON_AddStringToObject(o, "bssid", macStr(res[i].bssid).c_str());
+    cJSON_AddNumberToObject(o, "rssi", res[i].rssi);
+    cJSON_AddNumberToObject(o, "noise", res[i].noise);
+    cJSON_AddNumberToObject(o, "channel", res[i].chan);
+    cJSON_AddNumberToObject(o, "bw", res[i].opBw);
+    cJSON_AddNumberToObject(o, "freq_khz", res[i].freqHz / 1000);
+    cJSON_AddStringToObject(o, "security", res[i].sec);
+    cJSON_AddItemToArray(arr, o);
+  }
+  if (n < 0) cJSON_AddStringToObject(root, "error", err.c_str());
+  free(res);
+  return printAndFree(root);
+}
+#else
 // Heltec's scanNetworks() ignores its `async` argument and gives up after a fixed
 // 10 s, but a full scan of a large region (US: 48 channel/bandwidth entries) takes
 // longer, so it always reported "failed". These knobs are protected statics; a
@@ -1125,6 +1482,7 @@ String netHalowScanJson() {
   HaLow.scanDelete();
   return printAndFree(root);
 }
+#endif
 
 String netWifiScanJson() {
   cJSON *root = cJSON_CreateObject();

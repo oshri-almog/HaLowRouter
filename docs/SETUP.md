@@ -179,6 +179,40 @@ one on the remote to the device.
 Rules the firmware enforces: exactly one interface is the uplink, LAN subnets can't overlap each other
 or the WAN, and you can't save a config that leaves no way to reach the admin page.
 
+### USB HaLow adapter: Seeed XIAO ESP32S3 + Wi-Fi HaLow Module
+
+> **Hardware tests pending.** This build compiles but has not been run on a XIAO yet.
+
+A Seeed XIAO ESP32S3 with the *Wi-Fi HaLow Module for XIAO* can join your HaLow network as a client
+and give the PC (or Raspberry Pi, or phone) it is plugged into a network connection over USB:
+
+```
+ [RC32 Base station] ))) HaLow ((( [XIAO + HaLow module] ──USB-C── PC  (192.168.170.x, DHCP)
+```
+
+- It needs its own firmware build: `firmware\build.ps1 -Board xiao`, then write
+  `build\xiao\HaLowRouter-xiao-merged.bin` at `0x0` with esptool (Option B above, use the XIAO's
+  serial port). RC32 images do not run on the XIAO, and the web upload refuses them.
+- It starts as a HaLow client of SSID `HaLowRouter` / password `halowrouter`, region US, with the
+  USB network on. Plug it into the PC, open http://192.168.170.1/ (`admin` / `admin`), set the region
+  and your HaLow network on **Wi-Fi HaLow**, and press Save & Apply.
+- Region **US, CA or AU** only (902-928 MHz module). HaLow can only be off or a client; the 2.4 GHz
+  Wi-Fi radio stays off and there is no Ethernet, so those pages are hidden.
+- Power it from USB with the antenna fitted: on battery alone its transmitter is far too weak.
+- **Reflashing it** (the USB network is on, so the console is on its new serial port): type `dfu` on
+  that port, press **Network → USB network → Reboot for flashing** in the web UI, or open the port at
+  1200 baud (`arduino-cli upload ... :UploadMode=cdc` does this). It reboots once with the USB
+  network paused, its USB-Serial/JTAG port comes back, and you flash on that port; the next reset
+  turns the USB network back on. Web OTA (**Backup & Firmware**) works over the USB network too.
+  After 3 crashes in a row shortly after boot it starts once without the USB network (safe mode), and
+  after 3 resets in a row during the HaLow start it keeps HaLow off for one boot, so it stays
+  reachable either way.
+- **Never upload a XIAO image (`*-xiao*.bin`) to an RC32.** RC32 units refuse it only from v1.2.0 on;
+  an RC32 on v1.1.0 or older installs it and loses HaLow, Wi-Fi and Ethernet until it is reflashed over
+  USB on site. Update every RC32 to the RC32 1.2.0 image first.
+
+Details: [firmware/README.md](../firmware/README.md#seeed-xiao-esp32s3--wi-fi-halow-module).
+
 ## 6. The web UI, page by page
 
 The screenshots are from the UI running against sample data (`firmware/tools/mock_server.py`). The UI
@@ -196,8 +230,22 @@ configuration after a firmware update.
 
 ![Clients](screenshots/02-clients.png)
 
-HaLow stations (or mesh peers) with RSSI, noise and bandwidth; 2.4 GHz stations; and the DHCP leases
-handed out since boot.
+Every device in the network, not only this unit's: the units exchange their client lists (see
+**DHCP & DNS → Share client list**), so the base also shows the devices behind each remote, and each
+remote shows the base's devices.
+
+- **Routers in this network**: each unit with its WAN address, the unit it is connected to, its
+  firmware version and the age of its last report.
+- **Wi-Fi HaLow stations / mesh peers** (state, AID, RSSI, noise), **Wi-Fi 2.4 GHz stations** (RSSI),
+  **Ethernet devices** and **DHCP leases**. A **USB devices** table appears when a unit reports devices
+  on a USB network interface.
+- Every table has a **Hostname** column (the name the device sent with its DHCP request) and a
+  **Connected through** column: the router unit and the interface the device is on. Another router
+  unit connected as a station shows its unit name and a *router* tag.
+- Ethernet devices with a static address appear once they have talked to the router (ARP). The dot
+  before **Last seen** is green while the device is associated, in the ARP table, or within its lease.
+
+Devices are kept for up to 2 hours after they were last seen.
 
 ### Wi-Fi HaLow
 
@@ -212,6 +260,8 @@ handed out since boot.
 - **Max stations**, **Beacon interval**, **DTIM** (limited to 1; larger values caused heavy loss).
 - **Mesh peer whitelist**: in mesh modes, only peer with these MAC addresses.
 - **HaLow LAN**: router IP, netmask, NAT, DHCP pool and lease time (AP and mesh-gateway modes).
+  Remote units and other devices get the same address again after the base restarts, so port
+  forwards to them keep working. (The same holds on every LAN.)
 
 ### Wi-Fi 2.4 GHz
 
@@ -219,7 +269,7 @@ handed out since boot.
 
 Access point (SSID, WPA2 password, channel, hidden SSID, max clients), its LAN settings, TX power, and in
 client modes the uplink network with a **Scan** button. In AP + client mode, the AP follows the uplink's
-channel.
+channel. AP channels are 1-11 (channels 12 and 13 are not supported).
 
 ### Ethernet
 
@@ -227,6 +277,40 @@ channel.
 
 Mode (Disabled, WAN uplink, LAN with DHCP server), **Chip** (Auto-detect, W5500, or W5100), the LAN
 settings, and **Hardware (advanced)**: the SPI pins and clock. Only change the pins if you wired the module differently.
+
+### USB network
+
+Off by default. Set **Mode** to *LAN* and **Save & Apply** to turn the USB-C port into a USB network
+adapter (or over the serial console: `config set {"usb":{"mode":"lan"}}`). After the reboot:
+
+- **Windows 11:** the *USB Serial Device (COMx)* of the board disappears; a new composite device
+  appears with a new COM port (the console) and a network adapter, *UsbNcm Host Device*, which gets an
+  address from 192.168.170.100-199. Open http://192.168.170.1. Windows 10 uses the same driver
+  (best effort).
+- **Linux / Raspberry Pi:** a new `ethX` / `enx...` interface (driver `cdc_ncm`) plus `/dev/ttyACM0`.
+  NetworkManager and dhcpcd pick up the lease on their own.
+- **Android:** plug it in with a USB-C cable or an OTG adapter. Recent phones show it as Ethernet and
+  can use it for internet.
+- **macOS:** should appear as a USB 10/100 LAN adapter (not tested).
+
+**Offer default gateway** (on by default) lets the host route its internet traffic through the router.
+Turn it off for a management-only link: the host keeps its own internet and over USB reaches only the
+router itself (192.168.170.1: web UI, DNS, API). To reach devices on the router's other LANs with it
+off, add a static route on the host via 192.168.170.1 (for example
+`route add 192.168.4.0 mask 255.255.255.0 192.168.170.1` on Windows), or turn the option on. The link
+runs at USB full speed, about 5 Mbit/s.
+
+**Power:** the board is powered by the host. A phone may not supply the current peaks of the HaLow
+transmitter; if the link drops, use a powered hub or power the board separately.
+
+**Console and flashing while USB networking is on:** the console (logs and commands, 115200) is on the
+new serial port. To flash over USB, open that port at **1200 baud** and close it, or upload with
+`arduino-cli upload --fqbn heltec:esp_halow:HT-RC3268:UploadMode=cdc -p COMx ...`, or type `dfu` on that
+port, or press **Reboot for flashing** in the web UI: the board reboots once with USB networking paused,
+the original USB-Serial/JTAG port comes back, and you flash on that port as usual (arduino-cli with
+`UploadMode=cdc` waits for it automatically). The next reset, such as the one after flashing, turns USB
+networking back on. Web OTA keeps working as usual. To turn USB networking off again, set Mode back to *Disabled*, or send
+`config set {"usb":{"mode":"off"}}` on the new serial port.
 
 ### WAN / Uplink
 
@@ -240,14 +324,29 @@ which reboots the unit if the uplink stays down for the set number of minutes.
 ![DHCP and DNS](screenshots/08-dhcp-dns.png)
 
 The DNS proxy (LAN clients use the router as their DNS server; it answers `router.lan` and
-`<hostname>.lan` itself), optional upstream DNS servers, and the DHCP settings of every LAN in one place.
-Each pool holds at most 100 addresses inside the router's /24.
+`<hostname>.lan` itself), optional upstream DNS servers, client-list sharing, and the DHCP settings of
+every LAN in one place. Each pool holds at most 100 addresses inside the router's /24.
+
+**DNS names for devices.** The DNS proxy also answers `<device>.lan` (and the bare `<device>`) for every
+device that sent a hostname with its DHCP request, and `<unit>.lan` for the other routers, as long as
+the name is reachable from this unit: devices on this unit or on the units above it (its uplink side),
+the units above it, and the units directly below it. Devices behind a unit further down sit behind that
+unit's NAT and are not answered (forward a port on that unit instead). The router's own names always
+win, and if two devices claim the same name the most recently seen one is used.
+
+**Share client list with other units** (on by default). Each unit sends its devices, and the lists it
+received from the units below it, to its uplink gateway on UDP port 5356 every 10 seconds; a gateway that
+is a HaLowRouter answers with its view of the whole network. Reports are only accepted on LAN
+interfaces, and answers only from the unit's own gateway. The data is display-only and not
+authenticated. With the setting off, the unit lists only its own devices and does not open port 5356.
+A unit whose uplink is not a HaLowRouter (your home router) simply gets no answer.
 
 ### Port Forwarding
 
 ![Port forwarding](screenshots/09-port-forwarding.png)
 
-Up to 16 TCP or UDP rules from a WAN port to a host and port inside a LAN. The **State** column shows
+Up to 16 TCP or UDP rules from a WAN port to a host and port inside a LAN (80/tcp, 53, 67 and
+5353/udp, and 5356/udp while client-list sharing is on, are used by the router itself). The **State** column shows
 whether a rule is listening and how many sessions are open. Forwards are relayed by the router, so the
 LAN device sees the router's LAN address as the source. **Allow web admin from WAN** is off by default.
 
@@ -294,7 +393,15 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
     about 1.5 s press **BOOT** and hold it for 3 s. Don't hold BOOT *while* pressing RST, which enters
     the ROM bootloader instead.
   - Over USB serial (115200 baud): send `factory`.
-- **Serial console:** `help`, `status`, `config`, `config set {json}`, `log`, `reboot`, `factory`.
+- **USB network adapter on, and you need the USB port back** (any of these, no buttons needed):
+  - Type `dfu` on the new serial port, press **Reboot for flashing** (Network → USB network) in the
+    web UI, or open the new COM port at 1200 baud (or `UploadMode=cdc` in arduino-cli): the board
+    reboots once with USB networking paused and the USB-Serial/JTAG port back, for flashing there.
+  - Web UI or new serial port: set USB network to *Disabled* (`config set {"usb":{"mode":"off"}}`).
+  - Web OTA works regardless.
+  - Last resort: hold BOOT while pressing RST (ROM bootloader), or a UART adapter on GPIO43/44.
+- **Serial console:** `help`, `status`, `clients`, `config`, `config set {json}`, `log`, `reboot`, `dfu`
+  (reboot once with USB networking paused, for flashing), `factory`.
   `python firmware/tools/console.py COM5 status` sends one command and prints the reply.
 
 ## 8. Troubleshooting
@@ -309,4 +416,6 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
 | W5100 detected but no traffic | Check the termination resistor pack behind the RJ45 (see the W5100 section), lower the SPI clock to 8 MHz, and look at the frame and error counters on the Overview page. |
 | Devices behind the remote can't be reached from home | Expected with double NAT. Use port forwards on both units. |
 | Some subnet is unreachable from one device | Overlap with another network or a VPN route on that device. Move the router's LANs to unused subnets. |
+| USB network adapter: no lease / no adapter | Check the Overview page (USB network: *attached, interface not active* means the host has not enabled its NCM interface). Use a data cable. Windows: Device Manager → Network adapters → *UsbNcm Host Device* must show no warning. |
+| Board resets when a phone powers it | The phone's USB supply sags under HaLow transmit peaks. Use a powered hub or power the board separately. |
 | Locked out after a config change | Factory reset with the BOOT button, or use the serial console. |

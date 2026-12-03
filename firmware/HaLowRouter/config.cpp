@@ -1,7 +1,9 @@
 #include "config.h"
 #include "logbuf.h"
+#include "board.h"
 
 #include <Preferences.h>
+#include "dhcpkeep.h"
 #include <esp_mac.h>
 #include "cJSON.h"
 #include "mmwlan.h"
@@ -13,6 +15,9 @@ String configWarning;
 
 static const char *NVS_NS = "router";
 static const char *NVS_KEY = "cfg";
+// No Wi-Fi country is set, so the 2.4 GHz driver uses its world-safe default, which
+// allows AP channels 1-11 only (on 12 or 13 the AP does not start).
+static const int WIFI_MAX_CHANNEL = 11;
 
 // ---- helpers -----------------------------------------------------------------
 
@@ -48,6 +53,52 @@ const char *ethChipName(EthChip c) {
   }
 }
 
+const char *usbModeName(UsbMode m) { return m == USB_LAN ? "lan" : "off"; }
+
+// ---- board / HaLow backend capabilities (validation, defaults and /api/status caps) ----
+
+bool configHalowModeAllowed(HalowMode m) {
+#if HLR_HALOW_MORSE
+  return m == HALOW_OFF || m == HALOW_STA;   // the Morse backend is a station only
+#else
+  return m <= HALOW_MESH_POINT;
+#endif
+}
+
+#ifdef HLR_BOARD_XIAO
+// regulatory domains of the module's BCF (bcf_mf16858: 902-928 MHz, US/CA certified, AU compliant)
+static const char *const kBoardRegions[] = {"US", "CA", "AU"};
+#endif
+
+const char *const *configBoardRegions(int &n) {
+#ifdef HLR_BOARD_XIAO
+  n = sizeof(kBoardRegions) / sizeof(kBoardRegions[0]);
+  return kBoardRegions;
+#else
+  n = 0;
+  return nullptr;   // any region in the regulatory database
+#endif
+}
+
+bool configBoardHasWifi() {
+#ifdef HLR_BOARD_XIAO
+  return false;
+#else
+  return true;
+#endif
+}
+
+bool configBoardHasEth() { return configBoardHasWifi(); }   // both absent on the XIAO only
+
+static bool regionAllowed(const char *r) {
+  int n;
+  const char *const *list = configBoardRegions(n);
+  if (!list) return true;
+  for (int i = 0; i < n; i++)
+    if (!strcmp(r, list[i])) return true;
+  return false;
+}
+
 // Mode strings are matched case-insensitively; anything unknown is an error
 // (silently mapping it to "off" could disable the only management interface).
 static bool halowModeFrom(const char *s, HalowMode &out) {
@@ -71,6 +122,12 @@ static bool ethModeFrom(const char *s, EthMode &out) {
   if (!strcasecmp(s, "off")) out = ETH_OFF;
   else if (!strcasecmp(s, "wan")) out = ETH_WAN;
   else if (!strcasecmp(s, "lan")) out = ETH_LAN;
+  else return false;
+  return true;
+}
+static bool usbModeFrom(const char *s, UsbMode &out) {
+  if (!strcasecmp(s, "off")) out = USB_OFF;
+  else if (!strcasecmp(s, "lan")) out = USB_LAN;
   else return false;
   return true;
 }
@@ -125,6 +182,7 @@ void configDefaults(RouterConfig &c) {
   c.sys.dns2 = IPAddress(0, 0, 0, 0);
   c.sys.wanWatchdogMin = 0;
   c.sys.mdns = true;
+  c.sys.shareClients = true;
 
   // WAN (used by whichever interface is in a client role)
   c.wan.dhcp = true;
@@ -168,7 +226,37 @@ void configDefaults(RouterConfig &c) {
   c.halow.dtim = 0;
   lanDefaults(c.halow.lan, 150);
 
+  // USB networking: off (the USB port stays the stock serial/JTAG console)
+  c.usb.mode = USB_OFF;
+  c.usb.offerGateway = true;
+  lanDefaults(c.usb.lan, 170);
+
   c.pfCount = 0;
+
+#if HLR_HALOW_MORSE
+  // The Morse backend has no HaLow AP: start as a HaLow client (the "remote" role),
+  // with Ethernet as a LAN so there is only one WAN.
+  c.halow.mode = HALOW_STA;
+  c.eth.mode = ETH_LAN;
+#endif
+#ifdef HLR_BOARD_XIAO
+  // XIAO: HaLow client uplink -> USB network LAN. No Ethernet, 2.4 GHz radio off.
+  snprintf(c.sys.hostname, sizeof(c.sys.hostname), "halow-xiao-%s", suffix);
+  for (char *p = c.sys.hostname; *p; p++) *p = tolower(*p);
+  c.eth.mode = ETH_OFF;
+  c.eth.pinCs = c.eth.pinSck = c.eth.pinMosi = c.eth.pinMiso = c.eth.pinRst = c.eth.pinInt = -1;
+  c.wifi.mode = WIFI_OFF_M;
+  c.halow.mode = HALOW_STA;   // client of a HaLowRouter base with its default SSID / password
+#if HLR_XIAO_STAGING
+  // first flash only: keep USB-Serial/JTAG (console + esptool) until HaLow is proven;
+  // the web UI is reachable through the HaLow uplink meanwhile
+  c.usb.mode = USB_OFF;
+  c.sys.remoteAdmin = true;
+#else
+  c.usb.mode = USB_LAN;
+#endif
+  c.usb.offerGateway = true;
+#endif
 }
 
 // ---- JSON serialization ------------------------------------------------------
@@ -206,6 +294,7 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   addIp(sys, "dns2", c.sys.dns2);
   cJSON_AddNumberToObject(sys, "wan_watchdog_min", c.sys.wanWatchdogMin);
   cJSON_AddBoolToObject(sys, "mdns", c.sys.mdns);
+  cJSON_AddBoolToObject(sys, "share_clients", c.sys.shareClients);
 
   cJSON *wan = cJSON_AddObjectToObject(root, "wan");
   cJSON_AddBoolToObject(wan, "dhcp", c.wan.dhcp);
@@ -254,6 +343,11 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddItemToObject(hl, "lan", lanToJson(c.halow.lan));
   cJSON *peers = cJSON_AddArrayToObject(hl, "mesh_peers");
   for (int i = 0; i < 4; i++) cJSON_AddItemToArray(peers, cJSON_CreateString(c.halow.meshPeers[i]));
+
+  cJSON *usb = cJSON_AddObjectToObject(root, "usb");
+  cJSON_AddStringToObject(usb, "mode", usbModeName(c.usb.mode));
+  cJSON_AddBoolToObject(usb, "offer_gateway", c.usb.offerGateway);
+  cJSON_AddItemToObject(usb, "lan", lanToJson(c.usb.lan));
 
   cJSON *pf = cJSON_AddArrayToObject(root, "port_forwards");
   for (int i = 0; i < c.pfCount; i++) {
@@ -372,6 +466,8 @@ static bool overlaps(uint32_t aIp, uint32_t aMask, uint32_t bIp, uint32_t bMask)
 
 // GPIOs the W5500/W5100 must not use on the HT-RC3268: HaLow SPI/control (1,3,8-14),
 // BOOT/reset button (0), USB (19,20), flash/PSRAM (26-32), and invalid numbers.
+// (XIAO: Ethernet is rejected outright. Its reserved set would be 0 BOOT, 1-5 and 7-9
+// MM6108, 19/20 USB, 21 LED, 26-37 flash + octal PSRAM; free are only 6, 43 and 44.)
 static bool badEthPin(int p, bool optional) {
   if (optional && p == -1) return false;
   if (p < 0 || p > 48 || !GPIO_IS_VALID_GPIO(p)) return true;
@@ -382,6 +478,16 @@ static bool badEthPin(int p, bool optional) {
 }
 
 static bool validate(const RouterConfig &c, String &err) {
+  if (!configHalowModeAllowed(c.halow.mode)) {
+    err = "This firmware's HaLow backend (Morse) supports only Disabled or Client / station";
+    return false;
+  }
+  if (c.halow.mode != HALOW_OFF && !regionAllowed(c.halow.region)) {
+    err = "HaLow region must be US, CA or AU on the XIAO (its module is certified for 902-928 MHz only)";
+    return false;
+  }
+  if (!configBoardHasWifi() && c.wifi.mode != WIFI_OFF_M) { err = "The XIAO build keeps the 2.4 GHz Wi-Fi radio off"; return false; }
+  if (!configBoardHasEth() && c.eth.mode != ETH_OFF) { err = "Ethernet is not available on the XIAO build"; return false; }
   // At most one WAN
   int wans = 0;
   if (c.eth.mode == ETH_WAN) wans++;
@@ -396,12 +502,13 @@ static bool validate(const RouterConfig &c, String &err) {
     if (!isalnum((unsigned char)*h) && *h != '-') { err = "hostname may only contain letters, digits and '-'"; return false; }
   if (!c.sys.adminUser[0] || strlen(c.sys.adminPass) < 4) { err = "admin user and a password of at least 4 characters are required"; return false; }
 
-  const LanCfg *lans[3];
-  const char *names[3];
+  const LanCfg *lans[4] = {};   // = {}: GCC's -Wmaybe-uninitialized false positive on the XIAO build
+  const char *names[4];
   int n = 0;
   if (c.eth.mode == ETH_LAN) { lans[n] = &c.eth.lan; names[n++] = "Ethernet LAN"; }
   if (c.wifi.mode == WIFI_AP_M || c.wifi.mode == WIFI_APSTA_M) { lans[n] = &c.wifi.lan; names[n++] = "Wi-Fi AP LAN"; }
   if (c.halow.mode == HALOW_AP || c.halow.mode == HALOW_MESH_GW) { lans[n] = &c.halow.lan; names[n++] = "HaLow LAN"; }
+  if (c.usb.mode == USB_LAN) { lans[n] = &c.usb.lan; names[n++] = "USB LAN"; }
   for (int i = 0; i < n; i++) {
     if (!validateLan(names[i], *lans[i], err)) return false;
     for (int j = 0; j < i; j++)
@@ -414,7 +521,7 @@ static bool validate(const RouterConfig &c, String &err) {
   }
   // Keep the web UI reachable: a LAN, or a WAN with remote admin on
   if (n == 0 && !(wans && c.sys.remoteAdmin)) {
-    err = "No LAN interface (Ethernet LAN, Wi-Fi AP or HaLow AP/mesh gateway) and remote admin is off: the web UI would be unreachable";
+    err = "No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable";
     return false;
   }
   if (wans && !c.wan.dhcp) {
@@ -429,7 +536,9 @@ static bool validate(const RouterConfig &c, String &err) {
       if (!c.wifi.apSsid[0]) { err = "Wi-Fi AP SSID required"; return false; }
       size_t pl = strlen(c.wifi.apPass);
       if (pl && (pl < 8 || pl > 63)) { err = "Wi-Fi AP password must be 8-63 characters (or empty for open)"; return false; }
-      if (c.wifi.apChannel < 1 || c.wifi.apChannel > 13) { err = "Wi-Fi AP channel must be 1-13"; return false; }
+      if (c.wifi.apChannel < 1 || c.wifi.apChannel > WIFI_MAX_CHANNEL) {
+        err = "Wi-Fi AP channel must be 1-" + String(WIFI_MAX_CHANNEL); return false;
+      }
       if (c.wifi.apMaxClients < 1 || c.wifi.apMaxClients > 10) { err = "Wi-Fi AP max clients must be 1-10"; return false; }
     }
     if ((c.wifi.mode == WIFI_STA_M || c.wifi.mode == WIFI_APSTA_M) && !c.wifi.staSsid[0]) {
@@ -482,9 +591,10 @@ static bool validate(const RouterConfig &c, String &err) {
     const PortForward &p = c.pf[i];
     if (!p.extPort || !p.dstPort) { err = "port forward: ports must be 1-65535"; return false; }
     if (!p.enabled) continue;
-    if ((!p.udp && p.extPort == 80) || (p.udp && (p.extPort == 53 || p.extPort == 67 || p.extPort == 5353))) {
+    if ((!p.udp && p.extPort == 80) || (p.udp && (p.extPort == 53 || p.extPort == 67 || p.extPort == 5353)) ||
+        (p.udp && p.extPort == 5356 && c.sys.shareClients)) {
       err = "port forward: external port " + String(p.extPort) + "/" + (p.udp ? "udp" : "tcp") +
-            " is used by the router itself (web UI, DNS, DHCP or mDNS)";
+            " is used by the router itself (web UI, DNS, DHCP, mDNS or client-list sharing)";
       return false;
     }
     uint32_t d = ipU32(p.dstIp);
@@ -528,6 +638,7 @@ bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, 
     getBool(o, "remote_admin", c->sys.remoteAdmin);
     getBool(o, "dns_proxy", c->sys.dnsProxy);
     getBool(o, "mdns", c->sys.mdns);
+    getBool(o, "share_clients", c->sys.shareClients);
     ok = getIp(o, "dns1", c->sys.dns1, err) && getIp(o, "dns2", c->sys.dns2, err) &&
          getNum(o, "wan_watchdog_min", c->sys.wanWatchdogMin, 0, 1440, err);
   }
@@ -556,7 +667,7 @@ bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, 
     getBool(o, "ap_hidden", c->wifi.apHidden);
     getStr(o, "sta_ssid", c->wifi.staSsid, sizeof(c->wifi.staSsid));
     getStr(o, "sta_pass", c->wifi.staPass, sizeof(c->wifi.staPass));
-    ok = ok && getNum(o, "ap_channel", c->wifi.apChannel, 1, 13, err) &&
+    ok = ok && getNum(o, "ap_channel", c->wifi.apChannel, 1, WIFI_MAX_CHANNEL, err) &&
          getNum(o, "ap_max_clients", c->wifi.apMaxClients, 1, 10, err) &&
          getNum(o, "tx_power_qdbm", c->wifi.txPowerQdBm, 0, 84, err) &&
          lanFromJson(cJSON_GetObjectItem(o, "lan"), c->wifi.lan, err);
@@ -578,6 +689,13 @@ bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, 
         scpy(c->halow.meshPeers[i], sizeof(c->halow.meshPeers[i]), cJSON_IsString(v) ? v->valuestring : "");
       }
     }
+  }
+  if (ok && (o = cJSON_GetObjectItem(root, "usb"))) {
+    if (!cJSON_IsObject(o)) { err = "usb must be an object"; ok = false; }
+    if (ok && cJSON_GetObjectItem(o, "mode") && !jstr(o, "mode")) { err = "usb.mode must be a string"; ok = false; }
+    if (ok && (s = jstr(o, "mode")) && !usbModeFrom(s, c->usb.mode)) { err = String("usb.mode: unknown value '") + s + "' (off or lan)"; ok = false; }
+    if (ok) getBool(o, "offer_gateway", c->usb.offerGateway);
+    ok = ok && lanFromJson(cJSON_GetObjectItem(o, "lan"), c->usb.lan, err);
   }
   if (ok && (o = cJSON_GetObjectItem(root, "port_forwards")) && cJSON_IsArray(o)) {
     int n = cJSON_GetArraySize(o);
@@ -608,8 +726,25 @@ bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, 
 
 bool configFromJson(const char *json, String &err) { return configParse(json, cfg, cfg, err); }
 
+// An enabled UDP forward of the client-list port (5356). Saved configs from before
+// v1.2.0 have no sys.share_clients, so sharing defaults to on and such a rule no
+// longer validates.
+static bool hasSharePortForward(cJSON *root) {
+  cJSON *pf = cJSON_GetObjectItem(root, "port_forwards"), *r;
+  if (!cJSON_IsArray(pf)) return false;
+  cJSON_ArrayForEach(r, pf) {
+    cJSON *en = cJSON_GetObjectItemCaseSensitive(r, "enabled"), *ext = cJSON_GetObjectItemCaseSensitive(r, "ext_port");
+    const char *proto = jstr(r, "proto");
+    if (!cJSON_IsFalse(en) && proto && !strcasecmp(proto, "udp") && cJSON_IsNumber(ext) && ext->valuedouble == 5356)
+      return true;
+  }
+  return false;
+}
+
 // Boot-time repair of a saved config that no longer validates. Each step keeps
 // as much as possible and re-validates:
+//   0) targeted fixes, only where they apply: turn client-list sharing off if UDP 5356
+//      is port-forwarded; move a Wi-Fi AP channel of 12 or 13 to 11,
 //   1) drop the port-forward rules,
 //   2) turn off Ethernet (pins / LAN settings),
 //   3) reset each LAN segment's addressing to its default,
@@ -619,7 +754,29 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
   cJSON *root = cJSON_Parse(json);
   if (!root) { err = "malformed JSON"; return false; }
   bool ok = false;
-  for (int step = 1; step <= 4 && !ok; step++) {
+  String fixed;   // what step 0 changed; steps 1-3 build on it (step 4 starts over)
+  for (int step = 0; step <= 4 && !ok; step++) {
+    if (step == 0) {
+      if (hasSharePortForward(root)) {
+        cJSON *sy = cJSON_GetObjectItem(root, "sys");
+        if (!cJSON_IsObject(sy)) {
+          cJSON_DeleteItemFromObject(root, "sys");
+          sy = cJSON_AddObjectToObject(root, "sys");
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(sy, "share_clients");
+        cJSON_AddBoolToObject(sy, "share_clients", false);
+        fixed = "client-list sharing turned off (UDP 5356 is port-forwarded)";
+      }
+      // channels 12-13 were accepted before, but the AP never started on them
+      cJSON *w = cJSON_GetObjectItem(root, "wifi");
+      cJSON *ch = cJSON_IsObject(w) ? cJSON_GetObjectItemCaseSensitive(w, "ap_channel") : nullptr;
+      if (cJSON_IsNumber(ch) && ch->valuedouble > WIFI_MAX_CHANNEL && ch->valuedouble <= 13) {
+        if (fixed.length()) fixed += ", ";
+        fixed += "Wi-Fi AP channel " + String((int)ch->valuedouble) + " changed to " + String(WIFI_MAX_CHANNEL);
+        cJSON_ReplaceItemInObjectCaseSensitive(w, "ap_channel", cJSON_CreateNumber(WIFI_MAX_CHANNEL));
+      }
+      if (!fixed.length()) continue;
+    }
     if (step == 1) cJSON_DeleteItemFromObject(root, "port_forwards");
     if (step == 2) {
       cJSON *e = cJSON_GetObjectItem(root, "eth");
@@ -627,7 +784,7 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
                cJSON_ReplaceItemInObject(e, "mode", cJSON_CreateString("off")); }
     }
     if (step == 3) {
-      for (const char *k : {"eth", "wifi", "halow"}) {
+      for (const char *k : {"eth", "wifi", "halow", "usb"}) {
         cJSON *o = cJSON_GetObjectItem(root, k);
         if (o) cJSON_DeleteItemFromObject(o, "lan");
       }
@@ -661,7 +818,33 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
       // a HaLow client/mesh point is the WAN: make sure no other interface competes
       cJSON *ek = cJSON_AddObjectToObject(keep, "eth");
       const char *hm = h && cJSON_IsString(cJSON_GetObjectItem(h, "mode")) ? cJSON_GetObjectItem(h, "mode")->valuestring : "";
+#if HLR_HALOW_MORSE
+      // the Morse backend is a station only: an AP / mesh role becomes a client of the same network
+      if (strcmp(hm, "off")) {
+        cJSON *hk = cJSON_GetObjectItem(keep, "halow");
+        if (!hk) hk = cJSON_AddObjectToObject(keep, "halow");
+        cJSON_DeleteItemFromObject(hk, "mode");
+        cJSON_AddStringToObject(hk, "mode", "sta");
+        hm = "sta";
+      }
+#endif
       cJSON_AddStringToObject(ek, "mode", (!strcmp(hm, "sta") || !strcmp(hm, "mesh_point")) ? "off" : "wan");
+#ifdef HLR_BOARD_XIAO
+      {
+        cJSON *hk = cJSON_GetObjectItem(keep, "halow");
+        cJSON *rg = hk ? cJSON_GetObjectItem(hk, "region") : nullptr;
+        if (rg && (!cJSON_IsString(rg) || !regionAllowed(rg->valuestring))) cJSON_DeleteItemFromObject(hk, "region");
+        cJSON_DeleteItemFromObject(keep, "wifi");
+        cJSON_AddObjectToObject(keep, "wifi");
+        cJSON_AddStringToObject(cJSON_GetObjectItem(keep, "wifi"), "mode", "off");
+        cJSON *uk = cJSON_AddObjectToObject(keep, "usb");
+#if HLR_XIAO_STAGING
+        cJSON_AddStringToObject(uk, "mode", "off");
+#else
+        cJSON_AddStringToObject(uk, "mode", "lan");
+#endif
+      }
+#endif
       cJSON_Delete(root);
       root = keep;
     }
@@ -673,8 +856,10 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
       static const char *const what[] = {"", "port forwards removed", "Ethernet turned off",
                                          "LAN/WAN addressing reset to defaults",
                                          "reset to defaults, HaLow/Wi-Fi AP/admin settings kept"};
-      configWarning += String("; repaired: ") + what[step];
-      logf("config: repair step %d ok (%s)", step, what[step]);
+      String done = step == 0 ? fixed : String(what[step]);
+      if (step >= 1 && step <= 3 && fixed.length()) done += ", " + fixed;
+      configWarning += "; repaired: " + done;
+      logf("config: repair step %d ok (%s)", step, done.c_str());
     } else {
       err = e2;
     }
@@ -758,6 +943,7 @@ bool configSaveJson(const char *json, String &err) {
 }
 
 void configErase() {
+  dhcpKeepForget();   // its table lives in the same namespace: keep it from being written back
   Preferences p;
   if (p.begin(NVS_NS, false)) {
     p.clear();

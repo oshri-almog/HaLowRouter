@@ -1,4 +1,5 @@
 #include "logbuf.h"
+#include "usbnet.h"
 #include <stdarg.h>
 #include <time.h>
 #include <freertos/FreeRTOS.h>
@@ -39,7 +40,7 @@ void logf(const char *fmt, ...) {
   vsnprintf(line + off, sizeof(line) - off - 2, fmt, ap);
   va_end(ap);
   strcat(line, "\n");
-  Serial.print(line);
+  consoleWrite(line, strlen(line));   // USB-Serial/JTAG, or the USB CDC console while USB networking is on
   if (!s_buf) return;
   xSemaphoreTake(s_mtx, portMAX_DELAY);
   ringWrite(line, strlen(line));
@@ -69,3 +70,17 @@ void logClear() {
   s_wrapped = false;
   xSemaphoreGive(s_mtx);
 }
+
+#ifdef HLR_HEAPWATCH
+#include <esp_heap_caps.h>
+void heapWatch(const char *where) {
+  static uint32_t lastMin = UINT32_MAX;
+  uint32_t mn = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  bool loop = !strcmp(where, "loop");
+  if (loop && mn + 512 > lastMin) return;
+  lastMin = mn;
+  logf("heap: %s: min %u free %u largest %u (up %lu ms)", where, (unsigned)mn,
+       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned long)millis());
+}
+#endif

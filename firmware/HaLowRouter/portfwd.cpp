@@ -1,4 +1,4 @@
-#include <HaLow.h>   // keeps struct netif layout consistent (see netmgr.cpp)
+#include "halow_if.h"   // keeps struct netif layout consistent (see netmgr.cpp)
 #include <lwip/tcpip.h>
 #include <lwip/tcp.h>
 #include <lwip/udp.h>

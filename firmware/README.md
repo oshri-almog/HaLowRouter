@@ -18,7 +18,7 @@ One interface in a client role is the **WAN (uplink)**. Every interface in an AP
 ## Features
 
 - **Status dashboard**: uplink state, HaLow link (RSSI, noise, channel, frequency, BSSID, Morse FW version), Ethernet link speed and duplex, heap, temperature, uptime
-- **Clients**: HaLow stations (RSSI, noise, AID, last seen), mesh peers (RSSI, RX bytes, TX ok/fail), 2.4 GHz stations, DHCP leases
+- **Clients**: HaLow stations (RSSI, noise, AID, last seen), mesh peers (RSSI, RX bytes, TX ok/fail), 2.4 GHz stations, Ethernet devices, DHCP leases, each with the device's hostname and the router unit it is connected through. Units share their lists (UDP 5356), so every unit shows every device in the network.
 - **Quick Setup presets**: Base station, Remote/client, Wi-Fi uplink, Mesh gateway, Mesh point
 - **HaLow**: region (US/EU/AU/CA/GB/IN/JP/KR/NZ); a channel picker that reads the radio's regulatory DB; bandwidth 1/2/4/8 MHz; WPA3-SAE or open; max stations; beacon interval; DTIM; mesh peer whitelist; scan
 - **Wi-Fi 2.4 GHz**: AP (SSID, WPA2 password, channel, hidden, max clients), client uplink with scan, TX power
@@ -27,9 +27,10 @@ One interface in a client role is the **WAN (uplink)**. Every interface in an AP
 - **NAPT** on each LAN, and **port forwarding** (up to 16 TCP/UDP rules). The Heltec core's lwIP is built
   without NAT port mapping, so forwards are relayed by the router: the LAN device sees the router's LAN
   address as the source.
-- **DNS proxy**: LAN clients use the router as their DNS server. It answers `router.lan` and `<hostname>.lan` itself and forwards everything else upstream. You can override the upstream servers.
+- **DNS proxy**: LAN clients use the router as their DNS server. It answers `router.lan` and `<hostname>.lan` itself, `<device>.lan` / `<unit>.lan` for the devices and routers reachable from this unit, and forwards everything else upstream. You can override the upstream servers.
 - **mDNS** (`http://<hostname>.local/`), **NTP** with a POSIX timezone
 - **Admin**: HTTP Basic auth, CSRF protection, optional remote admin from the WAN (off by default)
+- **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.170.1/24 by default) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). See [USB network adapter](#usb-network-adapter).
 - **Maintenance**: firmware upgrade from the web page (OTA, A/B partitions), config backup/restore as JSON, reboot, factory reset, ping, system log
 
 ## Typical setup: two units as a long-range Ethernet link
@@ -103,13 +104,20 @@ blank board (write it at `0x0`). Prebuilt files are on the
 [releases page](https://github.com/oshri-almog/HaLowRouter/releases), and the
 [web flasher](https://oshri-almog.github.io/HaLowRouter/) installs them from the browser.
 
+Other builds (each in its own folder under `firmware\build`, the default build is unchanged):
+`.\build.ps1 -Board xiao` for the Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (see
+[below](#seeed-xiao-esp32s3--wi-fi-halow-module)) and `.\build.ps1 -HalowBackend morse` for an RC32
+with the Morse backend (HaLow off / client only).
+
 Use `.\build.ps1 -Clean` for release builds. It skips arduino-cli's shared core cache, so the
 `-fmacro-prefix-map` flags that keep local folder names out of the binary apply to the core too.
 
 Using the Arduino IDE instead: install the Heltec core as described in its
 [install guide](https://github.com/HelTecAutomation/ESP_HaLow/blob/main/InstallGuide/windows.md),
-open `HaLowRouter/HaLowRouter.ino`, select board **HT-RC3268** with partition scheme **8MB default
-(with OTA)**, and upload.
+copy `libraries/TinyUSB_HaLow` into your sketchbook's `libraries` folder (for example
+`Documents\Arduino\libraries\TinyUSB_HaLow`; do not install Adafruit TinyUSB next to it), open
+`HaLowRouter/HaLowRouter.ino`, select board **HT-RC3268** with partition scheme **8MB default
+(with OTA)**, keep USB Mode *Hardware CDC and JTAG*, and upload.
 
 ### Editing the web UI
 
@@ -128,22 +136,87 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/config.*` | config struct, defaults, JSON (cJSON) ↔ NVS, validation |
 | `HaLowRouter/netmgr.*` | brings up HaLow/Wi-Fi/Ethernet (probes W5500, then W5100); handles the default route, NAPT, DHCP servers, port forwards, leases, status JSON, scans |
 | `HaLowRouter/dnsproxy.*` | lwIP raw-UDP DNS forwarder with local names |
+| `HaLowRouter/clients.*` | client registry (leases, DHCP hostnames, Wi-Fi/HaLow associations, ARP), the client-list sharing protocol (UDP 5356), `/api/clients` and the `<name>.lan` table |
+| `HaLowRouter/dhcpkeep.*` | keeps each device's DHCP address across restarts (NVS table, edits the ESP-IDF DHCP server's lease list) |
 | `HaLowRouter/webui.*` | WebServer routes, auth, OTA, ping |
 | `HaLowRouter/logbuf.*` | 8 KB ring-buffer log shown in the UI |
+| `HaLowRouter/halow_if.h`, `board.h` | selects the HaLow backend (Heltec `HaLow` or Morse `HalowM`) and the board (RC32 / XIAO); first include of every file that touches lwIP |
+| `HaLowRouter/halow_morse.*` | Morse backend: HaLow station on the Morse Micro driver libraries (`mmwlan`/`mmipal`), its own task, crash-loop guard, scan |
+| `HaLowRouter/imgtag.*` | OTA board tag (`HLRBOARD=...;HLRHALOW=...;`) and the upload check |
+| `HaLowRouter/usbnet.*` | USB network adapter: PHY switch, TinyUSB task, descriptors, NCM ↔ esp_netif glue, USB console |
+| `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
+| `libraries/TinyUSB_HaLow/` | vendored, pruned TinyUSB (pinned commit, see its README) |
 | `web/index.html` | the web UI |
 | `tools/embed_web.py` | gzips the UI into a C header |
 | `tools/mock_server.py` | fake API for UI development |
 | `tools/screenshots.py` | regenerates `docs/screenshots/` from the mock server (needs `pip install playwright` and Edge or Chrome) |
 | `tools/console.py` | sends one serial-console command and prints the reply |
 
+## Stable DHCP addresses
+
+ESP-IDF's DHCP server, used by every LAN here, keeps its leases in RAM and hands out addresses in
+order, so after a restart devices used to come back on other addresses, which broke port forwards to
+them. `dhcpkeep.cpp` works from the same DHCP receive hook as the client list:
+
+- After every REQUEST the server answered with an ACK, it records (LAN, MAC, address). Up to 64
+  devices are kept in NVS (namespace `router`, key `leases`, so a factory reset clears them). The
+  table is written only when an address changes, 5 s after the first change and at most 10 times an
+  hour.
+- When a server starts, the addresses of the devices of its LAN seen most recently are put into the
+  server's lease list for one lease time, so new devices are not given them: at most 8, and at most
+  half the pool.
+- When a device the server does not know asks, its remembered address is put into the lease list if it
+  is in the pool and free. A device without one gets the address it asks for (option 50 or `ciaddr`,
+  as a device does after the server restarted), if that is in the pool, free and not remembered for
+  another device. The server then offers or ACKs it as usual.
+- A DHCPDECLINE (the device found the address in use, e.g. by a host with a static address) drops that
+  address from the table, and it is not handed out again for 10 minutes.
+
+The server's lease list is reached through the PCB's callback argument, using a copy of ESP-IDF 5.1's
+`struct dhcps_t` layout. Each server is checked at runtime (its `dhcps_pcb` must be the hooked PCB,
+it must be running, and its address must be its netif's); one that does not match is left alone and
+logged, and the build fails on another ESP-IDF minor version.
+
+## Client list and sharing protocol
+
+`clients.cpp` keeps up to 48 devices per unit, keyed by (interface, MAC), from four sources: DHCP
+leases; hostnames read from DHCP requests (every DHCP server here, including the HaLow library's, is an
+lwIP UDP PCB on port 67, and its receive callback is wrapped in the tcpip thread right after each
+server starts and every 5 s, so the request is read before the server gets the untouched packet); the Wi-Fi AP / HaLow AP station lists and
+HaLow mesh peers; and the ARP table of the LAN interfaces (static-IP devices). Devices are dropped 2 h
+after they were last seen.
+
+Sharing (`sys.share_clients`, on by default) runs over UDP port 5356 along the uplink tree:
+
+- **REPORT** (unit → its WAN gateway, every 10 s and at most every 2 s on a change): the unit, its
+  devices and the subtrees its own downstream units reported.
+- **NETWORK** (gateway → the reporting unit, at most once a second per unit): the gateway's merged view
+  of the whole network, minus what the receiver reported.
+- REPORTs are accepted only on LAN interfaces from LAN hosts; NETWORK only from the WAN gateway on the
+  WAN interface. Both expire after 35 s.
+- Every datagram is a self-contained JSON object of at most 1400 bytes (lwIP has no IP reassembly here):
+  `{"v":1,"t":"rep"|"net","s":<sender>,"id":n,"part":i,"parts":n,"u":[units],"d":[devices]}`, with
+  units as `{"n","ip","mac","p","gw","fw","a"}` and devices as
+  `[mac,ip,iface,host,rssi,unit,flags,age_s]`. A message has at most 16 parts; parts are collected by
+  (sender, id) and dropped if incomplete after 3 s.
+- Limits: 8 downstream units with 96 devices each, 16 units per view, 256 devices in the upstream view,
+  320 devices in the merged list. All received strings are reduced to `[A-Za-z0-9-]` like DHCP
+  hostnames.
+- A unit's WAN MAC listed as a station or client of its parent is shown as that router.
+
+The protocol carries display data only and is not authenticated; remote names never override the
+router's own names in DNS.
+
 ## Hardware-in-the-loop tests
 
 `tests/hil.py` drives two units and an Android phone (over adb) and checks every feature end to end:
-API/auth/CSRF/DNS-rebinding, 45 config-validation cases, DHCP and leases, NAT across HaLow, the DNS
-proxy and mDNS, TCP/UDP port forwarding, HaLow channels/bandwidths (with ping and throughput), open and
+API/auth/CSRF/DNS-rebinding, 50 config-validation cases, DHCP and leases, NAT across HaLow, the DNS
+proxy and mDNS, the shared client list (units, hostnames, `<name>.lan`, sharing off/on), TCP/UDP port forwarding, HaLow channels/bandwidths (with ping and throughput), open and
 wrong-password networks, 802.11s mesh with peer whitelist, Wi-Fi AP options, Wi-Fi client uplink
 (DHCP/static), the WAN watchdog, OTA over HaLow and over Wi-Fi, backup/restore, factory reset, the
-serial console and stress. The test topology and the phone relays are described at the top of the file.
+serial console and stress, plus the USB network adapter (group `usb`, run on the USB host with
+`HIL_USB=1`; `HIL_USB_IP` and `HIL_USB_COM` are optional). The test topology and the phone relays are
+described at the top of the file.
 
 ```powershell
 python firmware\tests\hil.py
@@ -168,24 +241,191 @@ The Arduino core only ships W5500, DM9051 and KSZ8851 drivers, so `HaLowRouter/e
 W5100 MAC/PHY driver for ESP-IDF's `esp_eth`. It plugs in through two linker wraps
 (`-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500`, set by `build.ps1`): when a W5100
 is selected, the core's `ETH.begin(ETH_PHY_W5500, ...)` builds the W5100 driver instead, and everything
-above it (events, DHCP, NAT) stays shared. The Arduino IDE doesn't add these flags; to build there, put
-`build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500` in a
-`platform.local.txt` next to the core's `platform.txt`. Without them, the log says the W5100 driver is
-missing.
+above it (events, DHCP, NAT) stays shared. The Arduino IDE doesn't add these flags (or the HaLow RAM
+guard's wraps below); to build there, put this line in a `platform.local.txt` next to the core's
+`platform.txt`:
+
+```
+build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500 -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx
+```
+
+Without the W5500 wraps the log says the W5100 driver is missing; without the `mm...` wraps the link
+fails with undefined `__real_mm...` references.
+
+### HaLow RAM guard
+
+Every HaLow packet the Morse Micro driver sends or receives is held in internal RAM, and its packet
+pools are limited only by count (64 each way, about 1.7 KB per packet: more than the free internal
+RAM). A LAN client that sends faster than the HaLow link drains, such as a phone syncing over the
+Wi-Fi AP, could use up internal RAM (measured on the bench: 100 KB free down to under 1 KB), and then
+anything else that needs it fails. `HaLowRouter/memguard.cpp` adds admission control through three
+linker wraps (set by `build.ps1`):
+
+- bulk HaLow transmit packets are dropped while less than 48 KB of internal RAM is free; frames up to
+  600 bytes (TCP ACKs, ARP, DHCP, most DNS) only below 24 KB. TCP slows down as usual;
+- the HaLow transmit path waits at most 20 ms (instead of 1 s per packet) when the link is paused, so
+  a stalled link cannot block DHCP, DNS and the web UI;
+- below 16 KB, most newly received HaLow frames are dropped as a last resort.
+
+The Wi-Fi driver gets 16 transmit buffers instead of the Arduino library's 32 (`HLR_WIFI_DYN_TX_BUFS`).
+`/api/status` reports the counters in its `mem` object (`halow_tx_dropped_lowmem` and so on).
 
 **Ethernet → Chip** is *Auto-detect* by default: the W5500 is probed first (VERSIONR), then the W5100
 (soft reset, then the RTR reset value). The W5100 driver runs socket 0 in MACRAW mode, polls every 2 ms
 (the common modules have no INT pin), and caps SPI at 13 MHz.
 
+## USB network adapter
+
+`usb.mode = "lan"` (default `off`, applied at boot) turns the ESP32-S3's USB-C port into a composite
+USB device: **CDC-NCM** (network) and **CDC-ACM** (console). The router treats it as one more LAN
+(`usb` in status, leases and the client list).
+
+- **Stack:** TinyUSB master @ `9adcc9304f92321432676690a86f895f832700e4` (newer than 0.21.0: NCM `wNdbIn/OutDivisor` = 4,
+  required by current Windows 11, and the NCM link-state fixes), vendored and pruned in
+  `libraries/TinyUSB_HaLow` with one read-only accessor added. `build.ps1` passes it with
+  `--libraries`. The board stays on *USB Mode = Hardware CDC and JTAG*: TinyUSB runs on the OTG
+  controller only when enabled at runtime.
+- **PHY ownership:** at the very start of `setup()` a boot guard clears the RTC PHY-select bits, so
+  USB-Serial/JTAG (USJ) owns the port after any reset. A panic or watchdog reset only resets the CPU
+  and leaves the OTG device attached, so when the bits were still set the guard first forces both
+  pull-ups off, resets the OTG core and holds D+ low for 100 ms (the host sees an unplug) before
+  USJ takes over. With USB networking on, the `usbd` task
+  (core 1, priority 10, started after HaLow, Wi-Fi and Ethernet) detaches USJ, calls `usb_new_phy`
+  (OTG, internal PHY, device, full speed) and `tusb_init`, then loops `tud_task_ext`. All TinyUSB calls
+  are made in that task. A shutdown handler detaches from the host and gives the PHY back to USJ on
+  every `esp_restart()`.
+- **Descriptors:** bcdUSB 2.01, IAD composite (CDC-ACM interfaces 0-1, NCM 2-3), BOS with a Microsoft
+  OS 2.0 descriptor set that gives the NCM function the compatible ID `WINNCM` (Windows 10). VID
+  `0x303A` with the **development PID `0x4071`**: request a dedicated PID from Espressif
+  (github.com/espressif/usb-pids) before shipping devices. Product "HaLowRouter", serial = base MAC,
+  bcdDevice = firmware version (1.2.0 → 0x0120). The host side of the link uses the chip's universal BT
+  MAC (so Linux and Android name the interface `eth*`); the router side uses a locally administered
+  MAC that is checked at boot to differ from every other MAC of the unit.
+- **Data path:** an `esp_netif` with the Ethernet netstack and our own driver. Transmit (tcpip thread)
+  copies each frame into a 24-entry queue (PSRAM preferred) and wakes the `usbd` task, which packs
+  them into NTBs; full queue = drop and count. Receive copies each datagram into an internal-RAM
+  buffer and hands it to lwIP. The class at the pinned commit sends the required ZLP after an IN
+  transfer that is a multiple of 64 bytes.
+- **Link:** up while the host has configured the device and selected the NCM data interface, down on
+  suspend/unplug. A TX stall watchdog drops off the bus for 800 ms when frames wait and the host has
+  not taken any for 1 s, backing off to 60 s if it repeats; the link stays down until the host has
+  enumerated the device again.
+- **Console:** log output goes into an 8 KB buffer that the `usbd` task drains to the CDC port whenever
+  the device is configured, with or without DTR (pyserial with `dtr=False`, `tools/console.py` and
+  `hil.py` open it without). Without DTR, when nobody reads, the newest output replaces the oldest,
+  so a terminal opened later first gets up to about 9 KB of recent log lines. With DTR set, command
+  replies wait up to 1 s for room. Serial commands work as on USJ. Opening the port at 1200 baud,
+  esptool's DTR/RTS reset sequence, the `dfu` command or the web UI's *Reboot for flashing* button
+  (`POST /api/usb/flashmode`) reboot the app once with USB networking paused (maintenance boot, a flag
+  in RTC memory): USJ comes back and the flash tool runs on that port, where its own reset enters the
+  ROM (`arduino-cli upload ... :UploadMode=cdc` waits for the port). The next reset brings USB
+  networking back. Three crashes in a row within 2 minutes of boot also keep USJ for one boot (safe mode).
+- **DHCP:** the raw lwIP DHCP server (shared with the Ethernet LAN). `usb.offer_gateway = false` clears
+  the router option. mDNS does not run on the USB interface (`router.lan` via the DNS proxy does).
+
+## Seeed XIAO ESP32S3 + Wi-Fi HaLow Module
+
+> **Hardware tests pending.** The XIAO build compiles and passes the link-time checks below, but it
+> has not been run on a XIAO yet.
+
+The Seeed XIAO ESP32S3 with the *Wi-Fi HaLow Module for XIAO* (Quectel FGH100M-H = Morse Micro
+MF16858, MM6108 chip) runs HaLowRouter as a **USB HaLow adapter**: it joins a HaLow network as a
+client (for example an RC32 *Base station*), and the PC, Raspberry Pi or phone on its USB-C port gets
+a routed LAN through it.
+
+```powershell
+cd firmware
+.\build.ps1 -Board xiao     # -> build\xiao\HaLowRouter-xiao.bin (OTA) and HaLowRouter-xiao-merged.bin (0x0)
+```
+
+**Morse backend.** Heltec's `HaLow` library only starts after its license check, which fails on
+hardware that is not a Heltec board. The XIAO build therefore uses a separate backend
+(`halow_morse.cpp`) that drives the Morse Micro driver libraries shipped in the Heltec core
+(`mmhal`, `mmwlan`, `mmipal`) directly, the same way Morse Micro's own SDK does. It never calls into
+Heltec's `HaLow` / `HalowClass` code; `build.ps1` checks the linked image for that and fails the build
+if any of it is linked. The backend:
+
+- supports HaLow **off** or **client (station)** only: no AP, no mesh, no HaLow DHCP server;
+- runs every driver call in its own `halow` task, so the web UI and the console stay responsive if
+  the module does not answer (`halow.backend_state` in `/api/status`: `starting`, `running`,
+  `failed` with `halow.error`, or `paused`);
+- keeps 802.11 power save **off** (the module has no WAKE/BUSY lines fitted);
+- turns on the ESP32-S3's SAR-ADC entropy source (`bootloader_random_enable()`) before the HaLow
+  driver starts: the Morse stack takes all its randomness (SAE/WPA3 key exchange, nonces, DRBG seed)
+  from `esp_random()`, which is only a true RNG while the 2.4 GHz RF subsystem runs. It stays on while
+  Wi-Fi is off (always on the XIAO); on an RC32 + Morse build with Wi-Fi on it is turned off just
+  before Wi-Fi starts, and the RF subsystem takes over. The chip temperature sensor is installed
+  before it, and nothing else uses the ADC;
+- is IPv4 only (Heltec's library also autoconfigures IPv6 on the HaLow interface);
+- pauses HaLow for one boot after 3 resets in a row during the HaLow bring-up (a crash-loop guard in
+  RTC memory, separate from the USB safe mode), so the unit stays reachable.
+
+The same backend builds for the RC32 with `.\build.ps1 -HalowBackend morse`
+(`build\rc32-morse\`). The default RC32 build still uses Heltec's library.
+
+**What the XIAO build allows** (the web UI hides the rest, the server validation enforces it):
+
+| Setting | XIAO |
+|---|---|
+| HaLow mode | Disabled or Client/station |
+| HaLow region | US, CA or AU only (the module's board configuration file is for 902-928 MHz) |
+| 2.4 GHz Wi-Fi | always off (the radio is never initialised; `wifi.radio_init` is `false`) |
+| Ethernet | not available |
+| USB network | on by default (`usb.mode = "lan"`, 192.168.170.1/24) |
+
+**Defaults (first boot / factory reset):** HaLow client to SSID `HaLowRouter`, password
+`halowrouter`, region US (the RC32 *Base station* defaults), DHCP on the HaLow uplink, USB network on,
+hostname `halow-xiao-XXXX`. Connect the XIAO to a PC, open http://192.168.170.1/ (login `admin` /
+`admin`), set the region and the HaLow network, and apply. *Quick Setup* offers a *USB HaLow adapter*
+preset.
+
+**Board files** are in `boards/xiao/` (variant header, partition table, and the module's Morse Micro
+BCF `bcf_mf16858` as a linkable archive; see its README for pins, provenance and license).
+`build.ps1` copies them to `%LOCALAPPDATA%\HaLowRouter-sdk\boards\xiao\` and points the Heltec core's
+`HT-RC3268` board definition at them, so the core itself is not modified. The XIAO's flash layout
+(8 MB, DIO, 80 MHz, octal PSRAM) matches the RC32's.
+
+**OTA board check.** Every image carries a tag `HLRBOARD=<board>;HLRHALOW=<backend>;`. The web
+firmware upload refuses an image for another board before the boot partition is switched
+("wrong firmware for this board"), so an RC32 image cannot be installed on a XIAO (it would hang in
+Heltec's license check). The XIAO also refuses untagged images; the RC32 accepts them (releases up to
+1.1.x are untagged RC32 images). Switching an RC32 between the Heltec and the Morse backend over OTA
+is allowed.
+
+> **RC32 units refuse XIAO images only from v1.2.0 on.** RC32 units on v1.1.0 or older have no board
+> check and accept a `HaLowRouter-xiao*.bin`; on an RC32 it does not power the HaLow module, drives
+> the wrong pins (GPIO1 = RC32 BUSY, GPIO4 = W5500 INT) and switches Wi-Fi and Ethernet off, so the
+> unit loses HaLow, Wi-Fi and Ethernet and needs a USB cable on site. Update every RC32 to the RC32
+> 1.2.0 image first, and never upload a `*-xiao*.bin` to an RC32.
+
+**Hardware notes.**
+- Power the XIAO from USB: the module's PA is fed from the 5 V pin, so on battery only it transmits
+  far too weakly. Never transmit without an antenna on the U.FL connector.
+- GPIO 1-5 and 7-9 belong to the module (GPIO3 is its IRQ line); GPIO 6, 43 and 44 are free.
+- The first flash is done with esptool (or the merged image) over the XIAO's USB-Serial/JTAG port.
+  `.\build.ps1 -Board xiao -XiaoStaging` builds an image that starts with the USB network off and
+  remote admin on (console on USB-Serial/JTAG), for bringing up a new unit before switching
+  `usb.mode` to `lan`.
+- `HLR_HALOW_SUBBANDS=0` (`.\build.ps1 -Board xiao -ExtraDefines "-DHLR_HALOW_SUBBANDS=0"`)
+  disables the driver's subband feature, a fallback in case the module does not associate.
+
 ## Limitations
 
+- **USB network adapter**: full speed only (12 Mbit/s bus, about 5 Mbit/s of IP traffic). With it on,
+  the USB-Serial/JTAG port is gone until the next boot with it off, so flash through the 1200-baud
+  touch, web OTA or BOOT+RST. No USB WAN (tethering to a phone) yet. Windows 10's NCM driver has a
+  known problem with host-to-device transfers that are an exact multiple of 64 bytes.
 - **This is an L3 router, not a bridge.** Each interface is its own subnet. Transparent L2 bridging
   of Ethernet over HaLow needs 4-address/WDS support, which the Heltec library does not expose.
 - **Throughput**: Heltec measures about 6.5 Mbit/s TCP at 8 MHz bandwidth, and range trades against
   speed (1-2 MHz channels reach farther). The W5500 SPI link and lwIP NAPT on the ESP32-S3 add
   further limits.
 - **Applying settings reboots the unit** (about 15 s). The HaLow stack cannot be reconfigured live.
-- **DHCP**: no static reservations. The lease table lists leases handed out since boot. Each pool can hold
+- **DHCP**: no static reservations. A device gets the same address again after the unit restarts
+  (the last address of up to 64 devices is kept in flash; see *Stable DHCP addresses*), but that
+  address is not reserved forever: a device that stays away longer than its lease time can lose it
+  to another device. The lease table lists leases handed out since boot, and the
+  client list keeps devices for 2 h after they were last seen. Each pool can hold
   at most 100 addresses, all in the router's /24. This is an ESP-IDF DHCP server limit, and validation
   enforces it.
 - **Port forwarding** is a relay, because the Heltec core's lwIP has no NAT port mapping. The LAN host
@@ -201,6 +441,10 @@ missing.
 - **Subnets**: each LAN must not overlap your other networks, including VPN subnet routes on your
   devices. A VPN app that routes a subnet sends traffic for it into the tunnel. The defaults use
   192.168.4/110/150.x to stay clear of the common 192.168.0-50 ranges.
+- **Client list**: hostnames come only from DHCP requests (a static-IP device shows its MAC and IP).
+  Devices behind a downstream unit's NAT are listed but not resolvable from above. A very large network
+  is truncated to what fits in 16 datagrams per message (about 200 devices). Sharing is
+  unauthenticated display data: any LAN host could send fake REPORTs that show up in the list.
 - **DNS proxy access** is limited to clients inside a LAN subnet. lwIP has no reverse-path filtering, so
   a host on the WAN segment that spoofs a LAN source address could still send queries.
 - **Firmware updates keep settings.** If a newer firmware rejects a saved setting, the unit repairs
@@ -219,7 +463,8 @@ missing.
   There are no custom filter rules, VLANs, IPv6 routing or VPN.
 - **Limits**: 8 HaLow stations per AP (library limit), 16 DHCP clients per pool (`LWIP_DHCPS_MAX_STATION_NUM`),
   and the 2.4 GHz AP supports up to 10 clients.
-- **Wi-Fi channel**: in Wi-Fi AP + client mode, the AP uses the uplink's channel.
+- **Wi-Fi channel**: 1-11 only. No Wi-Fi country is set, and the driver's world-safe default does not
+  start an AP on 12 or 13. In Wi-Fi AP + client mode, the AP uses the uplink's channel.
 - **No IP reassembly**: the core's lwIP is built without IPv4 reassembly, so the router itself doesn't
   answer fragmented packets (for example a ping larger than 1472 bytes to the router's own address).
   Traffic it forwards is not affected.

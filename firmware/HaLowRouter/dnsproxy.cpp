@@ -1,4 +1,4 @@
-#include <HaLow.h>   // keeps struct netif layout consistent (see netmgr.cpp)
+#include "halow_if.h"   // keeps struct netif layout consistent (see netmgr.cpp)
 #include <lwip/tcpip.h>
 #include <lwip/udp.h>
 #include <lwip/ip.h>
@@ -8,6 +8,7 @@
 #include "netmgr.h"
 #include "config.h"
 #include "logbuf.h"
+#include "clients.h"
 #include <esp_random.h>
 
 // Everything below runs in the lwIP tcpip thread, so no locking is needed.
@@ -99,8 +100,14 @@ static void onClientQuery(void *, struct udp_pcb *, struct pbuf *p, const ip_add
   char name[128];
   uint16_t qtype = 0;
   size_t qend = parseQuestion(s_buf, len, name, sizeof(name), &qtype);
-  if (qend && nameMatches(name)) {
+  if (qend && nameMatches(name)) {   // the router's own names always win
     sendLocalAnswer(addr, port, qend, qtype, dstIp);
+    return;
+  }
+  // <device>.lan / <unit>.lan from the client list (only names reachable from here)
+  uint32_t devIp = 0;
+  if (qend && clientsDnsLookup(name, &devIp)) {
+    sendLocalAnswer(addr, port, qend, qtype, devIp);
     return;
   }
 

@@ -1,0 +1,1239 @@
+// Client registry and network-wide client list (see clients.h).
+//
+// Threads and locking (lwIP runs without core locking, so lwIP internals are
+// only touched in the tcpip thread):
+//  - tcpip thread: DHCP hostname hook, ARP scan, protocol RX (copies datagrams
+//    into a ring), protocol TX (sends prepared datagrams), DNS lookups.
+//  - Arduino loop task: everything else: association refresh, protocol
+//    processing, remote views, the merged view, /api/clients, DNS table build.
+//  - esp event task: Wi-Fi AP lease events (clientsNoteLease).
+// Shared state is the local registry (s_regMux), the RX ring (s_rxMux) and the
+// DNS table (s_dnsMux); each portMUX is held only for short copies/scans and
+// nothing is called while holding it. Remote views and the merged view are
+// owned by the loop task alone (the web server runs there too).
+//
+// Sharing protocol (UDP 5356, unauthenticated: display data only):
+//  REPORT  unit -> its WAN gateway, every 10 s and at most every 2 s on change:
+//          this unit + its devices + the subtrees its downstream units reported.
+//  NETWORK gateway -> the reporting unit: the gateway's merged view of the
+//          whole network (minus what the receiver reported itself).
+// Each datagram is a self-contained JSON object of at most 1400 bytes (no IP
+// reassembly on either side); a message is split into up to 16 parts:
+//  {"v":1,"t":"rep"|"net","s":<sender>,"id":<msg id>,"part":i,
+//   "u":[{"n","ip","mac","p","gw","fw","a"}...],
+//   "d":[[mac,ip,iface,host,rssi,unit,flags,age_s]...],"parts":n}
+#include "halow_if.h"   // must come first: lwIP struct layout (see netmgr.cpp)
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <esp_heap_caps.h>
+#include <lwip/tcpip.h>
+#include <lwip/udp.h>
+#include <lwip/ip.h>
+#include <lwip/pbuf.h>
+#include <lwip/etharp.h>
+#include <lwip/ip4_addr.h>
+#include "mmwlan.h"
+#include "mmipal.h"
+#include "cJSON.h"
+
+#include "clients.h"
+#include "config.h"
+#include "netmgr.h"
+#include "logbuf.h"
+#include "usbnet.h"
+#include "dhcpkeep.h"
+
+static const char *const kIfName[CIF_COUNT] = {"eth", "wifi", "halow", "usb"};
+const char *clientIfName(uint8_t iface) { return iface < CIF_COUNT ? kIfName[iface] : "?"; }
+
+static const int REG_MAX = 48;                         // local devices
+static const uint32_t STALE_MS = 2UL * 3600 * 1000;    // forget inactive devices after 2 h
+static const uint32_t REPORT_MS = 10000, REPORT_MIN_MS = 2000;
+static const uint32_t VIEW_TTL_MS = 35000, STAGE_TTL_MS = 3000, REPLY_MIN_MS = 1000, REPLY_BUDGET = 4;
+static const size_t DGRAM_MAX = 1400;                  // one frame: no IP reassembly
+static const int MAX_PARTS = 16;
+static const int MAX_DOWN = 8, DOWN_DEV = 96, UP_DEV = 256, VIEW_UNITS = 16, STAGES = 4;
+static const int M_UNITS = 24, M_DEV = 320;            // merged view
+static const int RX_SLOTS = 2 * MAX_PARTS;              // > one full message (head == tail is empty)
+static const int DNS_MAX = 64;
+static const int8_t ROLE_WAN = 100;                    // RX slot role (LAN index otherwise)
+
+static bool s_share = false;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+size_t clientsSanitizeName(const char *in, size_t len, char *out, size_t n) {
+  if (!n) return 0;
+  size_t cap = n - 1 < CLIENT_HOST_MAX ? n - 1 : CLIENT_HOST_MAX, o = 0;
+  for (size_t i = 0; in && i < len && in[i] && in[i] != '.'; i++) {
+    char c = in[i];
+    if (c == '_' || c == ' ') c = '-';
+    else if (!isalnum((unsigned char)c) && c != '-') continue;
+    if (c == '-' && o == 0) continue;
+    if (o < cap) out[o++] = c;
+  }
+  while (o && out[o - 1] == '-') o--;
+  out[o] = 0;
+  return o;
+}
+
+// firmware version strings: [A-Za-z0-9.+-], at most 15 characters
+static void sanitizeFw(const char *in, char *out, size_t n) {
+  size_t o = 0;
+  for (; in && *in && o + 1 < n; in++)
+    if (isalnum((unsigned char)*in) || *in == '.' || *in == '-' || *in == '+') out[o++] = *in;
+  out[o] = 0;
+}
+
+static bool validMac(const uint8_t *m) {
+  static const uint8_t zero[6] = {0};
+  return memcmp(m, zero, 6) && !(m[0] & 1);
+}
+
+static void ipStr(uint32_t ip, char *b) {   // network order, b >= 16 bytes
+  const uint8_t *o = (const uint8_t *)&ip;
+  if (!ip) { b[0] = 0; return; }
+  snprintf(b, 16, "%u.%u.%u.%u", o[0], o[1], o[2], o[3]);
+}
+
+static void macStr(const uint8_t *m, char *b) {   // b >= 18 bytes
+  if (!validMac(m)) { b[0] = 0; return; }
+  snprintf(b, 18, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+static void scpy(char *dst, size_t n, const char *src) {
+  strncpy(dst, src ? src : "", n - 1);
+  dst[n - 1] = 0;
+}
+
+static void *psAlloc(size_t n) {   // PSRAM first: internal RAM is kept for HaLow / lwIP
+  void *p = heap_caps_calloc(1, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : calloc(1, n);
+}
+
+static uint32_t leaseMsOf(uint8_t iface) {
+  switch (iface) {
+    case CIF_ETH: return cfg.eth.lan.leaseMin * 60000UL;
+    case CIF_WIFI: return cfg.wifi.lan.leaseMin * 60000UL;
+    case CIF_HALOW: return cfg.halow.lan.leaseMin * 60000UL;
+    case CIF_USB: return cfg.usb.lan.leaseMin * 60000UL;
+    default: return 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Local registry
+// ---------------------------------------------------------------------------
+
+enum : uint8_t { F_DHCP = 1, F_ARP = 2, F_ASSOC = 4 };
+
+struct Dev {
+  bool used;
+  uint8_t iface, flags, state;   // state: 0 -, 1 associated, 2 authorized (HaLow)
+  uint8_t mac[6];
+  int8_t rssi, noise;            // 0 = unknown
+  uint16_t aid;
+  uint32_t ip;                   // network order, 0 = unknown
+  uint32_t seenMs, leaseMs;      // last activity / last DHCP lease (0 = none)
+  char host[CLIENT_HOST_MAX + 1];
+};
+
+static Dev s_reg[REG_MAX];
+static Dev *s_regSnap;   // loop-task copy (PSRAM)
+static portMUX_TYPE s_regMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Find (or create, evicting the oldest device that is not associated) an entry.
+// Caller holds s_regMux.
+static Dev *regFind(uint8_t iface, const uint8_t mac[6], bool create, uint32_t now) {
+  int freeSlot = -1, victim = -1;
+  for (int i = 0; i < REG_MAX; i++) {
+    Dev &d = s_reg[i];
+    if (!d.used) {
+      if (freeSlot < 0) freeSlot = i;
+      continue;
+    }
+    if (d.iface == iface && !memcmp(d.mac, mac, 6)) return &d;
+    if (victim < 0) { victim = i; continue; }
+    bool va = s_reg[victim].flags & F_ASSOC, da = d.flags & F_ASSOC;
+    if ((va && !da) || (va == da && (int32_t)(d.seenMs - s_reg[victim].seenMs) < 0)) victim = i;
+  }
+  if (!create) return nullptr;
+  Dev &d = s_reg[freeSlot >= 0 ? freeSlot : victim];
+  memset(&d, 0, sizeof(d));
+  d.used = true;
+  d.iface = iface;
+  memcpy(d.mac, mac, 6);
+  d.seenMs = now;
+  return &d;
+}
+
+// An address moved to another device: forget it on the old one. Caller holds s_regMux.
+static void regSetIp(Dev *d, uint32_t ip) {
+  if (ip)
+    for (int i = 0; i < REG_MAX; i++)
+      if (&s_reg[i] != d && s_reg[i].used && s_reg[i].iface == d->iface && s_reg[i].ip == ip) s_reg[i].ip = 0;
+  d->ip = ip;
+}
+
+void clientsNoteLease(uint8_t iface, const uint8_t mac[6], uint32_t ip) {
+  if (iface >= CIF_COUNT || !mac || !validMac(mac)) return;
+  uint32_t now = millis();
+  portENTER_CRITICAL(&s_regMux);
+  Dev *d = regFind(iface, mac, true, now);
+  regSetIp(d, ip);
+  d->flags |= F_DHCP;
+  d->seenMs = now;
+  d->leaseMs = now ? now : 1;
+  portEXIT_CRITICAL(&s_regMux);
+}
+
+static void noteHostname(uint8_t iface, const uint8_t mac[6], const char *host) {
+  uint32_t now = millis();
+  portENTER_CRITICAL(&s_regMux);
+  Dev *d = regFind(iface, mac, true, now);
+  scpy(d->host, sizeof(d->host), host);
+  d->seenMs = now;
+  portEXIT_CRITICAL(&s_regMux);
+}
+
+bool clientsHostname(uint8_t iface, const uint8_t mac[6], char *out, size_t n) {
+  if (!n) return false;
+  out[0] = 0;
+  portENTER_CRITICAL(&s_regMux);
+  Dev *d = regFind(iface, mac, false, 0);
+  if (d) scpy(out, n, d->host);
+  portEXIT_CRITICAL(&s_regMux);
+  return out[0] != 0;
+}
+
+// The tcpip thread stamps entries with its own millis(), which can be later than
+// the loop task's `now`: a stamp from the future is age 0, not ~49 days.
+static uint32_t ageMs(uint32_t now, uint32_t t) {
+  int32_t a = (int32_t)(now - t);
+  return a > 0 ? (uint32_t)a : 0;
+}
+
+static bool devActive(const Dev &d, uint32_t now) {
+  if (d.flags & (F_ASSOC | F_ARP)) return true;
+  return d.leaseMs && ageMs(now, d.leaseMs) < leaseMsOf(d.iface);
+}
+
+static void regExpire(uint32_t now) {
+  portENTER_CRITICAL(&s_regMux);
+  for (int i = 0; i < REG_MAX; i++)
+    if (s_reg[i].used && !devActive(s_reg[i], now) && ageMs(now, s_reg[i].seenMs) > STALE_MS) s_reg[i].used = false;
+  portEXIT_CRITICAL(&s_regMux);
+}
+
+// Wi-Fi AP stations, HaLow AP stations and HaLow mesh peers (loop task: these
+// driver calls are not made from the tcpip thread).
+static void refreshAssoc(uint32_t now) {
+  struct Assoc {
+    uint8_t iface, state;
+    uint8_t mac[6];
+    int8_t rssi, noise;
+    uint16_t aid;
+  };
+  static Assoc a[ESP_WIFI_MAX_CONN_NUM + HALOW_AP_MAX_STAS + MMWLAN_MESH_LINK_STATS_MAX + 1];
+  int n = 0;
+  bool did[CIF_COUNT] = {false};
+
+  if (netLanUp(CIF_WIFI)) {
+    static wifi_sta_list_t list;
+    if (esp_wifi_ap_get_sta_list(&list) == ESP_OK) {
+      did[CIF_WIFI] = true;
+      for (int i = 0; i < list.num && i < ESP_WIFI_MAX_CONN_NUM; i++) {
+        Assoc &x = a[n++];
+        memset(&x, 0, sizeof(x));
+        x.iface = CIF_WIFI;
+        x.state = 1;
+        memcpy(x.mac, list.sta[i].mac, 6);
+        x.rssi = list.sta[i].rssi;
+      }
+    }
+  }
+#if !HLR_HALOW_MORSE   // the Morse backend is a station only: no HaLow LAN
+  if (netLanUp(CIF_HALOW) && cfg.halow.mode == HALOW_AP) {
+    static struct mmwlan_ap_sta_status sta[HALOW_AP_MAX_STAS];
+    uint8_t cnt = HaLow.getStationList(sta, HALOW_AP_MAX_STAS);
+    did[CIF_HALOW] = true;
+    for (uint8_t i = 0; i < cnt && i < HALOW_AP_MAX_STAS; i++) {
+      Assoc &x = a[n++];
+      memset(&x, 0, sizeof(x));
+      x.iface = CIF_HALOW;
+      x.state = sta[i].state == MMWLAN_AP_STA_AUTHORIZED ? 2 : 1;
+      memcpy(x.mac, sta[i].mac_addr, 6);
+      x.aid = sta[i].aid;
+      struct mmipal_sta_rssi r;
+      if (mmipal_get_sta_rssi(sta[i].mac_addr, &r) == MMIPAL_SUCCESS) {
+        x.rssi = r.rssi;
+        x.noise = r.noise_dbm;
+      }
+    }
+  } else if (netLanUp(CIF_HALOW) && cfg.halow.mode == HALOW_MESH_GW) {
+    static struct mmwlan_mesh_link_stats ls[MMWLAN_MESH_LINK_STATS_MAX];
+    size_t cnt = HaLow.meshGetLinkStats(ls, MMWLAN_MESH_LINK_STATS_MAX);
+    did[CIF_HALOW] = true;
+    for (size_t i = 0; i < cnt && i < MMWLAN_MESH_LINK_STATS_MAX; i++) {
+      if (!validMac(ls[i].peer)) continue;   // unused stats slot
+      Assoc &x = a[n++];
+      memset(&x, 0, sizeof(x));
+      x.iface = CIF_HALOW;
+      x.state = 2;
+      memcpy(x.mac, ls[i].peer, 6);
+      x.rssi = (int8_t)constrain(ls[i].rssi_avg, -127, 0);
+    }
+  }
+#endif
+
+  // USB network: the host counts as associated while its link is up
+  if (cfg.usb.mode == USB_LAN) {
+    uint8_t hm[6];
+    did[CIF_USB] = true;
+    if (netLanUp(CIF_USB) && usbnetHostMac(hm)) {
+      Assoc &x = a[n++];
+      memset(&x, 0, sizeof(x));
+      x.iface = CIF_USB;
+      x.state = 1;
+      memcpy(x.mac, hm, 6);
+    }
+  }
+
+  portENTER_CRITICAL(&s_regMux);
+  for (int i = 0; i < REG_MAX; i++) {
+    Dev &d = s_reg[i];
+    if (d.used && d.iface < CIF_COUNT && did[d.iface]) {
+      d.flags &= ~F_ASSOC;
+      d.state = 0;
+      d.rssi = d.noise = 0;
+      d.aid = 0;
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    if (!validMac(a[i].mac)) continue;
+    Dev *d = regFind(a[i].iface, a[i].mac, true, now);
+    d->flags |= F_ASSOC;
+    d->state = a[i].state;
+    d->rssi = a[i].rssi;
+    d->noise = a[i].noise;
+    d->aid = a[i].aid;
+    d->seenMs = now;
+  }
+  portEXIT_CRITICAL(&s_regMux);
+}
+
+// ---------------------------------------------------------------------------
+// tcpip thread: DHCP hostname capture and ARP scan
+//
+// Every DHCP server here (our ETH dhcps_new() instance, esp_netif's Wi-Fi AP
+// server and the HaLow library's server, which also uses ESP-IDF's dhcps) is an
+// lwIP UDP PCB bound to port 67 with recv = dhcpserver.c's handle_dhcp. We wrap
+// that callback: read the request, then pass the untouched pbuf on.
+// ---------------------------------------------------------------------------
+
+struct Hook {
+  struct udp_pcb *pcb;
+  udp_recv_fn orig;
+};
+static Hook s_hooks[6];
+
+struct DhcpReq {
+  int type;          // option 53, 0 = not a usable request
+  uint8_t mac[6];
+  uint32_t reqIp;    // option 50, network order
+  uint32_t ciaddr;   // network order
+};
+
+static void dhcpParse(struct pbuf *p, int lan, DhcpReq &r) {
+  static uint8_t b[640];   // tcpip thread only
+  r.type = 0;
+  if (!p || p->tot_len < 244) return;
+  u16_t len = pbuf_copy_partial(p, b, sizeof(b), 0);
+  // BOOTREQUEST, Ethernet, 6-byte hardware address, DHCP magic cookie
+  if (len < 244 || b[0] != 1 || b[1] != 1 || b[2] != 6) return;
+  if (b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99) return;
+  const uint8_t *mac = b + 28;
+  if (!validMac(mac)) return;
+  char host[CLIENT_HOST_MAX + 1] = "";
+  const uint8_t *fqdn = nullptr;
+  uint8_t fqdnLen = 0, fqdnFlags = 0;
+  int type = 0;
+  uint32_t reqIp = 0;
+  size_t off = 240;
+  while (off < len) {
+    uint8_t code = b[off++];
+    if (code == 0) continue;     // pad
+    if (code == 255 || off >= len) break;
+    uint8_t l = b[off++];
+    if (off + l > len) break;
+    const uint8_t *v = b + off;
+    if (code == 53 && l == 1) type = v[0];
+    else if (code == 50 && l == 4) memcpy(&reqIp, v, 4);
+    else if (code == 12 && l) clientsSanitizeName((const char *)v, l, host, sizeof(host));
+    else if (code == 81 && l > 3) { fqdnFlags = v[0]; fqdn = v + 3; fqdnLen = l - 3; }
+    off += l;
+  }
+  if (type != 1 && type != 3 && type != 4 && type != 8) return;   // DISCOVER, REQUEST, DECLINE, INFORM
+  r.type = type;
+  memcpy(r.mac, mac, 6);
+  r.reqIp = reqIp;
+  memcpy(&r.ciaddr, b + 12, 4);
+  if (lan < 0 || type == 4) return;   // hostnames: from DISCOVER, REQUEST and INFORM
+  if (!host[0] && fqdn) {
+    if (fqdnFlags & 0x04) {   // E bit: DNS wire format, take the first label
+      uint8_t ll = fqdn[0];
+      if (ll && ll < 64 && 1u + ll <= fqdnLen) clientsSanitizeName((const char *)fqdn + 1, ll, host, sizeof(host));
+    } else {
+      clientsSanitizeName((const char *)fqdn, fqdnLen, host, sizeof(host));
+    }
+  }
+  if (host[0]) noteHostname((uint8_t)lan, mac, host);
+}
+
+static void dhcpHook(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
+  udp_recv_fn orig = nullptr;
+  for (const Hook &h : s_hooks)
+    if (h.pcb == pcb) { orig = h.orig; break; }
+  DhcpReq r;
+  dhcpParse(p, netLanOfNetif(ip_current_input_netif()), r);
+  if (r.type && orig) dhcpKeepBefore(arg, pcb, r.mac, r.type, r.reqIp, r.ciaddr);
+  if (orig) orig(arg, pcb, p, addr, port);   // the server owns and frees p
+  else pbuf_free(p);                         // not reachable: hooked PCBs always have an entry
+  if (r.type && orig) dhcpKeepAfter(arg, pcb, r.mac, r.type);
+}
+
+static bool pcbAlive(const struct udp_pcb *x) {
+  for (struct udp_pcb *pcb = udp_pcbs; pcb; pcb = pcb->next)
+    if (pcb == x) return true;
+  return false;
+}
+
+// DHCP servers come and go (stop/start frees the PCB, and a new one can reuse
+// the same address): drop entries whose PCB is gone or no longer carries our
+// hook, then hook every port-67 PCB that is not hooked yet. The hook looks its
+// original up by PCB, so a saved callback is never used for another PCB.
+static void hookScan() {
+  for (Hook &h : s_hooks)
+    if (h.pcb && (!pcbAlive(h.pcb) || h.pcb->recv != dhcpHook)) h.pcb = nullptr;
+  for (struct udp_pcb *pcb = udp_pcbs; pcb; pcb = pcb->next) {
+    if (pcb->local_port != 67 || !pcb->recv || pcb->recv == dhcpHook) continue;
+    Hook *slot = nullptr;
+    for (Hook &h : s_hooks)
+      if (!h.pcb) { slot = &h; break; }
+    if (!slot) return;
+    slot->pcb = pcb;
+    slot->orig = pcb->recv;
+    udp_recv(pcb, dhcpHook, pcb->recv_arg);
+    dhcpKeepServerHooked(pcb->recv_arg, pcb);   // reserve the addresses devices had before a restart
+  }
+}
+
+static void hookCb(void *) { hookScan(); }
+
+void clientsDhcpServerStarted() { tcpip_callback(hookCb, nullptr); }
+
+// ARP: shows LAN devices with static addresses (and anything without a lease).
+static void arpScan(uint32_t now) {
+  struct Hit {
+    uint8_t lan;
+    uint8_t mac[6];
+    uint32_t ip;
+  } hits[ARP_TABLE_SIZE];
+  int n = 0;
+  for (size_t i = 0; i < ARP_TABLE_SIZE; i++) {
+    ip4_addr_t *ip;
+    struct netif *nif;
+    struct eth_addr *eth;
+    if (!etharp_get_entry(i, &ip, &nif, &eth)) continue;
+    int lan = netLanOfNetif(nif);   // skips the WAN and unknown netifs
+    if (lan < 0 || !validMac(eth->addr)) continue;
+    hits[n].lan = (uint8_t)lan;
+    memcpy(hits[n].mac, eth->addr, 6);
+    hits[n].ip = ip4_addr_get_u32(ip);
+    n++;
+  }
+  portENTER_CRITICAL(&s_regMux);
+  for (int i = 0; i < REG_MAX; i++) s_reg[i].flags &= ~F_ARP;
+  for (int i = 0; i < n; i++) {
+    Dev *d = regFind(hits[i].lan, hits[i].mac, true, now);
+    regSetIp(d, hits[i].ip);
+    d->flags |= F_ARP;
+    d->seenMs = now;
+  }
+  portEXIT_CRITICAL(&s_regMux);
+}
+
+static void scanCb(void *) {
+  hookScan();
+  arpScan(millis());
+}
+
+// ---------------------------------------------------------------------------
+// Protocol transport (tcpip thread side)
+// ---------------------------------------------------------------------------
+
+struct RxSlot {
+  uint32_t src;   // sender IP, network order
+  int8_t role;    // LAN index, or ROLE_WAN
+  uint16_t len;
+  uint8_t data[DGRAM_MAX];
+};
+static RxSlot *s_rx;   // RX_SLOTS (PSRAM)
+static uint8_t s_rxHead = 0, s_rxTail = 0;   // single producer (tcpip), single consumer (loop)
+static portMUX_TYPE s_rxMux = portMUX_INITIALIZER_UNLOCKED;
+static struct udp_pcb *s_pcb = nullptr;
+
+static void protoRecv(void *, struct udp_pcb *, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
+  struct netif *in = ip_current_input_netif();
+  uint32_t src = addr && IP_IS_V4(addr) ? ip4_addr_get_u32(ip_2_ip4(addr)) : 0;
+  int lan = netLanOfNetif(in);
+  int role = lan >= 0 ? lan : netIsWanNetif(in) ? ROLE_WAN : -1;
+  if (port == CLIENTS_PORT && src && role >= 0 && p->tot_len >= 16 && p->tot_len <= DGRAM_MAX) {
+    portENTER_CRITICAL(&s_rxMux);
+    uint8_t h = s_rxHead, next = (h + 1) % RX_SLOTS;
+    bool full = next == s_rxTail;
+    portEXIT_CRITICAL(&s_rxMux);
+    if (!full) {   // the consumer never touches slot h until head moves past it
+      RxSlot &s = s_rx[h];
+      s.src = src;
+      s.role = (int8_t)role;
+      s.len = pbuf_copy_partial(p, s.data, DGRAM_MAX, 0);
+      portENTER_CRITICAL(&s_rxMux);
+      s_rxHead = next;
+      portEXIT_CRITICAL(&s_rxMux);
+    }
+  }
+  pbuf_free(p);
+}
+
+static void openCb(void *) {
+  s_pcb = udp_new_ip_type(IPADDR_TYPE_V4);
+  if (!s_pcb || udp_bind(s_pcb, IP4_ADDR_ANY, CLIENTS_PORT) != ERR_OK) {
+    if (s_pcb) udp_remove(s_pcb);
+    s_pcb = nullptr;
+    logf("clients: cannot open udp/%u, client-list sharing off", CLIENTS_PORT);
+    return;
+  }
+  udp_recv(s_pcb, protoRecv, nullptr);
+  logf("clients: sharing the client list on udp/%u", CLIENTS_PORT);
+}
+
+struct TxBatch {
+  uint32_t dst;
+  uint8_t n;
+  uint16_t len[MAX_PARTS];
+  char data[MAX_PARTS][DGRAM_MAX];
+};
+
+static void txCb(void *arg) {
+  TxBatch *b = (TxBatch *)arg;
+  if (s_pcb) {
+    ip_addr_t dst;
+    ip_addr_set_ip4_u32(&dst, b->dst);
+    IP_SET_TYPE(&dst, IPADDR_TYPE_V4);
+    for (int i = 0; i < b->n; i++) {
+      struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, b->len[i], PBUF_RAM);
+      if (!p) break;
+      memcpy(p->payload, b->data[i], b->len[i]);
+      udp_sendto(s_pcb, p, &dst, CLIENTS_PORT);
+      pbuf_free(p);
+    }
+  }
+  free(b);
+}
+
+// ---------------------------------------------------------------------------
+// Remote views (loop task)
+// ---------------------------------------------------------------------------
+
+struct URec {
+  char name[CLIENT_HOST_MAX + 1];
+  char parent[CLIENT_HOST_MAX + 1];
+  char fw[16];
+  uint8_t mac[6];
+  uint32_t ip, gw;   // WAN address / WAN gateway (network order)
+  uint32_t ageS;     // age of the unit's own report when this record was made
+};
+
+enum : uint8_t { WF_DHCP = 1, WF_ACTIVE = 2, WF_ASSOC = 4 };   // wire device flags
+
+struct DRec {
+  uint8_t mac[6];
+  uint8_t iface, flags, unit;   // unit: index into the owner's unit table
+  int8_t rssi;                  // 0 = unknown
+  uint32_t ip, ageS;
+  char host[CLIENT_HOST_MAX + 1];
+};
+
+struct View {
+  uint32_t src;       // sender IP, 0 = unused
+  uint32_t rxMs;      // when the last complete message arrived
+  uint32_t replyMs;   // downstream: last NETWORK sent back
+  char from[CLIENT_HOST_MAX + 1];
+  uint8_t nUnits;
+  URec units[VIEW_UNITS];
+  uint16_t nDev, cap;
+  DRec *dev;
+};
+
+struct Stage {   // a message being reassembled
+  View v;
+  uint8_t type;  // 0 free, 1 rep, 2 net
+  uint16_t id;
+  uint8_t parts;
+  uint32_t mask, t0;
+};
+
+static View *s_down = nullptr;   // MAX_DOWN downstream subtrees, keyed by sender IP
+static View *s_up = nullptr;     // view received from our WAN gateway
+static Stage *s_stage = nullptr;
+static uint16_t s_msgId = 0;
+
+static bool fresh(const View &v, uint32_t now) { return v.src && now - v.rxMs < VIEW_TTL_MS; }
+
+static int viewFind(const View &v, const char *name) {
+  for (int i = 0; i < v.nUnits; i++)
+    if (!strcasecmp(v.units[i].name, name)) return i;
+  return -1;
+}
+
+static int viewUnit(View &v, const char *name) {   // find or create
+  int k = viewFind(v, name);
+  if (k >= 0 || v.nUnits >= VIEW_UNITS) return k;
+  URec &u = v.units[v.nUnits];
+  memset(&u, 0, sizeof(u));
+  scpy(u.name, sizeof(u.name), name);
+  return v.nUnits++;
+}
+
+static void viewCopy(View &dst, const View &src, uint16_t cap) {
+  dst.src = src.src;
+  scpy(dst.from, sizeof(dst.from), src.from);
+  dst.nUnits = src.nUnits;
+  memcpy(dst.units, src.units, sizeof(URec) * src.nUnits);
+  dst.nDev = src.nDev < cap ? src.nDev : cap;
+  memcpy(dst.dev, src.dev, sizeof(DRec) * dst.nDev);
+}
+
+static bool allocViews() {
+  s_down = (View *)psAlloc(sizeof(View) * MAX_DOWN);
+  s_up = (View *)psAlloc(sizeof(View));
+  s_stage = (Stage *)psAlloc(sizeof(Stage) * STAGES);
+  s_rx = (RxSlot *)psAlloc(sizeof(RxSlot) * RX_SLOTS);
+  if (!s_down || !s_up || !s_stage || !s_rx) return false;
+  for (int i = 0; i < MAX_DOWN; i++) {
+    s_down[i].cap = DOWN_DEV;
+    if (!(s_down[i].dev = (DRec *)psAlloc(sizeof(DRec) * DOWN_DEV))) return false;
+  }
+  s_up->cap = UP_DEV;
+  if (!(s_up->dev = (DRec *)psAlloc(sizeof(DRec) * UP_DEV))) return false;
+  for (int i = 0; i < STAGES; i++) {
+    s_stage[i].v.cap = UP_DEV;
+    if (!(s_stage[i].v.dev = (DRec *)psAlloc(sizeof(DRec) * UP_DEV))) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Merged view (loop task)
+// ---------------------------------------------------------------------------
+
+struct MUnit {
+  URec u;
+  bool self, sub;   // this unit / part of our subtree (we or a downstream unit reported it)
+};
+struct MDev {
+  DRec d;           // d.unit indexes s_mu
+  bool local, router;
+  int8_t noise;
+  uint8_t state;
+  uint16_t aid;
+  uint32_t leaseS;  // local: seconds since the last DHCP lease, UINT32_MAX = none
+};
+static MUnit *s_mu = nullptr;
+static MDev *s_md = nullptr;
+static int s_mun = 0, s_mdn = 0;
+
+static int mUnitFind(const char *name) {
+  for (int i = 0; i < s_mun; i++)
+    if (!strcasecmp(s_mu[i].u.name, name)) return i;
+  return -1;
+}
+
+static int mDevFind(uint8_t unit, uint8_t iface, const uint8_t *mac) {
+  for (int i = 0; i < s_mdn; i++)
+    if (s_md[i].d.unit == unit && s_md[i].d.iface == iface && !memcmp(s_md[i].d.mac, mac, 6)) return i;
+  return -1;
+}
+
+// Merge one remote view. sub: it is a downstream subtree. Units already in our
+// subtree are skipped when merging the upstream view: our own data is fresher.
+static void mergeView(const View &v, bool sub, uint32_t now) {
+  uint32_t dAge = (now - v.rxMs) / 1000;
+  int map[VIEW_UNITS];
+  for (int j = 0; j < v.nUnits; j++) {
+    map[j] = -1;
+    const URec &u = v.units[j];
+    if (!u.name[0] || !strcasecmp(u.name, cfg.sys.hostname)) continue;   // our own name: never from remote
+    int k = mUnitFind(u.name);
+    if (k >= 0 && (s_mu[k].self || (!sub && s_mu[k].sub))) continue;
+    if (k < 0) {
+      if (s_mun >= M_UNITS) continue;
+      k = s_mun++;
+      s_mu[k].self = false;
+      s_mu[k].sub = sub;
+      s_mu[k].u = u;
+      s_mu[k].u.ageS = u.ageS + dAge;
+    } else if (u.ageS + dAge < s_mu[k].u.ageS) {   // two downstream views know it: newest wins
+      s_mu[k].u = u;
+      s_mu[k].u.ageS = u.ageS + dAge;
+    }
+    map[j] = k;
+  }
+  for (int i = 0; i < v.nDev; i++) {
+    const DRec &d = v.dev[i];
+    int k = d.unit < v.nUnits ? map[d.unit] : -1;
+    if (k < 0) continue;
+    int e = mDevFind((uint8_t)k, d.iface, d.mac);
+    if (e >= 0) {
+      if (s_md[e].local || d.ageS + dAge >= s_md[e].d.ageS) continue;
+    } else {
+      if (s_mdn >= M_DEV) continue;
+      e = s_mdn++;
+    }
+    MDev &m = s_md[e];
+    memset(&m, 0, sizeof(m));
+    m.d = d;
+    m.d.unit = (uint8_t)k;
+    m.d.ageS = d.ageS + dAge;
+    m.leaseS = UINT32_MAX;
+  }
+}
+
+static void buildMerged(bool withUp, uint32_t now) {
+  s_mun = s_mdn = 0;
+  bool upFresh = s_share && s_up && fresh(*s_up, now);
+
+  MUnit &me = s_mu[s_mun++];
+  memset(&me, 0, sizeof(me));
+  me.self = me.sub = true;
+  scpy(me.u.name, sizeof(me.u.name), cfg.sys.hostname);
+  scpy(me.u.parent, sizeof(me.u.parent), upFresh ? s_up->from : "");
+  sanitizeFw(FW_VERSION, me.u.fw, sizeof(me.u.fw));
+  me.u.gw = netWanGateway();
+  me.u.ip = me.u.gw ? (uint32_t)netWanIp() : 0;
+  if (!netWanMac(me.u.mac)) memset(me.u.mac, 0, 6);
+
+  // our own devices
+  portENTER_CRITICAL(&s_regMux);
+  memcpy(s_regSnap, s_reg, sizeof(s_reg));
+  portEXIT_CRITICAL(&s_regMux);
+  for (int i = 0; i < REG_MAX && s_mdn < M_DEV; i++) {
+    const Dev &r = s_regSnap[i];
+    if (!r.used) continue;
+    MDev &m = s_md[s_mdn++];
+    memset(&m, 0, sizeof(m));
+    memcpy(m.d.mac, r.mac, 6);
+    m.d.iface = r.iface;
+    m.d.unit = 0;
+    m.d.rssi = r.rssi;
+    m.d.ip = r.ip;
+    m.d.ageS = ageMs(now, r.seenMs) / 1000;
+    m.d.flags = (r.flags & F_DHCP ? WF_DHCP : 0) | (devActive(r, now) ? WF_ACTIVE : 0) | (r.flags & F_ASSOC ? WF_ASSOC : 0);
+    scpy(m.d.host, sizeof(m.d.host), r.host);
+    m.local = true;
+    m.noise = r.noise;
+    m.state = r.state;
+    m.aid = r.aid;
+    m.leaseS = r.leaseMs ? ageMs(now, r.leaseMs) / 1000 : UINT32_MAX;
+  }
+
+  if (s_share && s_down) {
+    for (int i = 0; i < MAX_DOWN; i++)
+      if (fresh(s_down[i], now)) mergeView(s_down[i], true, now);
+    if (withUp && upFresh) mergeView(*s_up, false, now);
+  }
+
+  // A unit's WAN MAC shows up as a station / client of its parent: that device is the router.
+  for (int i = 0; i < s_mdn; i++) {
+    MDev &m = s_md[i];
+    for (int k = 0; k < s_mun; k++) {
+      if (k == m.d.unit || !validMac(s_mu[k].u.mac) || memcmp(s_mu[k].u.mac, m.d.mac, 6)) continue;
+      m.router = true;
+      scpy(m.d.host, sizeof(m.d.host), s_mu[k].u.name);
+      break;
+    }
+  }
+}
+
+// Cheap fingerprint of what a REPORT would carry, minus RSSI and ages.
+static uint32_t mergedSignature() {
+  uint32_t h = 2166136261u;
+  auto mix = [&h](const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+  };
+  for (int i = 0; i < s_mun; i++) {
+    const URec &u = s_mu[i].u;
+    mix(u.name, strlen(u.name) + 1);
+    mix(u.parent, strlen(u.parent) + 1);
+    mix(&u.ip, 4);
+  }
+  for (int i = 0; i < s_mdn; i++) {
+    const DRec &d = s_md[i].d;
+    uint8_t f = d.flags & (WF_DHCP | WF_ACTIVE);
+    mix(d.mac, 6);
+    mix(&d.iface, 1);
+    mix(&d.unit, 1);
+    mix(&f, 1);
+    mix(&d.ip, 4);
+    mix(d.host, strlen(d.host) + 1);
+  }
+  return h;
+}
+
+// ---------------------------------------------------------------------------
+// Protocol messages (loop task)
+// ---------------------------------------------------------------------------
+
+// Packs entries into self-contained JSON datagrams of at most DGRAM_MAX bytes.
+// "parts" goes last because the count is only known at the end.
+struct PartWriter {
+  TxBatch *b;
+  const char *type;
+  uint16_t id;
+  int cur = -1, cnt = 0;
+  bool inD[MAX_PARTS];
+  bool overflow = false;
+  static const size_t RESERVE = 24;   // `],"d":[` + `],"parts":16}`
+
+  void put(const char *s, size_t n) {
+    memcpy(b->data[cur] + b->len[cur], s, n);
+    b->len[cur] += n;
+  }
+  bool open(bool dPhase) {
+    if (b->n >= MAX_PARTS) { overflow = true; return false; }
+    cur = b->n++;
+    int l = snprintf(b->data[cur], DGRAM_MAX, "{\"v\":1,\"t\":\"%s\",\"s\":\"%s\",\"id\":%u,\"part\":%d,\"u\":[%s", type,
+                     cfg.sys.hostname, (unsigned)id, cur, dPhase ? "],\"d\":[" : "");
+    b->len[cur] = l > 0 ? l : 0;
+    inD[cur] = dPhase;
+    cnt = 0;
+    return true;
+  }
+  bool add(const char *e, bool dev) {
+    size_t n = strlen(e);
+    if (cur < 0 && !open(dev)) return false;
+    if (dev && !inD[cur]) { put("],\"d\":[", 7); inD[cur] = true; cnt = 0; }
+    if (b->len[cur] + n + 1 + RESERVE > DGRAM_MAX) {
+      if (!open(dev)) return false;
+    }
+    if (cnt++) put(",", 1);
+    put(e, n);
+    return true;
+  }
+  void finish() {
+    if (cur < 0) open(false);
+    char t[24];
+    int tl = snprintf(t, sizeof(t), "],\"parts\":%u}", (unsigned)b->n);
+    for (int i = 0; i < b->n; i++) {
+      cur = i;
+      if (!inD[i]) put("],\"d\":[", 7);
+      put(t, tl);
+    }
+  }
+};
+
+// Send the merged view (as built) to dst. skip: a downstream view whose units
+// (and their devices) are left out because the receiver reported them itself.
+static void sendMerged(uint32_t dst, const char *type, const View *skip) {
+  TxBatch *b = (TxBatch *)heap_caps_malloc(sizeof(TxBatch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!b) b = (TxBatch *)malloc(sizeof(TxBatch));
+  if (!b) return;
+  b->dst = dst;
+  b->n = 0;
+  PartWriter w;
+  w.b = b;
+  w.type = type;
+  w.id = ++s_msgId;
+  bool skipU[M_UNITS];
+  char e[256], ip[16], gw[16], mac[18];
+  for (int k = 0; k < s_mun; k++) {
+    const URec &u = s_mu[k].u;
+    skipU[k] = skip && viewFind(*skip, u.name) >= 0;
+    if (skipU[k]) continue;
+    ipStr(u.ip, ip);
+    ipStr(u.gw, gw);
+    macStr(u.mac, mac);
+    snprintf(e, sizeof(e), "{\"n\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"p\":\"%s\",\"gw\":\"%s\",\"fw\":\"%s\",\"a\":%u}",
+             u.name, ip, mac, u.parent, gw, u.fw, (unsigned)u.ageS);
+    if (!w.add(e, false)) break;
+  }
+  for (int i = 0; i < s_mdn && !w.overflow; i++) {
+    const DRec &d = s_md[i].d;
+    if (skipU[d.unit]) continue;
+    ipStr(d.ip, ip);
+    macStr(d.mac, mac);
+    snprintf(e, sizeof(e), "[\"%s\",\"%s\",\"%s\",\"%s\",%d,\"%s\",%u,%u]", mac, ip, clientIfName(d.iface), d.host,
+             d.rssi, s_mu[d.unit].u.name, d.flags, (unsigned)d.ageS);
+    if (!w.add(e, true)) break;
+  }
+  w.finish();
+  static uint32_t lastWarn = 0;
+  if (w.overflow && millis() - lastWarn > 600000) {
+    lastWarn = millis();
+    logf("clients: network list larger than %d datagrams, truncated", MAX_PARTS);
+  }
+  if (tcpip_callback(txCb, b) != ERR_OK) free(b);
+}
+
+static uint32_t parseIp(const char *s) {
+  ip4_addr_t a;
+  if (!s || !*s || strlen(s) > 15 || !ip4addr_aton(s, &a)) return 0;
+  return ip4_addr_get_u32(&a);
+}
+
+static void parseMac(const char *s, uint8_t out[6]) {
+  if (!s || !configParseMac(s, out)) memset(out, 0, 6);
+}
+
+static const char *jstr(const cJSON *o, const char *k) {
+  const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
+  return cJSON_IsString(v) ? v->valuestring : nullptr;
+}
+
+static bool jint(const cJSON *v, double lo, double hi, long *out) {
+  if (!cJSON_IsNumber(v) || v->valuedouble < lo || v->valuedouble > hi) return false;
+  *out = (long)v->valuedouble;
+  return true;
+}
+
+// Add one datagram's units and devices to a stage. Every string is untrusted:
+// names are sanitised like DHCP hostnames, all counts are capped.
+static void parsePart(const cJSON *root, View &v) {
+  char name[CLIENT_HOST_MAX + 1];
+  const cJSON *u = cJSON_GetObjectItemCaseSensitive(root, "u");
+  const cJSON *it;
+  if (cJSON_IsArray(u)) {
+    cJSON_ArrayForEach(it, u) {
+      const char *n = cJSON_IsObject(it) ? jstr(it, "n") : nullptr;
+      if (!n || !clientsSanitizeName(n, strlen(n), name, sizeof(name))) continue;
+      int k = viewUnit(v, name);
+      if (k < 0) break;
+      URec &r = v.units[k];
+      r.ip = parseIp(jstr(it, "ip"));
+      r.gw = parseIp(jstr(it, "gw"));
+      parseMac(jstr(it, "mac"), r.mac);
+      const char *p = jstr(it, "p");
+      clientsSanitizeName(p, p ? strlen(p) : 0, r.parent, sizeof(r.parent));
+      sanitizeFw(jstr(it, "fw"), r.fw, sizeof(r.fw));
+      long a = 0;
+      r.ageS = jint(cJSON_GetObjectItemCaseSensitive(it, "a"), 0, 864000, &a) ? (uint32_t)a : 0;
+    }
+  }
+  const cJSON *d = cJSON_GetObjectItemCaseSensitive(root, "d");
+  if (!cJSON_IsArray(d)) return;
+  cJSON_ArrayForEach(it, d) {
+    if (v.nDev >= v.cap) break;
+    if (!cJSON_IsArray(it) || cJSON_GetArraySize(it) < 8) continue;
+    const cJSON *f[8];
+    for (int i = 0; i < 8; i++) f[i] = cJSON_GetArrayItem(it, i);
+    DRec r;
+    memset(&r, 0, sizeof(r));
+    parseMac(cJSON_IsString(f[0]) ? f[0]->valuestring : nullptr, r.mac);
+    if (!validMac(r.mac) || !cJSON_IsString(f[2]) || !cJSON_IsString(f[5])) continue;
+    r.iface = CIF_COUNT;
+    for (uint8_t i = 0; i < CIF_COUNT; i++)
+      if (!strcmp(f[2]->valuestring, kIfName[i])) r.iface = i;
+    if (r.iface >= CIF_COUNT) continue;
+    if (!clientsSanitizeName(f[5]->valuestring, strlen(f[5]->valuestring), name, sizeof(name))) continue;
+    int k = viewUnit(v, name);
+    if (k < 0) continue;
+    r.unit = (uint8_t)k;
+    r.ip = parseIp(cJSON_IsString(f[1]) ? f[1]->valuestring : nullptr);
+    if (cJSON_IsString(f[3])) clientsSanitizeName(f[3]->valuestring, strlen(f[3]->valuestring), r.host, sizeof(r.host));
+    long x = 0;
+    r.rssi = jint(f[4], -127, 0, &x) ? (int8_t)x : 0;
+    r.flags = jint(f[6], 0, 255, &x) ? (uint8_t)(x & (WF_DHCP | WF_ACTIVE | WF_ASSOC)) : 0;
+    r.ageS = jint(f[7], 0, 864000, &x) ? (uint32_t)x : 0;
+    v.dev[v.nDev++] = r;
+  }
+}
+
+static void commitReport(Stage &st, uint32_t now) {
+  View *slot = nullptr;
+  for (int i = 0; i < MAX_DOWN; i++)   // same sender, or the same unit under a new address
+    if (s_down[i].src == st.v.src || (s_down[i].src && !strcasecmp(s_down[i].from, st.v.from))) {
+      if (!slot) slot = &s_down[i];
+      else s_down[i].src = 0;
+    }
+  for (int i = 0; i < MAX_DOWN && !slot; i++)
+    if (!fresh(s_down[i], now)) slot = &s_down[i];
+  if (!slot) return;   // 8 downstream units already
+  // replyMs stays with the slot when its sender or address changes: alternating
+  // source addresses under one name must not defeat the per-sender reply limit.
+  viewCopy(*slot, st.v, DOWN_DEV);
+  slot->rxMs = now;
+  int k = viewFind(*slot, slot->from);   // the sender is attached to us
+  if (k >= 0) scpy(slot->units[k].parent, sizeof(slot->units[k].parent), cfg.sys.hostname);
+  static uint32_t budgetMs = 0;   // and at most REPLY_BUDGET NETWORK replies per second overall
+  static uint32_t budgetN = 0;
+  if (now - budgetMs >= 1000) { budgetMs = now; budgetN = 0; }
+  if ((!slot->replyMs || now - slot->replyMs >= REPLY_MIN_MS) && budgetN < REPLY_BUDGET) {
+    slot->replyMs = now;
+    budgetN++;
+    buildMerged(true, now);
+    sendMerged(slot->src, "net", slot);
+  }
+}
+
+static void handleDatagram(const RxSlot &rx, uint32_t now) {
+  cJSON *root = cJSON_ParseWithLength((const char *)rx.data, rx.len);
+  if (!root) return;
+  long v = 0, id = 0, part = 0, parts = 0;
+  const char *t = jstr(root, "t"), *s = jstr(root, "s");
+  char from[CLIENT_HOST_MAX + 1];
+  uint8_t type = t && !strcmp(t, "rep") ? 1 : t && !strcmp(t, "net") ? 2 : 0;
+  bool ok = cJSON_IsObject(root) && jint(cJSON_GetObjectItemCaseSensitive(root, "v"), 1, 1, &v) && type &&
+            jint(cJSON_GetObjectItemCaseSensitive(root, "id"), 0, 65535, &id) &&
+            jint(cJSON_GetObjectItemCaseSensitive(root, "parts"), 1, MAX_PARTS, &parts) &&
+            jint(cJSON_GetObjectItemCaseSensitive(root, "part"), 0, parts - 1, &part) && s &&
+            clientsSanitizeName(s, strlen(s), from, sizeof(from)) && strcasecmp(from, cfg.sys.hostname);
+  // REPORTs only from hosts on our LANs, NETWORK only from our WAN gateway on the WAN
+  if (ok && type == 1) ok = rx.role != ROLE_WAN && netIsLanClient(IPAddress(rx.src));
+  if (ok && type == 2) ok = rx.role == ROLE_WAN && rx.src == netWanGateway();
+  if (!ok) { cJSON_Delete(root); return; }
+
+  Stage *st = nullptr;
+  for (int i = 0; i < STAGES && !st; i++)
+    if (s_stage[i].type == type && s_stage[i].v.src == rx.src) st = &s_stage[i];
+  for (int i = 0; i < STAGES && !st; i++)
+    if (!s_stage[i].type || now - s_stage[i].t0 > STAGE_TTL_MS) st = &s_stage[i];
+  if (!st) {   // all busy: replace the oldest
+    st = &s_stage[0];
+    for (int i = 1; i < STAGES; i++)
+      if ((int32_t)(s_stage[i].t0 - st->t0) < 0) st = &s_stage[i];
+  }
+  if (st->type != type || st->v.src != rx.src || st->id != id || st->parts != parts || now - st->t0 > STAGE_TTL_MS) {
+    st->type = type;
+    st->id = (uint16_t)id;
+    st->parts = (uint8_t)parts;
+    st->mask = 0;
+    st->t0 = now;
+    st->v.src = rx.src;
+    st->v.nUnits = 0;
+    st->v.nDev = 0;
+  }
+  scpy(st->v.from, sizeof(st->v.from), from);
+  uint32_t bit = 1u << part;
+  if (!(st->mask & bit)) {
+    st->mask |= bit;
+    parsePart(root, st->v);
+  }
+  cJSON_Delete(root);
+  if (st->mask != (1u << parts) - 1) return;   // more parts to come
+
+  if (type == 1) {
+    commitReport(*st, now);
+  } else {
+    viewCopy(*s_up, st->v, UP_DEV);
+    s_up->rxMs = now;
+  }
+  st->type = 0;
+}
+
+static void reportTick(uint32_t now) {
+  static uint32_t lastMs = 0, lastSig = 0, lastGw = 0;
+  uint32_t gw = netWanGateway();
+  if (!gw) { lastMs = 0; return; }
+  buildMerged(false, now);
+  uint32_t sig = mergedSignature();
+  bool due = !lastMs || gw != lastGw || now - lastMs >= REPORT_MS || (sig != lastSig && now - lastMs >= REPORT_MIN_MS);
+  if (!due) return;
+  sendMerged(gw, "rep", nullptr);
+  lastMs = now ? now : 1;
+  lastSig = sig;
+  lastGw = gw;
+}
+
+// ---------------------------------------------------------------------------
+// DNS names
+// ---------------------------------------------------------------------------
+
+struct DnsEnt {
+  char name[CLIENT_HOST_MAX + 1];
+  uint32_t ip, ageS;
+  uint8_t prio;   // 1 = router unit name, 0 = device hostname
+};
+static DnsEnt s_dnsA[DNS_MAX], s_dnsB[DNS_MAX];
+static DnsEnt *s_dnsTab = s_dnsA;   // read by the tcpip thread
+static int s_dnsN = 0;
+static portMUX_TYPE s_dnsMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void dnsAdd(DnsEnt *t, int &n, const char *name, uint32_t ip, uint32_t ageS, uint8_t prio) {
+  if (!name[0] || !ip || !strcasecmp(name, cfg.sys.hostname) || !strcasecmp(name, "router")) return;
+  for (int i = 0; i < n; i++) {
+    if (strcasecmp(t[i].name, name)) continue;
+    if (prio > t[i].prio || (prio == t[i].prio && ageS < t[i].ageS)) {   // most recently seen wins
+      t[i].ip = ip;
+      t[i].ageS = ageS;
+      t[i].prio = prio;
+    }
+    return;
+  }
+  if (n >= DNS_MAX) return;
+  scpy(t[n].name, sizeof(t[n].name), name);
+  t[n].ip = ip;
+  t[n].ageS = ageS;
+  t[n].prio = prio;
+  n++;
+}
+
+// Only names reachable from here: devices on this unit or on one of its
+// ancestors (through our WAN / their NAT), the ancestors themselves and our
+// direct children. Devices behind a downstream unit's NAT are not answered.
+static void rebuildDns(uint32_t now) {
+  buildMerged(true, now);
+  DnsEnt *t = s_dnsTab == s_dnsA ? s_dnsB : s_dnsA;
+  int n = 0;
+  bool reach[M_UNITS] = {false};
+  reach[0] = true;   // self
+  uint32_t ip = s_mu[0].u.gw;   // the parent's address, as seen from here
+  const char *cur = s_mu[0].u.parent;
+  for (int hop = 0; hop < M_UNITS && cur[0]; hop++) {
+    int k = mUnitFind(cur);
+    if (k < 0 || reach[k]) break;
+    reach[k] = true;
+    dnsAdd(t, n, s_mu[k].u.name, ip, s_mu[k].u.ageS, 1);
+    ip = s_mu[k].u.gw;   // the next ancestor's address, as seen from this one
+    cur = s_mu[k].u.parent;
+  }
+  for (int k = 1; k < s_mun; k++)
+    if (s_mu[k].sub && !strcasecmp(s_mu[k].u.parent, cfg.sys.hostname))
+      dnsAdd(t, n, s_mu[k].u.name, s_mu[k].u.ip, s_mu[k].u.ageS, 1);
+  for (int i = 0; i < s_mdn; i++)
+    if (reach[s_md[i].d.unit]) dnsAdd(t, n, s_md[i].d.host, s_md[i].d.ip, s_md[i].d.ageS, 0);
+  portENTER_CRITICAL(&s_dnsMux);
+  s_dnsTab = t;
+  s_dnsN = n;
+  portEXIT_CRITICAL(&s_dnsMux);
+}
+
+bool clientsDnsLookup(const char *q, uint32_t *ip) {
+  size_t l = q ? strlen(q) : 0;
+  if (l > 4 && !strcasecmp(q + l - 4, ".lan")) l -= 4;
+  if (!l || l > CLIENT_HOST_MAX || memchr(q, '.', l)) return false;
+  bool found = false;
+  portENTER_CRITICAL(&s_dnsMux);
+  for (int i = 0; i < s_dnsN && !found; i++) {
+    const DnsEnt &e = s_dnsTab[i];
+    if (strlen(e.name) == l && !strncasecmp(e.name, q, l)) {
+      *ip = e.ip;
+      found = true;
+    }
+  }
+  portEXIT_CRITICAL(&s_dnsMux);
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+// Written by hand: a cJSON tree for a few hundred devices would take tens of KB
+// of small internal-RAM allocations. Every string written here is sanitised
+// ([A-Za-z0-9.+:-] only), so none needs escaping.
+String clientsJson() {
+  if (!s_mu) return "{\"self\":\"\",\"share\":false,\"units\":[],\"devices\":[]}";
+  uint32_t now = millis();
+  buildMerged(true, now);
+  String o;
+  o.reserve(160 + s_mun * 170 + s_mdn * 260);
+  char b[400], ip[16], gw[16], mac[18];
+  snprintf(b, sizeof(b), "{\"self\":\"%s\",\"share\":%s,\"units\":[", cfg.sys.hostname, s_share ? "true" : "false");
+  o += b;
+  for (int k = 0; k < s_mun; k++) {
+    const URec &u = s_mu[k].u;
+    ipStr(u.ip, ip);
+    ipStr(u.gw, gw);
+    macStr(u.mac, mac);
+    snprintf(b, sizeof(b), "%s{\"name\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"parent\":\"%s\",\"gw\":\"%s\",\"fw\":\"%s\",\"self\":%s,\"age_s\":%u}",
+             k ? "," : "", u.name, ip, mac, u.parent, gw, u.fw, s_mu[k].self ? "true" : "false", (unsigned)u.ageS);
+    o += b;
+  }
+  o += "],\"devices\":[";
+  for (int i = 0; i < s_mdn; i++) {
+    const MDev &m = s_md[i];
+    const DRec &d = m.d;
+    ipStr(d.ip, ip);
+    macStr(d.mac, mac);
+    char rssi[8] = "null", noise[8] = "null", aid[8] = "null", lease[12] = "null";
+    if (d.rssi) snprintf(rssi, sizeof(rssi), "%d", d.rssi);
+    if (m.noise) snprintf(noise, sizeof(noise), "%d", m.noise);
+    if (m.aid) snprintf(aid, sizeof(aid), "%u", m.aid);
+    if (m.leaseS != UINT32_MAX) snprintf(lease, sizeof(lease), "%u", (unsigned)m.leaseS);
+    const char *state = m.state == 2 ? "\"authorized\"" : m.state == 1 ? "\"associated\"" : "null";
+    snprintf(b, sizeof(b),
+             "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"iface\":\"%s\",\"host\":\"%s\",\"rssi\":%s,\"noise\":%s,\"state\":%s,"
+             "\"aid\":%s,\"unit\":\"%s\",\"kind\":\"%s\",\"dhcp\":%s,\"active\":%s,\"last_seen_s\":%u,\"lease_s\":%s,"
+             "\"local\":%s}",
+             i ? "," : "", mac, ip, clientIfName(d.iface), d.host, rssi, noise, state, aid, s_mu[d.unit].u.name,
+             m.router ? "router" : "client", d.flags & WF_DHCP ? "true" : "false", d.flags & WF_ACTIVE ? "true" : "false",
+             (unsigned)d.ageS, lease, m.local ? "true" : "false");
+    o += b;
+  }
+  o += "]}";
+  return o;
+}
+
+// ---------------------------------------------------------------------------
+// Public
+// ---------------------------------------------------------------------------
+
+void clientsBegin() {
+  s_regSnap = (Dev *)psAlloc(sizeof(s_reg));
+  s_mu = (MUnit *)psAlloc(sizeof(MUnit) * M_UNITS);
+  s_md = (MDev *)psAlloc(sizeof(MDev) * M_DEV);
+  if (!s_regSnap || !s_mu || !s_md) {
+    logf("clients: out of memory, client list disabled");
+    s_mu = nullptr;
+    return;
+  }
+  s_share = cfg.sys.shareClients;
+  if (s_share && !allocViews()) {
+    logf("clients: out of memory, client-list sharing off");
+    s_share = false;
+  }
+  if (s_share) tcpip_callback(openCb, nullptr);
+}
+
+void clientsLoop() {
+  if (!s_mu) return;
+  uint32_t now = millis();
+
+  // protocol input: drain the ring (bounded by its size; the producer may keep adding)
+  for (int i = 0; s_share && i < RX_SLOTS; i++) {
+    portENTER_CRITICAL(&s_rxMux);
+    uint8_t t = s_rxTail;
+    bool avail = t != s_rxHead;
+    portEXIT_CRITICAL(&s_rxMux);
+    if (!avail) break;
+    handleDatagram(s_rx[t], now);
+    portENTER_CRITICAL(&s_rxMux);
+    s_rxTail = (t + 1) % RX_SLOTS;
+    portEXIT_CRITICAL(&s_rxMux);
+  }
+
+  static uint32_t lastTick = 0;
+  static uint8_t tick = 0;
+  if (now - lastTick < 1000) return;
+  lastTick = now;
+  tick++;
+  regExpire(now);
+  if (tick % 2 == 0) refreshAssoc(now);
+  if (tick % 5 == 0 || tick == 2) tcpip_callback(scanCb, nullptr);   // DHCP hooks + ARP
+  if (s_share) reportTick(now);
+  if (tick % 2 == 1) rebuildDns(now);
+}

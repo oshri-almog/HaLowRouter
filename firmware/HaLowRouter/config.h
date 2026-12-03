@@ -5,7 +5,7 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.1.0"
+#define FW_VERSION "1.2.0"
 
 #define MAX_PORT_FORWARDS 16
 
@@ -16,6 +16,9 @@ enum EthChip : uint8_t { ETH_CHIP_AUTO = 0, ETH_CHIP_W5500, ETH_CHIP_W5100 };
 enum WifiMode : uint8_t { WIFI_OFF_M = 0, WIFI_AP_M, WIFI_STA_M, WIFI_APSTA_M };
 enum HalowMode : uint8_t { HALOW_OFF = 0, HALOW_AP, HALOW_STA, HALOW_MESH_GW, HALOW_MESH_POINT };
 enum WanIf : uint8_t { WAN_NONE = 0, WAN_ETH, WAN_WIFI, WAN_HALOW };
+// USB networking on the ESP32-S3 OTG port (CDC-NCM + CDC-ACM console). LAN only:
+// "off" keeps the stock USB-Serial/JTAG port (console + flashing) exactly as before.
+enum UsbMode : uint8_t { USB_OFF = 0, USB_LAN };
 
 // A routed LAN segment that this device serves (static IP + optional DHCP server).
 struct LanCfg {
@@ -81,6 +84,12 @@ struct HalowCfg {
   char meshPeers[4][18];// optional mesh peer whitelist (MAC strings)
 };
 
+struct UsbCfg {
+  UsbMode mode;
+  bool offerGateway;    // DHCP hands out the router as default gateway (off = USB host keeps its own internet)
+  LanCfg lan;
+};
+
 struct SysCfg {
   char hostname[32];
   char adminUser[32];
@@ -92,6 +101,7 @@ struct SysCfg {
   IPAddress dns1, dns2; // upstream DNS override (0.0.0.0 = use WAN-provided)
   uint16_t wanWatchdogMin; // reboot if WAN has no IP for N minutes (0 = off)
   bool mdns;
+  bool shareClients;    // exchange client lists with the other units (UDP 5356)
 };
 
 struct RouterConfig {
@@ -100,6 +110,7 @@ struct RouterConfig {
   EthCfg eth;
   WifiCfg wifi;
   HalowCfg halow;
+  UsbCfg usb;
   PortForward pf[MAX_PORT_FORWARDS];
   uint8_t pfCount;
 };
@@ -128,3 +139,11 @@ const char *halowModeName(HalowMode m);
 const char *wifiModeName(WifiMode m);
 const char *ethModeName(EthMode m);
 const char *ethChipName(EthChip c);
+const char *usbModeName(UsbMode m);
+
+// What this firmware / board supports (board.h): validation, defaults and the
+// "caps" object in /api/status all use these.
+bool configHalowModeAllowed(HalowMode m);          // Morse backend: off / sta only
+const char *const *configBoardRegions(int &n);     // XIAO: US/CA/AU; nullptr = any region
+bool configBoardHasWifi();                         // false on the XIAO (2.4 GHz radio kept off)
+bool configBoardHasEth();                          // false on the XIAO

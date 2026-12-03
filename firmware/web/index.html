@@ -71,8 +71,9 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <div class="grp">Network</div>
  <a data-p="wizard">Quick Setup</a>
  <a data-p="halow">Wi-Fi HaLow</a>
- <a data-p="wifi">Wi-Fi 2.4 GHz</a>
- <a data-p="eth">Ethernet</a>
+ <a data-p="wifi" data-cap="wifi">Wi-Fi 2.4 GHz</a>
+ <a data-p="eth" data-cap="eth">Ethernet</a>
+ <a data-p="usb">USB network</a>
  <a data-p="wan">WAN / Uplink</a>
  <a data-p="dhcp">DHCP &amp; DNS</a>
  <a data-p="fw">Port Forwarding</a>
@@ -92,17 +93,22 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <div class="card"><h3>System</h3><div class="kv" id="stSys"></div></div>
   <div class="card"><h3>WAN / Uplink</h3><div class="kv" id="stWan"></div></div>
   <div class="card"><h3>Wi-Fi HaLow</h3><div class="kv" id="stHalow"></div></div>
-  <div class="card"><h3>Wi-Fi 2.4 GHz</h3><div class="kv" id="stWifi"></div></div>
-  <div class="card"><h3>Ethernet</h3><div class="kv" id="stEth"></div></div>
+  <div class="card" data-cap="wifi"><h3>Wi-Fi 2.4 GHz</h3><div class="kv" id="stWifi"></div></div>
+  <div class="card" data-cap="eth"><h3>Ethernet</h3><div class="kv" id="stEth"></div></div>
+  <div class="card"><h3>USB network</h3><div class="kv" id="stUsb"></div></div>
   <div class="card"><h3>LAN segments</h3><div class="tw"><table id="stLans"></table></div></div>
  </div>
 </section>
 
 <section id="p-clients" class="hide">
  <h2>Clients &amp; Leases</h2>
- <div class="card"><h3>Wi-Fi HaLow stations / mesh peers</h3><div class="tw"><table id="clHalow"></table></div></div>
- <div class="card"><h3>Wi-Fi 2.4 GHz stations</h3><div class="tw"><table id="clWifi"></table></div></div>
- <div class="card"><h3>DHCP leases handed out since boot</h3><div class="tw"><table id="clLeases"></table></div></div>
+ <div class="card"><h3>Routers in this network</h3><div class="tw"><table id="clUnits"></table></div>
+  <p class="mut hide" id="clShareOff">Client-list sharing is off on this unit, so only its own devices are listed (setting on the <a href="#" onclick="go('dhcp');return false">DHCP &amp; DNS</a> page).</p></div>
+ <div class="card" data-cap="halowlan"><h3>Wi-Fi HaLow stations / mesh peers</h3><div class="tw"><table id="clHalow"></table></div></div>
+ <div class="card" data-cap="wifi"><h3>Wi-Fi 2.4 GHz stations</h3><div class="tw"><table id="clWifi"></table></div></div>
+ <div class="card" data-cap="eth"><h3>Ethernet devices</h3><div class="tw"><table id="clEth"></table></div></div>
+ <div class="card hide" id="clUsbCard"><h3>USB devices</h3><div class="tw"><table id="clUsb"></table></div></div>
+ <div class="card"><h3>DHCP leases</h3><div class="tw"><table id="clLeases"></table></div></div>
 </section>
 
 <!-- ============ WIZARD ============ -->
@@ -111,11 +117,12 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <div class="card">
   <p>Pick a role for this unit. This only fills in the forms; review the other pages and press <b>Save &amp; Apply</b>.</p>
   <div class="presets">
-   <button class="btn" onclick="preset('base')"><b>Base station</b><br><span class="mut">Ethernet uplink &rarr; HaLow AP + Wi-Fi AP</span></button>
-   <button class="btn" onclick="preset('remote')"><b>Remote / client</b><br><span class="mut">HaLow client uplink &rarr; Ethernet LAN + Wi-Fi AP</span></button>
-   <button class="btn" onclick="preset('wifiext')"><b>Wi-Fi uplink</b><br><span class="mut">2.4 GHz client uplink &rarr; HaLow AP + Ethernet LAN</span></button>
-   <button class="btn" onclick="preset('meshgw')"><b>Mesh gateway</b><br><span class="mut">Ethernet uplink &rarr; HaLow 802.11s mesh</span></button>
-   <button class="btn" onclick="preset('meshpt')"><b>Mesh point</b><br><span class="mut">HaLow mesh uplink &rarr; Ethernet LAN + Wi-Fi AP</span></button>
+   <button class="btn" data-preset="base" onclick="preset('base')"><b>Base station</b><br><span class="mut">Ethernet uplink &rarr; HaLow AP + Wi-Fi AP</span></button>
+   <button class="btn" data-preset="remote" onclick="preset('remote')"><b>Remote / client</b><br><span class="mut">HaLow client uplink &rarr; Ethernet LAN + Wi-Fi AP</span></button>
+   <button class="btn" data-preset="wifiext" onclick="preset('wifiext')"><b>Wi-Fi uplink</b><br><span class="mut">2.4 GHz client uplink &rarr; HaLow AP + Ethernet LAN</span></button>
+   <button class="btn" data-preset="meshgw" onclick="preset('meshgw')"><b>Mesh gateway</b><br><span class="mut">Ethernet uplink &rarr; HaLow 802.11s mesh</span></button>
+   <button class="btn" data-preset="meshpt" onclick="preset('meshpt')"><b>Mesh point</b><br><span class="mut">HaLow mesh uplink &rarr; Ethernet LAN + Wi-Fi AP</span></button>
+   <button class="btn hide" data-preset="xiaousb" onclick="preset('xiaousb')"><b>USB HaLow adapter</b><br><span class="mut">HaLow client uplink &rarr; USB network (2.4 GHz Wi-Fi off)</span></button>
   </div>
   <p class="mut">For a point-to-point link: set one unit to <i>Base station</i> and the other to <i>Remote / client</i>, using the same HaLow SSID, password and region on both.</p>
  </div>
@@ -177,7 +184,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <h3>Access point</h3>
   <div class="row"><label>SSID</label><input type="text" maxlength="32" data-k="wifi.ap_ssid"></div>
   <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="63" data-k="wifi.ap_pass"><button class="btn" onclick="pw(this)">show</button></div><div class="help">WPA2, 8-63 characters. Empty = open.</div></div>
-  <div class="row"><label>Channel</label><select data-k="wifi.ap_channel" data-num></select><div class="help">In AP + client mode set this to your uplink network's channel: the radio is shared, and the router only searches for the uplink on this channel so the AP stays up.</div></div>
+  <div class="row"><label>Channel</label><select data-k="wifi.ap_channel" data-num></select><div class="help">In AP + client mode set this to your uplink network's channel: the radio is shared, and the router only searches for the uplink on this channel so the AP stays up. Channels 12 and 13 are not available.</div></div>
   <div class="row"><label>Hidden SSID</label><input type="checkbox" data-k="wifi.ap_hidden"></div>
   <div class="row"><label>Max clients</label><input type="number" min="1" max="10" data-k="wifi.ap_max_clients"></div>
   <h3 style="margin-top:16px">Wi-Fi LAN</h3><div data-lan="wifi"></div>
@@ -211,6 +218,36 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  </div>
 </section>
 
+<!-- ============ USB ============ -->
+<section id="p-usb" class="hide">
+ <h2>USB network adapter</h2>
+ <div class="card">
+  <div class="row"><label>Mode</label><select data-k="usb.mode">
+   <option value="off">Disabled (USB port = serial console / flashing)</option><option value="lan">LAN (USB network adapter, CDC-NCM)</option></select>
+   <div class="help">Applied at boot. With <i>LAN</i>, a PC, Raspberry Pi or Android phone plugged into the USB-C port gets a wired network interface (about 5 Mbit/s, USB full speed) with an address from this router.</div></div>
+  <div data-show="usb.mode==lan">
+   <div class="row"><label>Offer default gateway</label><input type="checkbox" data-k="usb.offer_gateway"><div class="help">On = the USB host may route its internet traffic through this router. Off = DHCP offers no gateway (management link): the host keeps its own internet connection and over USB reaches only the router itself (web UI, DNS, API at the router address). Devices on the router's other LANs need a static route on the host via the router address, or this option on.</div></div>
+  </div>
+ </div>
+ <div class="card" data-show="usb.mode==lan"><h3>USB LAN</h3><div data-lan="usb"></div></div>
+ <div class="card" data-show="usb.mode==lan">
+  <h3>Connected host</h3>
+  <div class="kv" id="usbLive"></div>
+  <div class="tw" style="margin-top:10px"><table id="usbHosts"></table></div>
+ </div>
+ <div class="card">
+  <h3>Serial console and flashing while USB networking is on</h3>
+  <ul class="mut" style="margin:0;padding-left:18px">
+   <li>The USB-Serial/JTAG port (VID:PID 303A:1001) disappears. The board shows up as a composite device instead: a <b>serial port</b> (same console and commands, 115200) plus the <b>network adapter</b>.</li>
+   <li>To flash over USB: press <b>Reboot for flashing</b> below, type <code>dfu</code> on the new serial port, or open that port at <b>1200 baud</b> and close it (<code>arduino-cli upload --fqbn heltec:esp_halow:HT-RC3268:UploadMode=cdc</code> does this for you). The board reboots once with USB networking paused: the USB-Serial/JTAG port is back and you flash on it as usual (Arduino IDE, esptool, web flasher). The next reset, such as the one after flashing, turns USB networking back on. Web OTA on the <a href="#" onclick="go('maint');return false">Backup &amp; Firmware</a> page keeps working too.</li>
+   <li>Safe mode: if the router crashes 3 times in a row soon after booting, it keeps USB networking off for the next boot so the USB-Serial/JTAG port stays reachable.</li>
+   <li>To give the port back permanently: set Mode to <i>Disabled</i> here, or type <code>config set {"usb":{"mode":"off"}}</code> on the new serial port. Last resort: hold BOOT while pressing RST.</li>
+   <li>Phones power the board from their USB port: HaLow transmit peaks can exceed what some phones supply. Use a powered hub or a phone with a solid OTG supply if the link drops.</li>
+  </ul>
+  <div class="bar" data-show="usb.mode==lan"><button class="btn" onclick="act('/api/usb/flashmode','Reboot with USB networking paused for one boot, to flash on the USB-Serial/JTAG port?')">Reboot for flashing</button></div>
+ </div>
+</section>
+
 <!-- ============ WAN ============ -->
 <section id="p-wan" class="hide">
  <h2>WAN / Uplink</h2>
@@ -238,8 +275,12 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <h2>DHCP &amp; DNS</h2>
  <div class="card">
   <h3>DNS</h3>
-  <div class="row"><label>DNS proxy on LANs</label><input type="checkbox" data-k="sys.dns_proxy"><div class="help">LAN clients get the router as their DNS server. It answers <code>router.lan</code> / <code>&lt;hostname&gt;.lan</code> and forwards the rest upstream.</div></div>
+  <div class="row"><label>DNS proxy on LANs</label><input type="checkbox" data-k="sys.dns_proxy"><div class="help">LAN clients get the router as their DNS server. It answers <code>router.lan</code> / <code>&lt;hostname&gt;.lan</code> for itself, <code>&lt;device&gt;.lan</code> for devices that sent a hostname with DHCP and for the other routers in the network (when reachable from here), and forwards the rest upstream.</div></div>
   <div class="row"><label>Upstream DNS override</label><div class="bar"><input type="text" style="max-width:170px" data-k="sys.dns1" data-ip placeholder="from WAN"><input type="text" style="max-width:170px" data-k="sys.dns2" data-ip placeholder="from WAN"></div><div class="help">0.0.0.0 = use the servers the uplink provides.</div></div>
+ </div>
+ <div class="card">
+  <h3>Client list</h3>
+  <div class="row"><label>Share client list with other units</label><input type="checkbox" data-k="sys.share_clients"><div class="help">Units exchange their device lists over UDP port 5356 (with their uplink gateway and the units below them), so the Clients page of every unit shows every device in the network, with its hostname and the router it is connected through. Off = this unit lists only its own devices and neither sends nor answers on port 5356.</div></div>
  </div>
  <div class="card"><h3>LAN segments</h3><p class="mut">Each LAN-role interface is its own routed subnet with its own DHCP pool. Edit them on the interface pages:</p><div class="tw"><table id="dhcpLans"></table></div></div>
 </section>
@@ -248,7 +289,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 <section id="p-fw" class="hide">
  <h2>Port Forwarding</h2>
  <div class="card">
-  <p class="mut">Forward a TCP/UDP port on the router to a device on a LAN. The router relays the connection, so the LAN device sees the router's LAN address as the source. Port 80/tcp (web UI) and 53, 67, 5353/udp are reserved.</p>
+  <p class="mut">Forward a TCP/UDP port on the router to a device on a LAN. The router relays the connection, so the LAN device sees the router's LAN address as the source. Port 80/tcp (web UI) and 53, 67, 5353/udp are reserved, and 5356/udp while client-list sharing is on.</p>
   <div class="tw"><table id="pfTable"></table></div>
   <div class="bar" style="margin-top:10px"><button class="btn" onclick="pfAdd()">Add rule</button></div>
  </div>
@@ -328,7 +369,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 
 <script>
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
-let C=null,S=null,dirty=false,page='status',chans=[],timer=null;
+let C=null,S=null,K=null,dirty=false,page='status',chans=[],timer=null;
 
 // ---------- helpers ----------
 function toast(m,err){const t=$('#toast');t.textContent=m;t.className='toast'+(err?' err':'');t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',err?7000:3500)}
@@ -343,13 +384,13 @@ function kv(el,rows){$(el).innerHTML=rows.filter(r=>r).map(([k,v])=>`<span>${k}<
 function table(el,head,rows,empty){$(el).innerHTML=rows.length?'<tr>'+head.map(h=>`<th>${h}</th>`).join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(c=>`<td>${c}</td>`).join('')+'</tr>').join(''):`<tr><td class="mut">${empty||'none'}</td></tr>`}
 const yes=(b,t='up',f='down')=>`<span class="dot ${b?'on':''}"></span>${b?t:f}`;
 function pw(b){const i=b.previousElementSibling;i.type=i.type==='password'?'text':'password';b.textContent=i.type==='password'?'show':'hide'}
-const ifName={eth:'Ethernet',wifi:'Wi-Fi 2.4 GHz',halow:'Wi-Fi HaLow',none:'none'};
+const ifName={eth:'Ethernet',wifi:'Wi-Fi 2.4 GHz',halow:'Wi-Fi HaLow',usb:'USB',none:'none'};
 function wanIf(c){if(c.eth.mode==='wan')return'eth';if(['sta','mesh_point'].includes(c.halow.mode))return'halow';if(['sta','apsta'].includes(c.wifi.mode))return'wifi';return'none'}
 function ipOk(s){return /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(s)}
 
 // ---------- navigation ----------
 function go(p){page=p;$$('nav a').forEach(a=>a.classList.toggle('on',a.dataset.p===p));$$('main>section').forEach(s=>s.classList.toggle('hide',s.id!=='p-'+p));$('#nav').classList.remove('open');
- if(p==='status'||p==='clients')refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();location.hash=p}
+ if(p==='status'||p==='clients')refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();if(p==='usb')refresh();location.hash=p}
 $$('nav a').forEach(a=>a.onclick=()=>go(a.dataset.p));
 
 // ---------- config binding ----------
@@ -361,9 +402,10 @@ document.addEventListener('input',e=>{const i=e.target;if(i.dataset&&i.dataset.k
 function markDirty(){dirty=true;$('#saveBar').classList.remove('hide')}
 function cond(c){return c.split('|').some(t=>{if(t==='#wan')return wanIf(C)!=='none';let m;if(m=t.match(/^(.+?)(==|!=|~)(.*)$/)){const v=String(getP(C,m[1]));return m[2]==='=='?v===m[3]:m[2]==='!='?v!==m[3]:v.includes(m[3])}return false})}
 function updateVis(){$$('[data-show]').forEach(e=>e.classList.toggle('hide',!cond(e.dataset.show)));$('#hlSsidLbl').textContent=C.halow.mode.startsWith('mesh')?'Mesh ID':'SSID';const w=wanIf(C);$('#wanIfName').innerHTML=w==='none'?'<span class="warn">none configured</span>':'<b>'+ifName[w]+'</b>'}
-async function loadCfg(){C=await api('/api/config');buildLans();fill();dirty=false;$('#saveBar').classList.add('hide');if(page==='fw')renderPf();if(page==='dhcp')renderDhcp();if(page==='wizard')renderWizard()}
-function validate(){const bad=$$('[data-ip]').filter(i=>!i.closest('.hide')&&i.value&&!ipOk(i.value));if(bad.length){bad[0].focus();throw new Error('Invalid IP address: '+bad[0].value)}
- const wans=[C.eth.mode==='wan',['sta','mesh_point'].includes(C.halow.mode),['sta','apsta'].includes(C.wifi.mode)].filter(x=>x).length;if(wans>1)throw new Error('Only one interface can be the WAN uplink.')}
+async function loadCfg(){if(!S)try{S=await api('/api/status')}catch(e){}C=await api('/api/config');if(!C.usb)C.usb={mode:'off',offer_gateway:true,lan:{ip:'192.168.170.1',mask:'255.255.255.0',dhcp:true,dhcp_start:'192.168.170.100',dhcp_end:'192.168.170.199',lease_min:120,nat:true}};buildLans();applyCaps();fill();dirty=false;$('#saveBar').classList.add('hide');if(page==='fw')renderPf();if(page==='dhcp')renderDhcp();if(page==='wizard')renderWizard()}
+function validate(){capsCheck();const bad=$$('[data-ip]').filter(i=>!i.closest('.hide')&&i.value&&!ipOk(i.value));if(bad.length){bad[0].focus();throw new Error('Invalid IP address: '+bad[0].value)}
+ const wans=[C.eth.mode==='wan',['sta','mesh_point'].includes(C.halow.mode),['sta','apsta'].includes(C.wifi.mode)].filter(x=>x).length;if(wans>1)throw new Error('Only one interface can be the WAN uplink.')
+ if(C.usb.mode==='lan'){const n=s=>s.split('.').reduce((a,b)=>a*256+Number(b),0),u=C.usb.lan;[['eth',C.eth.mode==='lan'],['wifi',['ap','apsta'].includes(C.wifi.mode)],['halow',['ap','mesh_gw'].includes(C.halow.mode)]].forEach(([i,on])=>{if(!on)return;const l=C[i].lan,m=Math.min(n(u.mask),n(l.mask));if(Math.floor(n(u.ip)/(2**32-m))===Math.floor(n(l.ip)/(2**32-m)))throw new Error('USB LAN overlaps the '+ifName[i]+' LAN.')})}}
 async function save(){try{validate();const r=await post('/api/config',JSON.stringify(C));toast('Saved. '+(r.reboot?'Rebooting to apply...':''));dirty=false;$('#saveBar').classList.add('hide');if(r.reboot)waitReboot()}catch(e){toast(e.message,true)}}
 function waitReboot(){let n=0;const t=setInterval(async()=>{n++;try{await api('/api/status');clearInterval(t);toast('Router is back online.');loadCfg();refresh()}catch(e){if(n>40){clearInterval(t);toast('Router did not come back at this address. If you changed its IP, connect to the new one.',true)}}},2500)}
 window.onbeforeunload=()=>dirty?'Unsaved changes':undefined;
@@ -373,7 +415,25 @@ async function loadChannels(rg){if(!C)return;rg=rg||C.halow.region;try{const r=a
  const s=$('#hlChan');s.innerHTML='<option value="">— select —</option>'+[1,2,4,8].map(bw=>{const l=chans.filter(c=>c.bw===bw);return l.length?`<optgroup label="${bw} MHz">`+l.map(c=>`<option value="${c.ch}/${c.bw}">ch ${c.ch} — ${(c.freq_khz/1000).toFixed(1)} MHz, ${c.bw} MHz, ${c.eirp} dBm</option>`).join('')+'</optgroup>':''}).join('');syncChanSel()}
 function syncChanSel(){const v=C.halow.channel+'/'+C.halow.bw;const s=$('#hlChan');s.value=[...s.options].some(o=>o.value===v)?v:''}
 function chanPicked(){const v=$('#hlChan').value;if(!v)return;const[ch,bw]=v.split('/').map(Number);C.halow.channel=ch;C.halow.bw=bw;fill();markDirty()}
-(function(){const s=$('[data-k="wifi.ap_channel"]');for(let i=1;i<=13;i++)s.add(new Option(i,i))})();
+(function(){const s=$('[data-k="wifi.ap_channel"]');for(let i=1;i<=11;i++)s.add(new Option(i,i))})();
+
+// ---------- board capabilities ----------
+// sys.caps in /api/status says what this firmware/board supports (XIAO / Morse backend:
+// HaLow off or client only, US/CA/AU, no 2.4 GHz Wi-Fi or Ethernet). The server validates
+// the same rules; this only hides what cannot be used.
+const presetNeeds={base:['ap',1,1],remote:['sta',1,1],wifiext:['ap',1,1],meshgw:['mesh_gw',1,1],meshpt:['mesh_point',1,1],xiaousb:['sta',0,0]};
+function caps(){return S&&S.sys&&S.sys.caps}
+function applyCaps(){const c=caps();if(!c)return;
+ const keep=(sel,list)=>{const e=$(sel);[...e.options].filter(o=>!list.includes(o.value)).forEach(o=>e.removeChild(o))};
+ keep('[data-k="halow.mode"]',c.halow_modes);if(c.regions)keep('[data-k="halow.region"]',c.regions);
+ const lan=c.halow_modes.some(x=>x==='ap'||x==='mesh_gw');
+ $$('[data-cap]').forEach(e=>e.classList.toggle('hide',e.dataset.cap==='halowlan'?!lan:c[e.dataset.cap]===false));
+ $$('[data-preset]').forEach(b=>{const n=presetNeeds[b.dataset.preset];const ok=c.halow_modes.includes(n[0])&&(!n[1]||c.wifi!==false)&&(!n[2]||c.eth!==false)&&(b.dataset.preset!=='xiaousb'||c.wifi===false);b.classList.toggle('hide',!ok)})}
+function capsCheck(){const c=caps();if(!c)return;
+ if(!c.halow_modes.includes(C.halow.mode))throw new Error('This firmware supports these HaLow modes only: '+c.halow_modes.join(', ')+'.');
+ if(c.regions&&C.halow.mode!=='off'&&!c.regions.includes(C.halow.region))throw new Error('HaLow region must be one of '+c.regions.join(', ')+' on this board.');
+ if(c.wifi===false&&C.wifi.mode!=='off')throw new Error('This board keeps the 2.4 GHz Wi-Fi radio off.');
+ if(c.eth===false&&C.eth.mode!=='off')throw new Error('Ethernet is not available on this board.')}
 
 // ---------- presets ----------
 function preset(k){const h=C.halow,w=C.wifi,e=C.eth;
@@ -381,13 +441,14 @@ function preset(k){const h=C.halow,w=C.wifi,e=C.eth;
  if(k==='remote'){e.mode='lan';h.mode='sta';w.mode='ap';e.lan.ip='192.168.120.1';e.lan.dhcp_start='192.168.120.100';e.lan.dhcp_end='192.168.120.199';w.lan.ip='192.168.105.1';w.lan.dhcp_start='192.168.105.100';w.lan.dhcp_end='192.168.105.150'}
  if(k==='wifiext'){e.mode='lan';h.mode='ap';w.mode='apsta'}
  if(k==='meshgw'){e.mode='wan';h.mode='mesh_gw';w.mode='ap'}
+ if(k==='xiaousb'){e.mode='off';h.mode='sta';w.mode='off';C.usb.mode='lan'}
  if(k==='meshpt'){e.mode='lan';h.mode='mesh_point';w.mode='ap';e.lan.ip='192.168.120.1';e.lan.dhcp_start='192.168.120.100';e.lan.dhcp_end='192.168.120.199';w.lan.ip='192.168.105.1';w.lan.dhcp_start='192.168.105.100';w.lan.dhcp_end='192.168.105.150'}
  C.wan.dhcp=true;fill();markDirty();renderWizard();toast('Preset applied to the forms. Review, then Save & Apply.')}
-function renderWizard(){if(!C)return;const w=wanIf(C);const lans=[];if(C.eth.mode==='lan')lans.push('Ethernet '+C.eth.lan.ip);if(['ap','apsta'].includes(C.wifi.mode))lans.push('Wi-Fi "'+esc(C.wifi.ap_ssid)+'" '+C.wifi.lan.ip);if(['ap','mesh_gw'].includes(C.halow.mode))lans.push('HaLow "'+esc(C.halow.ssid)+'" '+C.halow.lan.ip);
+function renderWizard(){if(!C)return;const w=wanIf(C);const lans=[];if(C.eth.mode==='lan')lans.push('Ethernet '+C.eth.lan.ip);if(['ap','apsta'].includes(C.wifi.mode))lans.push('Wi-Fi "'+esc(C.wifi.ap_ssid)+'" '+C.wifi.lan.ip);if(['ap','mesh_gw'].includes(C.halow.mode))lans.push('HaLow "'+esc(C.halow.ssid)+'" '+C.halow.lan.ip);if(C.usb.mode==='lan')lans.push('USB '+C.usb.lan.ip);
  kv('#wzSummary',[['Uplink (WAN)',ifName[w]],['HaLow',C.halow.mode+' — '+esc(C.halow.ssid)+' ('+C.halow.region+')'],['LAN segments',lans.join('<br>')||'none']])}
 
 // ---------- DHCP table ----------
-function renderDhcp(){if(!C)return;const r=[];if(C.eth.mode==='lan')r.push(['eth',C.eth.lan]);if(['ap','apsta'].includes(C.wifi.mode))r.push(['wifi',C.wifi.lan]);if(['ap','mesh_gw'].includes(C.halow.mode))r.push(['halow',C.halow.lan]);
+function renderDhcp(){if(!C)return;const r=[];if(C.eth.mode==='lan')r.push(['eth',C.eth.lan]);if(['ap','apsta'].includes(C.wifi.mode))r.push(['wifi',C.wifi.lan]);if(['ap','mesh_gw'].includes(C.halow.mode))r.push(['halow',C.halow.lan]);if(C.usb.mode==='lan')r.push(['usb',C.usb.lan]);
  table('#dhcpLans',['Interface','Router IP','Netmask','DHCP pool','Lease','NAT'],r.map(([i,l])=>[`<a href="#" onclick="go('${i}');return false">${ifName[i]}</a>`,l.ip,l.mask,l.dhcp?l.dhcp_start+' – '+l.dhcp_end:'off',l.lease_min+' min',l.nat?'yes':'no']),'No LAN-role interfaces')}
 
 // ---------- port forwards ----------
@@ -398,17 +459,52 @@ function pfAdd(){if(C.port_forwards.length>=16)return toast('Max 16 rules',true)
 function pfDel(i){C.port_forwards.splice(i,1);renderPf();markDirty()}
 
 // ---------- status ----------
-async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=S.sys;$('#hdrFw').textContent='fw '+s.fw;
+async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=S.sys;$('#hdrFw').textContent='fw '+s.fw+(s.board?' · '+s.board.toUpperCase()+' · '+s.halow_backend:'');applyCaps();
  $('#cfgWarn').classList.toggle('hide',!s.config_warning);$('#cfgWarnTxt').textContent=s.config_warning||'';
  kv('#stSys',[['Hostname',esc(s.hostname)],['Uptime',dur(s.uptime)],['Local time',s.time?new Date(s.time*1000).toLocaleString():'<span class="mut">not synced</span>'],['Free heap',bytes(s.heap_free)+' (min '+bytes(s.heap_min)+')'],['Free PSRAM',bytes(s.psram_free)],['Chip temp',s.temp_c.toFixed(1)+' °C'],['Last reset',s.reset_reason]]);
  const w=S.wan;kv('#stWan',[['Interface',ifName[w.iface]],['Status',w.iface==='none'?'<span class="mut">no uplink configured</span>':yes(w.up,'connected','down'+(w.down_s?' for '+dur(w.down_s):''))],['Protocol',w.proto],['Address',w.ip+' / '+w.mask],['Gateway',w.gw],['DNS',w.dns1+', '+w.dns2]]);
- const h=S.halow;kv('#stHalow',[['Mode','<span class="pill">'+h.mode+'</span>'],h.started&&['Status',yes(h.connected,h.mode==='ap'?'running':'connected','not connected')],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)]]);
+ const h=S.halow;kv('#stHalow',[['Mode','<span class="pill">'+h.mode+'</span>'],h.backend_state&&h.backend_state!=='running'&&['Backend','<span class="'+(h.backend_state==='starting'?'mut':'down')+'">'+esc(h.backend_state)+'</span>'+(h.error?' — '+esc(h.error):'')],h.started&&['Status',yes(h.connected,h.mode==='ap'?'running':'connected','not connected')],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)],h.bcf&&['BCF',esc(h.bcf)]]);
  const f=S.wifi;kv('#stWifi',[['Mode','<span class="pill">'+f.mode+'</span>'],f.ap_ssid&&['AP SSID',esc(f.ap_ssid)],f.ap_ip&&['AP address',f.ap_ip+' (ch '+f.ap_channel+')'],f.clients&&['AP clients',f.clients.length],f.sta_ssid&&['Uplink',esc(f.sta_ssid)+' — '+yes(f.sta_connected,'connected','not connected')],f.sta_rssi!=null&&['Uplink signal',f.sta_rssi+' dBm, ch '+f.sta_channel]]);
  const e=S.eth;kv('#stEth',[['Mode','<span class="pill">'+e.mode+'</span>'],e.mode!=='off'&&['Chip',e.present?esc((e.chip||'').toUpperCase())+' detected':'<span class="down">not detected</span>'],e.present&&['Link',e.link_detect===false?(e.w5100&&!e.w5100.alive?yes(false,'','chip not answering'):'not reported by the W5100'):yes(e.link,e.speed+' Mbps '+(e.full_duplex?'full':'half')+' duplex')],e.w5100&&['Frames',e.w5100.rx_frames+' in / '+e.w5100.tx_frames+' out'+(e.w5100.rx_errors+e.w5100.tx_errors?', '+(e.w5100.rx_errors+e.w5100.tx_errors)+' errors':'')],e.present&&['IP',e.ip],e.mac&&['MAC',e.mac]]);
+ const u=S.usb||{mode:'off'};kv('#stUsb',[['Mode','<span class="pill">'+esc(u.mode)+'</span>'],u.paused&&['Paused',(u.paused==='safe_mode'?'safe mode after repeated crashes':'reboot for flashing')+' <span class="mut">(USB-Serial/JTAG port active; the next reset turns USB networking back on)</span>'],u.mode==='lan'&&!u.paused&&['Host',u.error?'<span class="down">'+esc(u.error)+'</span>':!u.started?'<span class="mut">starting</span>':yes(u.link,'connected',u.suspended?'suspended':u.mounted?'attached, interface not active':'not connected')],u.mode==='lan'&&['Address',esc(u.ip)+(u.offer_gateway===false?' <span class="mut">(no gateway offered)</span>':'')],u.mode==='lan'&&['Frames',u.rx_frames+' in / '+u.tx_frames+' out'+(u.tx_drops||u.rx_drops?', '+(u.tx_drops+u.rx_drops)+' dropped':'')],u.stall_resets&&['Stall resets',u.stall_resets],u.host_mac&&['Host MAC',esc(u.host_mac)],u.mac&&['Router MAC',esc(u.mac)]]);
+ if(page==='usb'){$('#usbLive').innerHTML=$('#stUsb').innerHTML;table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
  table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
- table('#clHalow',h.peers?['Peer MAC','RSSI','RX bytes','TX ok/fail']:['MAC','State','AID','RSSI','Noise'],h.peers?h.peers.map(p=>[p.mac,p.rssi+' dBm',bytes(p.rx_bytes),p.tx_ok+' / '+p.tx_fail]):(h.clients||[]).map(c=>[c.mac,c.state,c.aid,c.rssi!=null?c.rssi+' dBm':'—',c.noise!=null?c.noise+' dBm':'—']));
- table('#clWifi',['MAC','RSSI'],(f.clients||[]).map(c=>[c.mac,c.rssi+' dBm']));
- table('#clLeases',['Interface','MAC','IP','Last DHCP'],S.leases.map(l=>[ifName[l.iface],l.mac,l.ip,dur(l.age_s)+' ago']),'No leases yet')}
+ if(page==='clients'){try{K=await api('/api/clients')}catch(e){K=null}renderClients()}}
+
+// ---------- clients ----------
+// Same shape as /api/clients, built from /api/status (older firmware, or the request failed)
+function clientsFallback(){const me=S.sys.hostname,h=S.halow,f=S.wifi,d=[];
+ const add=o=>{const x=Object.assign({ip:'',host:'',rssi:null,noise:null,state:null,aid:null,unit:me,kind:'client',dhcp:false,active:true,last_seen_s:0,lease_s:null,local:true},o);d.push(x);return x};
+ (h.clients||[]).forEach(c=>add({mac:c.mac,iface:'halow',host:c.host||'',rssi:c.rssi??null,noise:c.noise??null,state:c.state,aid:c.aid}));
+ (h.peers||[]).forEach(p=>add({mac:p.mac,iface:'halow',host:p.host||'',rssi:p.rssi}));
+ (f.clients||[]).forEach(c=>add({mac:c.mac,iface:'wifi',host:c.host||'',rssi:c.rssi}));
+ (S.leases||[]).forEach(l=>{const x=d.find(e=>e.iface===l.iface&&e.mac===l.mac)||add({mac:l.mac,iface:l.iface,host:l.host||'',active:false,last_seen_s:l.age_s});x.ip=l.ip;x.dhcp=true;x.lease_s=l.age_s});
+ return{self:me,share:null,units:[{name:me,ip:S.wan.ip,mac:'',parent:'',fw:S.sys.fw,self:true,age_s:0}],devices:d}}
+const ifShort={eth:'Ethernet',wifi:'Wi-Fi',halow:'HaLow',usb:'USB'};
+function ago(s){return s==null?'—':s<5?'just now':s<60?Math.round(s)+' s ago':dur(s)+' ago'}
+function hostCell(d){return(d.host?esc(d.host):'<span class="mut">—</span>')+(d.kind==='router'?' <span class="pill">router</span>':'')}
+function through(k,d){return esc(d.unit)+(d.unit===k.self?' <span class="mut">(this unit)</span>':'')+' <span class="mut">· '+esc(ifShort[d.iface]||d.iface)+'</span>'}
+function seen(d){return`<span class="dot ${d.active?'on':''}"></span>`+ago(d.last_seen_s)}
+function renderClients(){if(!S)return;const k=K&&Array.isArray(K.devices)?K:clientsFallback();
+ const depth=u=>{let n=0,p=u.parent;while(p&&n<16){const q=k.units.find(x=>x.name===p);if(!q)break;n++;p=q.parent}return n};
+ const us=k.units.slice().sort((a,b)=>depth(a)-depth(b)||a.name.localeCompare(b.name));
+ table('#clUnits',['Router','WAN address','Connected to','Firmware','Last report'],us.map(u=>[esc(u.name)+(u.self?' <span class="pill">this unit</span>':''),esc(u.ip)||'—',u.parent?esc(u.parent):'<span class="mut">top of the network</span>',esc(u.fw)||'—',u.self?'—':ago(u.age_s)]));
+ $('#clShareOff').classList.toggle('hide',k.share!==false);
+ const peers=S.halow.peers||[],all=k.devices.slice();
+ // a mesh point's HaLow is its WAN, so its own mesh links are not in the registry: list them from /api/status
+ peers.forEach(p=>{if(all.some(d=>d.unit===k.self&&d.iface==='halow'&&d.mac===p.mac))return;
+  const u=k.units.find(x=>!x.self&&x.mac&&x.mac===p.mac);
+  all.push({mac:p.mac,iface:'halow',ip:'',host:u?u.name:(p.host||''),rssi:p.rssi??null,noise:null,state:null,aid:null,unit:k.self,kind:u?'router':'client',dhcp:false,active:true,last_seen_s:0,lease_s:null,local:true})});
+ const dv=all.sort((a,b)=>(a.unit!==k.self)-(b.unit!==k.self)||a.unit.localeCompare(b.unit)||(a.host||'~').localeCompare(b.host||'~')||a.mac.localeCompare(b.mac));
+ const by=i=>dv.filter(d=>d.iface===i),dbm=v=>v!=null?esc(v)+' dBm':'—';
+ const peerOf=d=>d.unit===k.self&&peers.find(p=>p.mac===d.mac);
+ table('#clHalow',['Hostname','MAC','IP','State','AID','RSSI','Noise'].concat(peers.length?['RX bytes','TX ok / fail']:[],['Connected through','Last seen']),
+  by('halow').map(d=>{const p=peerOf(d);return[hostCell(d),esc(d.mac),esc(d.ip)||'—',esc(d.state||'—'),esc(d.aid??'—'),dbm(d.rssi),dbm(d.noise)].concat(peers.length?[p?bytes(p.rx_bytes):'—',p?esc(p.tx_ok)+' / '+esc(p.tx_fail):'—']:[],[through(k,d),seen(d)])}),'No HaLow stations');
+ table('#clWifi',['Hostname','MAC','IP','RSSI','Connected through','Last seen'],by('wifi').map(d=>[hostCell(d),esc(d.mac),esc(d.ip)||'—',dbm(d.rssi),through(k,d),seen(d)]),'No Wi-Fi stations');
+ table('#clEth',['Hostname','MAC','IP','Connected through','Last seen'],by('eth').map(d=>[hostCell(d),esc(d.mac),esc(d.ip)||'—',through(k,d),seen(d)]),'No Ethernet devices seen');
+ const usb=by('usb');$('#clUsbCard').classList.toggle('hide',!usb.length);
+ table('#clUsb',['Hostname','MAC','IP','Connected through','Last seen'],usb.map(d=>[hostCell(d),esc(d.mac),esc(d.ip)||'—',through(k,d),seen(d)]));
+ table('#clLeases',['Interface','Hostname','MAC','IP','Connected through','Last DHCP'],dv.filter(d=>d.dhcp).map(d=>[esc(ifName[d.iface]||d.iface),hostCell(d),esc(d.mac),esc(d.ip)||'—',through(k,d),d.lease_s!=null?ago(d.lease_s):'—']),'No leases yet')}
 
 // ---------- tools ----------
 async function scanHalow(){table('#halowScan',[],[],'Scanning...');try{const r=await api('/api/scan/halow');if(r.error)throw new Error(r.error);table('#halowScan',['SSID','BSSID','Ch','RSSI','Noise','Security',''],r.results.map(n=>[esc(n.ssid),n.bssid,n.channel||'—',n.rssi+' dBm',n.noise+' dBm',n.security,`<button class="btn" data-s="${esc(n.ssid)}" onclick="useHalow(this.dataset.s)">Use</button>`]),'No networks found')}catch(e){table('#halowScan',[],[],esc(e.message))}}
@@ -426,7 +522,7 @@ function flash(){const f=$('#fwFile').files[0];if(!f)return toast('Choose a .bin
 
 // ---------- boot ----------
 loadCfg().then(()=>{const h=location.hash.slice(1);go(h&&$('#p-'+h)?h:'status')}).catch(e=>toast(e.message,true));
-setInterval(()=>{if((page==='status'||page==='clients')&&!document.hidden)refresh()},4000);
+setInterval(()=>{if((page==='status'||page==='clients'||page==='usb')&&!document.hidden)refresh()},4000);
 </script>
 </body>
 </html>

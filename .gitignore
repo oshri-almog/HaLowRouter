@@ -6,6 +6,9 @@ firmware/build/
 __pycache__/
 *.pyc
 
+# hardware-in-the-loop run log (firmware/tests/hil.py appends to it)
+firmware/tests/results.jsonl
+
 # KiCad local/cache files
 *.kicad_prl
 *-backups/

@@ -4,16 +4,28 @@
 #   .\build.ps1 -Port COM7      # compile and flash over USB
 #   .\build.ps1 -Clean          # full rebuild (wipes the output, skips the core cache)
 #
+# Board / HaLow backend (the defaults are the RC32 + Heltec's HaLow library, unchanged):
+#   .\build.ps1 -HalowBackend morse    # RC32 with HaLowRouter's own Morse STA backend
+#                                      #   -> build\rc32-morse\
+#   .\build.ps1 -Board xiao            # Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (always Morse)
+#                                      #   -> build\xiao\  (board files: boards\xiao\)
+#   .\build.ps1 -Board xiao -XiaoStaging   # first XIAO flash only: USB networking off by default
+#   -ExtraDefines "-DHLR_HALOW_SUBBANDS=0"  # optional Morse backend knobs
+#
 # The SDK (arduino-cli + Heltec core + compiler) lives in -SdkDir, by default
 # %LOCALAPPDATA%\HaLowRouter-sdk. Keep that path SHORT: the GCC toolchain's
 # internal include paths otherwise exceed the Windows 260-character limit
 # ("fatal error: bits/c++config.h: No such file or directory").
-# It does not touch an existing Arduino IDE installation.
+# It does not touch an existing Arduino IDE installation, and it never modifies the core.
 param(
   [string]$Port = "",
   [switch]$Clean,
   [string]$CliVersion = "1.1.1",
-  [string]$SdkDir = (Join-Path $env:LOCALAPPDATA "HaLowRouter-sdk")
+  [string]$SdkDir = (Join-Path $env:LOCALAPPDATA "HaLowRouter-sdk"),
+  [ValidateSet('rc32', 'xiao')] [string]$Board = 'rc32',
+  [ValidateSet('', 'heltec', 'morse')] [string]$HalowBackend = '',
+  [switch]$XiaoStaging,
+  [string]$ExtraDefines = ""
 )
 $ErrorActionPreference = "Stop"
 # Run a native command without PowerShell 5.1 turning its stderr output into errors.
@@ -21,6 +33,24 @@ function Invoke-Native([scriptblock]$Cmd) {
   $old = $ErrorActionPreference; $ErrorActionPreference = "Continue"
   try { & $Cmd 2>&1 | ForEach-Object { "$_" } } finally { $ErrorActionPreference = $old }
 }
+# Copy only when the content differs (keeps mtimes stable, so nothing rebuilds needlessly)
+function Copy-IfChanged([string]$Src, [string]$Dst) {
+  if ((Test-Path $Dst) -and (Get-FileHash $Src).Hash -eq (Get-FileHash $Dst).Hash) { return }
+  New-Item -ItemType Directory -Force (Split-Path $Dst) | Out-Null
+  Copy-Item -Force $Src $Dst
+}
+
+if (-not $HalowBackend) { if ($Board -eq 'xiao') { $HalowBackend = 'morse' } else { $HalowBackend = 'heltec' } }
+if ($Board -eq 'xiao' -and $HalowBackend -ne 'morse') {
+  throw "-Board xiao needs -HalowBackend morse (Heltec's HaLow library needs a per-chip license this board does not have)"
+}
+if ($XiaoStaging -and $Board -ne 'xiao') { throw "-XiaoStaging is for -Board xiao only" }
+if ($ExtraDefines -and $ExtraDefines -notmatch '^(\s*-D[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_]+)?)+\s*$') {
+  throw "-ExtraDefines takes only -DNAME or -DNAME=value flags"
+}
+$Variant   = "$Board-$HalowBackend"          # rc32-heltec (default) | rc32-morse | xiao-morse
+$IsDefault = $Variant -eq 'rc32-heltec' -and -not $ExtraDefines
+
 $Here     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Ard      = $SdkDir
 $Tools    = Join-Path $SdkDir "cli"
@@ -29,6 +59,13 @@ $Sketch   = Join-Path $Here "HaLowRouter"
 $Out      = Join-Path $Here "build"
 $Fqbn     = "heltec:esp_halow:HT-RC3268"
 $CliCfg   = Join-Path $Ard "arduino-cli.yaml"
+$Tag      = ""                                # file name suffix of non-default variants
+if (-not $IsDefault) {
+  if ($Board -eq 'xiao') { $Tag = "xiao" } else { $Tag = "rc32-$HalowBackend" }
+  if ($XiaoStaging) { $Tag += "-staging" }
+  if ($ExtraDefines) { $Tag += "-custom" }
+  $Out = Join-Path $Here "build\$Tag"
+}
 
 New-Item -ItemType Directory -Force $Ard, $Tools | Out-Null
 
@@ -79,32 +116,117 @@ if ($LASTEXITCODE) { throw "embed_web.py failed" }
 #    -fmacro-prefix-map keeps local folder names (which contain the Windows user name) out of
 #    __FILE__ strings in the binary. The SDK and arduino-cli's sketch build folder both live
 #    under %LOCALAPPDATA% (skipped if that path has a space, which would split the flag).
-if ($Clean -and (Test-Path $Out)) { Remove-Item -Recurse -Force $Out }
+if ($Clean -and (Test-Path $Out)) {
+  # the default output folder also holds the other variants' folders: keep those
+  if ($IsDefault) { Get-ChildItem $Out -File | Remove-Item -Force } else { Remove-Item -Recurse -Force $Out }
+}
 $PrefixMap = ""
 foreach ($d in @($SdkDir, $env:LOCALAPPDATA)) {
   if ($d -notmatch '\s') { $PrefixMap += " -fmacro-prefix-map=$d=." }
 }
+$Defs = ""
+if ($HalowBackend -eq 'morse') { $Defs += " -DHLR_HALOW_MORSE=1" }
+if ($XiaoStaging) { $Defs += " -DHLR_XIAO_STAGING=1" }
+if ($ExtraDefines) { $Defs += " " + $ExtraDefines.Trim() }
+$ExtraLibs = "-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500"
+# HaLow data-path RAM guard (HaLowRouter\memguard.h): every variant links these Morse libraries
+$ExtraLibs += " -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx"
 $CleanArg = @(); if ($Clean) { $CleanArg = @("--clean") }
-Invoke-Native { & $cli --config-file $CliCfg compile @CleanArg --fqbn $Fqbn --output-dir $Out `
+# vendored libraries (TinyUSB_HaLow for USB networking), see libraries\TinyUSB_HaLow\README.md
+$Libs = Join-Path $Here "libraries"
+$VariantArgs = @()
+if (-not $IsDefault) {
+  # own sketch cache per variant (no full-rebuild ping-pong with the default build)
+  $VariantArgs += @("--build-path", (Join-Path $SdkDir "build\$Variant$(if ($Tag -match '-staging|-custom') { '-x' })"))
+}
+if ($Board -eq 'xiao') {
+  # Board files are copied to a folder without spaces outside the core: build.variant.path
+  # must be a Windows path (the partitions prebuild hook runs through cmd /c) and -L cannot
+  # take a quoted path inside build.extra_libs.
+  if ($SdkDir -match '\s') { throw "SdkDir must not contain spaces for -Board xiao" }
+  $XiaoSrc = Join-Path $Here "boards\xiao"
+  $XiaoDir = Join-Path $SdkDir "boards\xiao"
+  Copy-IfChanged (Join-Path $XiaoSrc "pins_arduino.h") (Join-Path $XiaoDir "variant\pins_arduino.h")
+  Copy-IfChanged (Join-Path $XiaoSrc "partitions.csv") (Join-Path $XiaoDir "variant\partitions.csv")
+  Copy-IfChanged (Join-Path $XiaoSrc "libbcf_mf16858.a") (Join-Path $XiaoDir "bcf\libbcf_mf16858.a")
+  if (Select-String -Quiet -CaseSensitive -Pattern '^\s*#\s*define\s+(HT_RC3268|HALOW_LDO)' (Join-Path $XiaoDir "variant\pins_arduino.h")) {
+    throw "the XIAO variant must not define HT_RC3268 / HALOW_LDO_* (GPIO3 is the MM6108 IRQ)"
+  }
+  $ExtraLibs = "-L$((Join-Path $XiaoDir 'bcf') -replace '\\','/') $ExtraLibs"
+  $VariantArgs += @("--build-property", "build.variant.path=$(Join-Path $XiaoDir 'variant')",
+                    "--build-property", "build.bcf_lib=bcf_mf16858")
+}
+Invoke-Native { & $cli --config-file $CliCfg compile @CleanArg --fqbn $Fqbn --output-dir $Out --libraries $Libs @VariantArgs `
   --build-property "build.partitions=default_8MB" --build-property "upload.maximum_size=3342336" `
-  --build-property "compiler.c.extra_flags=-MMD -c $PrefixMap" `
-  --build-property "compiler.cpp.extra_flags=-MMD -c $PrefixMap" `
-  --build-property "build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500" $Sketch }
+  --build-property "compiler.c.extra_flags=-MMD -c $PrefixMap$Defs" `
+  --build-property "compiler.cpp.extra_flags=-MMD -c $PrefixMap$Defs" `
+  --build-property "build.extra_libs=$ExtraLibs" $Sketch }
 if ($LASTEXITCODE) { throw "compile failed" }
+
+# 5a) post-link checks
+$AppBin = Join-Path $Out "HaLowRouter.ino.bin"
+$Elf    = Join-Path $Out "HaLowRouter.ino.elf"
+$Map    = Join-Path $Out "HaLowRouter.ino.map"
+# every variant: the HaLow RAM guard wraps must be linked (memguard.cpp)
+$nmAll = Join-Path $Core "tools\xtensa-esp32s3-elf\bin\xtensa-esp32s3-elf-nm.exe"
+$wrapSyms = Invoke-Native { & $nmAll $Elf }
+if ($LASTEXITCODE) { throw "nm failed on $Elf" }
+foreach ($w in '__wrap_mmwlan_alloc_mmpkt_for_tx', '__wrap_mmwlan_tx_wait_until_ready', '__wrap_mmhal_wlan_alloc_mmpkt_for_rx') {
+  if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "HaLow RAM guard not linked: $w missing" }
+}
+# every variant: exactly one board tag, matching the variant (OTA board marker, see HaLowRouter\imgtag.h)
+$bin = [IO.File]::ReadAllBytes($AppBin)
+$txt = [Text.Encoding]::ASCII.GetString($bin)
+$tags = [regex]::Matches($txt, 'HLRBOARD=([a-z0-9]{1,7});HLRHALOW=([a-z0-9]{1,7});')
+if ($tags.Count -ne 1 -or $tags[0].Groups[1].Value -ne $Board -or $tags[0].Groups[2].Value -ne $HalowBackend) {
+  throw "image tag check failed: expected exactly one HLRBOARD=$Board;HLRHALOW=$HalowBackend; (found $($tags.Count))"
+}
+if ($bin[0] -ne 0xE9 -or $bin[2] -ne 0x02 -or $bin[3] -ne 0x3F) { throw "image header is not DIO / 8MB / 80m" }
+if ($HalowBackend -eq 'morse') {
+  # Heltec's HaLow wrapper (and its license check) must not be linked into a Morse build
+  $nm = Join-Path $Core "tools\xtensa-esp32s3-elf\bin\xtensa-esp32s3-elf-nm.exe"
+  $syms = Invoke-Native { & $nm -C $Elf }
+  if ($LASTEXITCODE) { throw "nm failed" }
+  foreach ($bad in 'halowtcpipInit\(', 'HalowClass::init\(', '\bcalRTC\(', '\breadlicense\(', 'check_input_license\(',
+                   'key_get_heltec_license\(', 'HalowAPClass::', '\sHalowClass::', '\sHaLow$') {
+    if ($syms | Select-String -CaseSensitive -Quiet $bad) { throw "Morse build links Heltec HaLow wrapper code: $bad" }
+  }
+  foreach ($need in 'bcf_binary_start', 'firmware_binary_start', 'mmwlan_sta_enable', 'mmipal_init') {
+    if (-not ($syms | Select-String -CaseSensitive -Quiet "\b$need\b")) { throw "Morse build is missing $need" }
+  }
+  $mapTxt = [IO.File]::ReadAllText($Map)
+  if ($mapTxt.Contains("libheltec_halow.a(HaLow.cpp.o)")) { throw "Morse build pulled libheltec_halow.a(HaLow.cpp.o)" }
+  if ($Board -eq 'xiao') {
+    if (-not $mapTxt.Contains("libbcf_mf16858.a(bcf_mf16858.mbin.o)")) { throw "XIAO build does not link the mf16858 BCF" }
+    if ($mapTxt.Contains("libbcf_HC01")) { throw "XIAO build links the RC32 (HC01) BCF" }
+  }
+  Write-Host "Post-link checks: no Heltec HaLow wrapper / license code linked, BCF + MM6108 firmware present"
+}
 
 # 5b) one image for a blank chip (web flasher / esptool at 0x0):
 #     bootloader @0x0, partition table @0x8000, boot_app0 @0xe000, app @0x10000
 $Esptool = Join-Path $Core "tools\esptool\esptool.exe"
-$Merged  = Join-Path $Out "HaLowRouter-merged.bin"
+if ($IsDefault) { $Merged = Join-Path $Out "HaLowRouter-merged.bin" } else { $Merged = Join-Path $Out "HaLowRouter-$Tag-merged.bin" }
 Invoke-Native { & $Esptool --chip esp32s3 merge_bin -o $Merged --flash_mode dio --flash_freq 80m --flash_size 8MB `
   0x0 (Join-Path $Out "HaLowRouter.ino.bootloader.bin") 0x8000 (Join-Path $Out "HaLowRouter.ino.partitions.bin") `
-  0xe000 (Join-Path $Core "tools\partitions\boot_app0.bin") 0x10000 (Join-Path $Out "HaLowRouter.ino.bin") }
+  0xe000 (Join-Path $Core "tools\partitions\boot_app0.bin") 0x10000 $AppBin }
 if ($LASTEXITCODE) { throw "merge_bin failed" }
-Write-Host "`nFirmware: $Out\HaLowRouter.ino.bin  (use this file for web OTA updates)"
+$OtaBin = $AppBin
+if (-not $IsDefault) {
+  # the OTA file carries the board in its name, so a wrong-board file is obvious
+  $OtaBin = Join-Path $Out "HaLowRouter-$Tag.bin"
+  Copy-Item -Force $AppBin $OtaBin
+}
+Write-Host "`nVariant: $Variant$(if ($XiaoStaging) { ' (staging: USB networking off by default)' })"
+Write-Host "Firmware: $OtaBin  (use this file for web OTA updates)"
 Write-Host "Full image: $Merged  (flash at 0x0 on a blank board, or use the web flasher)"
 
 # 6) flash
 if ($Port) {
+  if ($Board -eq 'xiao') {
+    Write-Warning ("XIAO: flash over its USB-Serial/JTAG port. Once USB networking (usb.mode=lan) is on, " +
+      "that port only exists after 'dfu' / the 1200-baud touch / the web UI's flash-mode button; the XIAO's buttons are hard to reach.")
+  }
   Invoke-Native { & $cli --config-file $CliCfg upload --fqbn $Fqbn -p $Port --input-dir $Out $Sketch }
   if ($LASTEXITCODE) { throw "upload failed (hold BOOT while pressing RST to enter the bootloader)" }
 }

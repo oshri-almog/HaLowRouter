@@ -5,14 +5,28 @@ Topology:
   PC --USB serial--> BASE (COM18) and REMOTE (COM5)
   PC --adb--> Android phone joined to BASE's 2.4 GHz AP (192.168.4.x)
   BASE: Wi-Fi client uplink (WAN) + Wi-Fi AP 192.168.4.1 + HaLow AP 192.168.150.1
-  REMOTE: HaLow client uplink (WAN, 192.168.150.100) + Wi-Fi AP 192.168.5.1
-  phone relays (run as `adb shell nc -L ...` in the background):
+  REMOTE: HaLow client uplink (WAN, DHCP from BASE, e.g. 192.168.150.100) + Wi-Fi AP 192.168.5.1
+  phone relays (started by this script: `adb shell nc -L ...` + `adb forward`):
                  PC:18082 -> 192.168.4.1:80    (BASE web)
-                 PC:18081 -> 192.168.150.100:80 (REMOTE web, across HaLow)
+                 PC:18081 -> <REMOTE's HaLow IP>:80 (REMOTE web, across HaLow; the IP is read from
+                             REMOTE's console, other HaLow stations may hold .100)
+  With more than one adb device, set ANDROID_SERIAL to the phone joined to BASE's AP.
 
   python tests/hil.py [group ...]
-  groups: api validate net dns fwd halow wifi sys ota stress
+  groups: api validate net dns clients fwd halow wifi sys ota stress usb
+
+Bench settings (environment):
+  ANDROID_SERIAL    the phone, when more than one adb device is connected
+  HIL_BASE_AP_PASS  BASE's Wi-Fi AP password for the phone's shell join (default: the factory one)
+  HIL_ETH=w5100     a W5100 module is wired to REMOTE (checked in "net", restored at 8 MHz SPI
+                    on a 169.254.1.1/16 LAN after the factory-reset test)
+
+USB network adapter (group "usb", skipped unless HIL_USB=1): the unit under test has
+usb.mode=lan and its USB-C port is plugged into the machine running this script.
+  HIL_USB_IP   router address on the USB LAN (default 192.168.170.1)
+  HIL_USB_COM  optional: the composite device's CDC-ACM serial port (console checks)
 """
+import socket
 import base64
 import gzip
 import json
@@ -137,9 +151,25 @@ class Router:
         s.close()
         return out.decode("utf-8", "replace")
 
-    def serial_json(self, cmd):
-        t = self.serial(cmd)
-        return json.loads(t[t.index("{"): t.rindex("}") + 1])
+    def serial_json(self, cmd, tries=3):
+        """The reply is one JSON line. Log lines (on the USB CDC console also a backlog
+        buffered before the port was opened) may come before or after it. The
+        USB-Serial/JTAG console drops bytes when the host stalls for >100 ms, so a
+        damaged reply is requested again."""
+        for attempt in range(tries):
+            t = self.serial(cmd)
+            for line in reversed(t.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        return json.loads(line)
+                    except ValueError:
+                        pass
+            try:
+                return json.loads(t[t.index("{"): t.rindex("}") + 1])
+            except ValueError:
+                if attempt == tries - 1:
+                    raise
 
     def serial_apply(self, patch, wait=20):
         out = self.serial("config set " + json.dumps(patch), wait=2)
@@ -150,6 +180,29 @@ class Router:
 
 BASE = Router("BASE", "COM18", 18082, "192.168.4.1")
 REMOTE = Router("REMOTE", "COM5", 18081, "192.168.150.100")
+# REMOTE's Ethernet as the bench has it, restored after the factory-reset test: off, or with
+# HIL_ETH=w5100 the W5100 module on a link-local LAN without DHCP (cabled to a PC adapter)
+REMOTE_ETH = {"mode": "off"}
+if os.environ.get("HIL_ETH") == "w5100":
+    REMOTE_ETH = {"mode": "lan", "chip": "auto", "spi_mhz": 8,   # jumper-wired module: 13 MHz gives bit errors
+                  "lan": {"ip": "169.254.1.1", "mask": "255.255.0.0", "dhcp": False, "nat": True}}
+
+
+RELAYS = {}   # PC port -> (target ip, Popen of the adb shell running the phone's listener)
+
+
+def relay(port, ip):
+    """(Re)start the phone relay PC:port -> ip:80 when its target changed."""
+    if port in RELAYS and RELAYS[port][0] == ip and RELAYS[port][1].poll() is None:
+        return
+    if port in RELAYS:
+        RELAYS[port][1].kill()
+    adb(f"pkill -f 'nc -L -p {port} '; true")
+    p = subprocess.Popen(["adb", "shell", f"nc -L -p {port} nc {ip} 80"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["adb", "forward", f"tcp:{port}", f"tcp:{port}"], capture_output=True, timeout=30)
+    RELAYS[port] = (ip, p)
+    time.sleep(1)
 
 
 def adb(cmd, timeout=60):
@@ -161,14 +214,33 @@ def PHONE_IP():
     return adb("ip -4 addr show wlan0").split("inet ")[1].split("/")[0]
 
 
+SHELL_JOIN_OK = None   # did `cmd wifi connect-network` route shell traffic on this phone?
+
+
 def phone_join_base(timeout=90):
-    """Make the phone (re)join BASE's AP via the Settings UI so Android treats it as the
-    user-selected network and routes shell traffic over it."""
+    """Make the phone (re)join BASE's AP. Newer Android routes shell traffic over a network
+    joined with `cmd wifi connect-network` (that also works behind a locked screen); older
+    versions (the S10's Android 12) only do so for a network picked in the Settings UI, so
+    tap it there when the shell join is not enough."""
+    def joined():
+        return '"HaLowRouter-DDC4"' in adb("cmd wifi status") and "192.168.4." in adb("ip -4 addr show wlan0") \
+            and "dev wlan0" in adb("ip route get 192.168.4.1")
+    global SHELL_JOIN_OK
     end = time.time() + timeout
+    if joined():
+        return True
+    if SHELL_JOIN_OK is not False:     # skipped on a phone where it did not work before
+        adb(f"cmd wifi connect-network HaLowRouter-DDC4 wpa2 {os.environ.get('HIL_BASE_AP_PASS', 'halowsetup')}")
+        shell_end = min(end, time.time() + 25)
+        while time.time() < shell_end:
+            time.sleep(3)
+            if joined():
+                SHELL_JOIN_OK = True
+                return True
+        if SHELL_JOIN_OK is None:
+            SHELL_JOIN_OK = False
     while time.time() < end:
-        st = adb("cmd wifi status")
-        if '"HaLowRouter-DDC4"' in st and "192.168.4." in adb("ip -4 addr show wlan0") \
-                and "dev wlan0" in adb("ip route get 192.168.4.1"):
+        if joined():
             return True
         # make sure the screen is on and unlocked, or the taps land on the lock screen
         subprocess.run(["adb", "shell", "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; cmd statusbar collapse"], capture_output=True)
@@ -245,15 +317,36 @@ def remote_link(timeout=120):
     (The STA-side "bw" is the bandwidth of the last received frame - beacons use the
     1/2 MHz primary - so configured bandwidth is always checked on the AP side.)"""
     end = time.time() + timeout
+    # After a BASE reboot REMOTE can report its old DHCP address for ~30 s before it
+    # re-associates and gets a new one: on DHCP, wait (a while) until BASE holds the lease.
+    lease_wait_end = time.time() + min(45, timeout / 2)
     while time.time() < end:
         try:
             st = REMOTE.serial_json("status")
             if st["halow"].get("connected") and st["wan"]["up"]:
+                ip = st["wan"].get("ip")
+                if ip and st["wan"].get("proto") == "dhcp" and time.time() < lease_wait_end \
+                        and not base_has_lease(st["halow"].get("mac", ""), ip):
+                    time.sleep(4)
+                    continue
+                if ip:
+                    REMOTE.lan_ip = ip   # DHCP: another HaLow station may hold .100
+                    relay(REMOTE.port, REMOTE.lan_ip)
                 return st
         except Exception:  # noqa: BLE001
             pass
         time.sleep(4)
     raise TimeoutError("REMOTE HaLow link not up")
+
+
+def base_has_lease(mac, ip):
+    """BASE has a HaLow DHCP lease for this MAC at this address (True when BASE cannot be asked)."""
+    try:
+        leases = BASE.get("/api/status", timeout=8).json().get("leases", [])
+    except Exception:  # noqa: BLE001
+        return True
+    return any(l.get("iface") == "halow" and l.get("ip") == ip and l.get("mac", "").lower() == mac.lower()
+               for l in leases)
 
 
 def throughput(R, n=8):
@@ -280,7 +373,20 @@ def g_api():
     R = BASE
     s = R.status()
     check("BASE status: all sections present",
-          lambda: (all(k in s for k in ("sys", "wan", "eth", "wifi", "halow", "lans", "leases")), list(s)))
+          lambda: (all(k in s for k in ("sys", "wan", "eth", "wifi", "halow", "usb", "lans", "leases")), list(s)))
+    check("BASE status: usb object has its fields",
+          lambda: (all(k in s["usb"] for k in ("mode", "started", "mounted", "suspended", "link", "rx_frames",
+                                                "tx_frames", "rx_drops", "tx_drops", "stall_resets")), s["usb"]))
+    check("BASE status: board rc32, Heltec backend, image tag and caps",
+          lambda: (lambda y: (y.get("board") == "rc32" and y.get("halow_backend") == "heltec"
+                              and y.get("image_tag") == "HLRBOARD=rc32;HLRHALOW=heltec;"
+                              and y.get("caps", {}).get("halow_modes") == ["off", "ap", "sta", "mesh_gw", "mesh_point"]
+                              and y["caps"].get("regions") is None and y["caps"].get("wifi") is True
+                              and y["caps"].get("eth") is True and isinstance(s["wifi"].get("radio_init"), bool),
+                              {k: y.get(k) for k in ("board", "halow_backend", "image_tag", "caps")}))(s["sys"]))
+    check("BASE config has a usb section (mode / offer_gateway / lan)",
+          lambda: (lambda u: (u.get("mode") in ("off", "lan") and isinstance(u.get("offer_gateway"), bool)
+                              and "ip" in u.get("lan", {}), u))(R.config().get("usb", {})))
     check("BASE auth: no credentials -> 401", lambda: R.get("/api/status", auth=False).status_code == 401)
     check("BASE auth: wrong password -> 401",
           lambda: requests.get(R.url + "/api/status", auth=("admin", "nope"), timeout=15).status_code == 401)
@@ -358,7 +464,7 @@ def g_validate():
         ("invalid IP string", {"wan": {"ip": "300.1.1.1"}}, "invalid IPv4"),
         ("short HaLow password", {"halow": {"pass": "1234"}}, "HaLow password"),
         ("short Wi-Fi AP password", {"wifi": {"ap_pass": "1234"}}, "8-63"),
-        ("Wi-Fi channel 14", {"wifi": {"ap_channel": 14}}, "between 1 and 13"),
+        ("Wi-Fi channel 12", {"wifi": {"ap_channel": 12}}, "between 1 and 11"),
         ("HaLow bandwidth 3", {"halow": {"bw": 3}}, "bandwidth"),
         ("HaLow max stations 9", {"halow": {"max_stas": 9}}, "between 1 and 8"),
         ("HaLow DTIM 3", {"halow": {"dtim": 3}}, "between 0 and 1"),
@@ -394,6 +500,12 @@ def g_validate():
         ("hostname with dot", {"sys": {"hostname": "a.b"}}, "hostname may only"),
         ("unknown Ethernet chip", {"eth": {"chip": "enc28j60"}}, "eth.chip"),
         ("Ethernet chip not a string", {"eth": {"chip": 5100}}, "must be a string"),
+        ("unknown USB mode", {"usb": {"mode": "wan"}}, "usb.mode"),
+        ("USB mode not a string", {"usb": {"mode": 1}}, "usb.mode"),
+        ("USB LAN overlaps Wi-Fi LAN", {"usb": {"mode": "lan", "lan": {"ip": "192.168.4.254", "dhcp_start": "192.168.4.10",
+                                                                         "dhcp_end": "192.168.4.20"}}}, "overlaps"),
+        ("USB LAN DHCP range outside subnet", {"usb": {"mode": "lan", "lan": {"dhcp_start": "10.0.0.5"}}}, "USB LAN"),
+        ("USB LAN bad netmask", {"usb": {"mode": "lan", "lan": {"mask": "255.0.255.0"}}}, "USB LAN"),
     ]
     for name, patch, needle in cases:
         def t(patch=patch, needle=needle):
@@ -475,18 +587,108 @@ def g_dns():
     r = phone_dns("192.168.4.1", "example.com")
     check("DNS proxy forwards unknown names upstream (needs internet)",
           lambda: (r is not None and r[0] == 0 and bool(r[1]), r) if r else ("BLOCKED", "no answer: uplink has no internet"))
-    r = phone_dns("192.168.150.100", "router.lan")
+    r = phone_dns(REMOTE.lan_ip, "router.lan")
     check("REMOTE DNS proxy ignores queries arriving on its WAN", lambda: (r is None, r))
     r = phone_dns("192.168.4.1", host + ".local", port=5353)
     check("mDNS: BASE answers <hostname>.local (unicast query on Wi-Fi)", lambda: (r is not None and r[1] == ["192.168.4.1"], r))
 
 
+def clients_of(R, cond=None, timeout=60):
+    """GET /api/clients, polling until cond(json) holds (sharing reports every 10 s)."""
+    end = time.time() + timeout
+    while True:
+        k = R.get("/api/clients", timeout=20).json()
+        if cond is None or cond(k) or time.time() > end:
+            return k
+        time.sleep(3)
+
+
+def g_clients():
+    remote_admin_on()
+    remote_link()
+    sb, sr = BASE.status(), REMOTE.status()
+    bname, rname = sb["sys"]["hostname"], sr["sys"]["hostname"]
+    for R in (BASE, REMOTE):    # sharing is on by default; turn it on if a previous run left it off
+        if R.config()["sys"].get("share_clients") is False:
+            R.apply({"sys": {"share_clients": True}})
+    remote_link()
+    sr = REMOTE.status()        # again: a BASE reboot above can change REMOTE's HaLow address
+
+    def unit(k, name):
+        return next((u for u in k["units"] if u["name"] == name), None)
+
+    kb = clients_of(BASE, lambda k: unit(k, rname) is not None, 60)
+    kr = clients_of(REMOTE, lambda k: unit(k, bname) is not None, 60)
+    check("BASE /api/clients: shape and self",
+          lambda: (kb["self"] == bname and kb["share"] is True and isinstance(kb["devices"], list), list(kb)))
+    check("BASE lists REMOTE as a unit whose parent is BASE",
+          lambda: ((unit(kb, rname) or {}).get("parent") == bname, unit(kb, rname)))
+    check("REMOTE lists BASE as a unit and itself under BASE",
+          lambda: (unit(kr, bname) is not None and (unit(kr, rname) or {}).get("parent") == bname,
+                   [(u["name"], u["parent"]) for u in kr["units"]]))
+    check("BASE marks REMOTE's HaLow MAC as a router named after REMOTE",
+          lambda: (any(d["mac"] == sr["halow"]["mac"] and d["iface"] == "halow" and d["kind"] == "router"
+                       and d["host"] == rname and d["unit"] == bname for d in kb["devices"]),
+                   [d for d in kb["devices"] if d["mac"] == sr["halow"]["mac"]]))
+
+    def shared(src, dst, name):
+        own = {(d["iface"], d["mac"]) for d in src["devices"] if d["local"]}
+        seen = {(d["iface"], d["mac"]) for d in dst["devices"] if d["unit"] == name}
+        if not own:
+            return "SKIP", f"{name} has no devices"
+        return own <= seen, f"{len(own & seen)}/{len(own)} of {name}'s devices listed"
+    kb = clients_of(BASE, lambda k: shared(kr, k, rname)[0] in (True, "SKIP"), 30)
+    check("REMOTE's devices appear on BASE with unit = REMOTE", lambda: shared(kr, kb, rname))
+    kr = clients_of(REMOTE, lambda k: shared(kb, k, bname)[0] in (True, "SKIP"), 30)
+    check("BASE's devices appear on REMOTE with unit = BASE", lambda: shared(kb, kr, bname))
+
+    phone_ip = PHONE_IP()
+    phone = next((d for d in kb["devices"] if d["iface"] == "wifi" and d["ip"] == phone_ip and d["local"]), None)
+    check("BASE lists the phone on wifi with its IP", lambda: (phone is not None, phone))
+    host = (phone or {}).get("host", "")
+    check("DHCP hostname captured for the phone",
+          lambda: (True, host) if host else ("SKIP", "the phone sent no hostname option"))
+    if host:
+        r = phone_dns("192.168.4.1", host + ".lan")
+        check("DNS: <phone hostname>.lan resolves on BASE", lambda: (r is not None and r[1] == [phone_ip], r))
+    r = phone_dns("192.168.4.1", rname + ".lan")
+    check("DNS: <REMOTE unit name>.lan resolves on BASE to REMOTE's WAN IP",
+          lambda: (r is not None and r[1] == [sr["wan"]["ip"]], r))
+    r = phone_dns("192.168.4.1", rname.upper() + ".LAN")
+    check("DNS: unit names match case-insensitively", lambda: (r is not None and r[1] == [sr["wan"]["ip"]], r))
+    r = phone_dns("192.168.4.1", rname + ".lan", qtype=28)
+    check("DNS: AAAA for a unit name -> empty NOERROR", lambda: (r is not None and r[0] == 0 and r[1] == [], r))
+
+    BASE.apply({"sys": {"share_clients": False}})
+    k = BASE.get("/api/clients").json()
+    check("share_clients=false: BASE lists only itself and its own devices",
+          lambda: (k["share"] is False and [u["name"] for u in k["units"]] == [bname]
+                   and all(d["unit"] == bname for d in k["devices"]), [u["name"] for u in k["units"]]))
+    k = clients_of(REMOTE, lambda j: unit(j, bname) is None, 60)
+    check("share_clients=false on BASE: REMOTE drops BASE's data within ~35 s",
+          lambda: (unit(k, bname) is None and all(d["unit"] == rname for d in k["devices"]),
+                   [u["name"] for u in k["units"]]))
+    BASE.apply({"sys": {"share_clients": True}})
+    k = clients_of(BASE, lambda j: unit(j, rname) is not None, 60)
+    check("share_clients=true again: REMOTE reappears on BASE", lambda: (unit(k, rname) is not None, k["share"]))
+
+
 def g_fwd():
-    # TCP: BASE :8080 -> REMOTE web (192.168.150.100:80); UDP: BASE :5300 -> REMOTE :5353
-    BASE.apply({"port_forwards": [
-        {"enabled": True, "name": "remote-web", "proto": "tcp", "ext_port": 8080, "ip": "192.168.150.100", "port": 80},
-        {"enabled": True, "name": "udp", "proto": "udp", "ext_port": 5300, "ip": "192.168.150.100", "port": 5353},
-        {"enabled": False, "name": "off", "proto": "tcp", "ext_port": 8081, "ip": "192.168.4.9", "port": 80}]})
+    # TCP: BASE :8080 -> REMOTE web (REMOTE's HaLow IP :80); UDP: BASE :5300 -> REMOTE :5353
+    remote_link()
+    # applying reboots BASE, which can move REMOTE to another HaLow address: repeat until
+    # the rules point at the address REMOTE has afterwards (else they may hit another station)
+    for _ in range(3):
+        target = REMOTE.lan_ip
+        BASE.apply({"port_forwards": [
+            {"enabled": True, "name": "remote-web", "proto": "tcp", "ext_port": 8080, "ip": target, "port": 80},
+            {"enabled": True, "name": "udp", "proto": "udp", "ext_port": 5300, "ip": target, "port": 5353},
+            {"enabled": False, "name": "off", "proto": "tcp", "ext_port": 8081, "ip": "192.168.4.9", "port": 80}]})
+        remote_link()
+        if REMOTE.lan_ip == target:
+            break
+    check("port forwards target REMOTE's current HaLow address",
+          lambda: (BASE.config()["port_forwards"][0]["ip"] == REMOTE.lan_ip, f"rule {target}, REMOTE {REMOTE.lan_ip}"))
     time.sleep(4)
     st = BASE.status()
     check("port forwards listening (enabled rules only)",
@@ -576,10 +778,13 @@ def g_halow():
     remote_link(180)
 
     def knobs():
-        BASE.apply({"halow": {"beacon_tu": 200, "dtim": 1, "max_stas": 1}})
+        # as many stations as are associated now (REMOTE, plus e.g. a XIAO adapter on the bench):
+        # with 1, another station that reconnects first would take REMOTE's only slot
+        n = max(1, len(BASE.status()["halow"].get("clients", [])))
+        BASE.apply({"halow": {"beacon_tu": 200, "dtim": 1, "max_stas": n}})
         s2 = remote_link(180)
         loss, avg = phone_ping(REMOTE.lan_ip, 10)
-        return (s2["halow"]["connected"] and loss <= 10, f"beacon 200 TU, DTIM 1, max_stas 1: ping loss {loss}% avg {avg} ms")
+        return (s2["halow"]["connected"] and loss <= 10, f"beacon 200 TU, DTIM 1, max_stas {n}: ping loss {loss}% avg {avg} ms")
     check("HaLow AP beacon/DTIM/max-stations settings", knobs)
     BASE.apply({"halow": {"beacon_tu": 0, "dtim": 0, "max_stas": 8}})
     remote_link(180)
@@ -777,7 +982,7 @@ def g_sys():
         time.sleep(15)
         c = REMOTE.serial_json("config")
         ok = r.get("ok") and c["halow"]["mode"] == "ap" and c["eth"]["mode"] == "wan" and c["sys"]["remote_admin"] is False
-        REMOTE.serial_apply({"eth": {"mode": "off"}, "halow": {"mode": "sta"}, "sys": {"remote_admin": True},
+        REMOTE.serial_apply({"eth": REMOTE_ETH, "halow": {"mode": "sta"}, "sys": {"remote_admin": True},
                              "wifi": {"mode": "ap", "lan": {"ip": "192.168.5.1", "mask": "255.255.255.0", "dhcp": True,
                                                             "dhcp_start": "192.168.5.100", "dhcp_end": "192.168.5.150"}}}, wait=5)
         remote_link(180)
@@ -852,6 +1057,23 @@ def g_ota():
         alive = REMOTE.get("/api/status").status_code == 200
         return (r.status_code == 500 and alive, f"{r.status_code} {r.text[:100]}; still running: {alive}")
     check("OTA with garbage image rejected, device keeps running", garbage)
+
+    # an image built for the XIAO (build.ps1 -Board xiao) must be refused by an RC32 before
+    # anything is switched; compile-only artefact, skipped when it has not been built
+    xiao = os.path.join(HERE, "..", "build", "xiao", "HaLowRouter-xiao.bin")
+
+    def wrong_board():
+        if not os.path.exists(xiao):
+            return (True, "skipped: build/xiao/HaLowRouter-xiao.bin not built")
+        x = open(xiao, "rb").read()
+        r = requests.post(REMOTE.url + f"/api/ota?size={len(x)}", files={"firmware": ("HaLowRouter-xiao.bin", x)},
+                          auth=AUTH, headers=XRW, timeout=900)
+        time.sleep(3)
+        st = REMOTE.get("/api/status")
+        alive = st.status_code == 200 and st.json()["sys"]["board"] == "rc32"
+        return (r.status_code == 500 and "wrong firmware for this board" in r.text and alive,
+                f"{r.status_code} {r.text[:120]}; still running rc32: {alive}")
+    check("OTA with a XIAO image rejected by an RC32 (board tag), device keeps running", wrong_board)
     for R, label in ((REMOTE, "REMOTE over HaLow"), (BASE, "BASE over its own Wi-Fi AP")):
         def ota(R=R):
             t0 = time.time()
@@ -902,17 +1124,98 @@ def g_stress():
           lambda: (errs <= n * 0.05, f"{n} ok, {errs} errors; REMOTE heap {st['heap_free']} min {st['heap_min']}, uptime {st['uptime']} s"))
 
 
-ALL = {"api": g_api, "validate": g_validate, "net": g_net, "dns": g_dns, "fwd": g_fwd, "e2e": g_e2e,
-       "halow": g_halow, "wifi": g_wifi, "sys": g_sys, "ota": g_ota, "stress": g_stress}
+def g_usb():
+    """USB network adapter, tested from the USB host itself (this machine)."""
+    if os.environ.get("HIL_USB") != "1":
+        record("usb group", "SKIP", "set HIL_USB=1 with a unit in usb.mode=lan plugged into this machine")
+        return
+    rip = os.environ.get("HIL_USB_IP", "192.168.170.1")
+    U = Router("USB", os.environ.get("HIL_USB_COM", ""), 80, rip)
+    U.url = f"http://{rip}"
+
+    def local_ip():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((rip, 9))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    me = local_ip()
+    net = rip.rsplit(".", 1)[0] + "."
+    check("USB host has an address in the USB LAN (DHCP)", lambda: (me.startswith(net), me))
+    st = U.wait_up(60)
+    u = st.get("usb", {})
+    check("USB status: mode lan, started, link up",
+          lambda: (u.get("mode") == "lan" and u.get("started") and u.get("mounted") and u.get("link"), u))
+    check("USB LAN listed as up in lans[]",
+          lambda: any(l["iface"] == "usb" and l["up"] for l in st["lans"]))
+    check("USB lease recorded for this host",
+          lambda: (any(l["iface"] == "usb" and l["ip"] == me for l in st["leases"]), [l for l in st["leases"] if l["iface"] == "usb"]))
+    flag = "-n" if sys.platform.startswith("win") else "-c"
+    out = subprocess.run(["ping", flag, "10", rip], capture_output=True, text=True, timeout=60).stdout
+    check("ping router over USB x10", lambda: (("(0% loss)" in out) or (" 0% packet loss" in out), out.strip().splitlines()[-1] if out.strip() else out))
+    # 1374 / 1438 B: the reply NTB (56 B header + frame) is an exact multiple of 64 B, which needs a ZLP
+    # from the router; the others are neighbours and the largest unfragmented payload
+    for size in (1374, 1375, 1438, 1439, 1472):
+        o = subprocess.run(["ping", flag, "5", "-l" if flag == "-n" else "-s", str(size), rip],
+                           capture_output=True, text=True, timeout=60).stdout
+        check(f"ping router over USB, {size} B payload", lambda o=o: (("(0% loss)" in o) or (" 0% packet loss" in o), o.strip().splitlines()[-1] if o.strip() else o))
+
+    def dns():
+        tid, q = dns_query("example.com")
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(5)
+        try:
+            s.sendto(q, (rip, 53))
+            r = s.recv(512)
+        finally:
+            s.close()
+        return (struct.unpack(">H", r[:2])[0] == tid and (r[3] & 0x0F) == 0, f"{len(r)} B answer")
+    if st["sys"].get("dns_proxy", True) is not False:
+        check("DNS proxy answers on the USB LAN", dns)
+
+    def internet():
+        if not st["wan"]["up"]:
+            return ("SKIP", "router WAN is down")
+        if u.get("offer_gateway") is False:
+            return ("SKIP", "offer_gateway is off")
+        c = socket.create_connection(("1.1.1.1", 443), timeout=10, source_address=(me, 0))
+        c.close()
+        return (True, "TCP 1.1.1.1:443 from " + me)
+    check("internet through the router's WAN from the USB address", internet)
+    check("web UI throughput over USB (informational)", lambda: (True, f"{throughput(U, 6):.0f} kbit/s"))
+    st2 = U.status()["usb"]
+    check("USB counters move, no stall resets",
+          lambda: (st2["rx_frames"] > u["rx_frames"] and st2["tx_frames"] > u["tx_frames"] and st2["stall_resets"] == u["stall_resets"], st2))
+    if U.com:
+        check("CDC-ACM console answers 'status' with usb.link true",
+              lambda: (lambda j: (j["usb"]["link"] is True, j["usb"]))(U.serial_json("status")))
+
+
+ALL = {"api": g_api, "validate": g_validate, "net": g_net, "dns": g_dns, "clients": g_clients, "fwd": g_fwd, "e2e": g_e2e,
+       "halow": g_halow, "wifi": g_wifi, "sys": g_sys, "ota": g_ota, "stress": g_stress, "usb": g_usb}
 
 
 def main():
     groups = sys.argv[1:] or list(ALL)
     phone_join_base()          # preflight: phone on BASE's AP, routing over Wi-Fi
+    relay(BASE.port, BASE.lan_ip)
+    try:
+        remote_link()          # REMOTE's HaLow IP -> its relay (groups that need REMOTE fail on their own)
+    except Exception as e:  # noqa: BLE001
+        print(f"preflight: REMOTE not linked ({e})", flush=True)
     BASE.wait_up(120)
     for g in groups:
         print(f"\n===== {g} =====", flush=True)
         try:
+            # BASE reboots (OTA, reboot API) clear its DHCP leases and REMOTE may come back on
+            # another HaLow address: start every group with REMOTE's current one
+            relay(BASE.port, BASE.lan_ip)   # no-op while the BASE relay is alive
+            try:
+                if REMOTE.serial_json("config")["halow"]["mode"] in ("sta", "mesh_point"):
+                    remote_link(120)
+            except Exception:  # noqa: BLE001
+                pass
             ALL[g]()
         except Exception as e:  # noqa: BLE001
             record(f"group {g} aborted", False, f"{type(e).__name__}: {e}")
