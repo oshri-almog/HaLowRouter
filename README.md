@@ -8,7 +8,7 @@ other wherever you need a network, and devices there get DHCP, DNS and internet 
 link. Each unit routes between three interfaces (Wi-Fi HaLow, 2.4 GHz Wi-Fi and Ethernet), and you
 choose the role of each one in the browser.
 
-**[Web flasher](https://oshri-almog.github.io/HaLowRouter/)** · **[Setup guide](docs/SETUP.md)** ·
+**[Live UI demo](https://oshri-almog.github.io/HaLowRouter/demo/)** · **[Web flasher](https://oshri-almog.github.io/HaLowRouter/)** · **[Setup guide](docs/SETUP.md)** ·
 **[Releases](https://github.com/oshri-almog/HaLowRouter/releases)** · **[Hardware](hardware/README.md)** ·
 **[Firmware details](firmware/README.md)** · **[Test report](firmware/tests/TEST_REPORT.md)**
 
@@ -61,6 +61,10 @@ troubleshooting.
 | [![System](docs/screenshots/10-system.png)](docs/screenshots/10-system.png) System | [![Backup](docs/screenshots/11-backup-firmware.png)](docs/screenshots/11-backup-firmware.png) Backup & Firmware | [![Diagnostics](docs/screenshots/12-diagnostics.png)](docs/screenshots/12-diagnostics.png) Diagnostics |
 | [![Log](docs/screenshots/13-log.png)](docs/screenshots/13-log.png) System Log | [![Dark mode](docs/screenshots/01-overview-dark.png)](docs/screenshots/01-overview-dark.png) Dark mode | |
 
+**Try it: [live demo of the web UI](https://oshri-almog.github.io/HaLowRouter/demo/).** It is the real UI running in your browser against a
+simulated router (an RC32 base unit or a XIAO adapter): change settings, save and watch it reboot,
+scan, ping, upload firmware. Nothing leaves your browser; **Reset demo** starts over.
+
 The screenshots show the real UI served by `firmware/tools/mock_server.py` with sample data. Run
 `python firmware/tools/screenshots.py` to regenerate them.
 
@@ -96,7 +100,7 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | `firmware/tools/` | UI embedder, mock API server, screenshot script, serial console |
 | `firmware/tests/` | Hardware-in-the-loop test suite, logs and test report |
 | `hardware/` | W5500 hat: KiCad project, Gerbers, PDFs, renders, generator script |
-| `docs/` | Setup guide, screenshots, and the web flasher (GitHub Pages) |
+| `docs/` | Setup guide, screenshots, the web flasher and the live UI demo (GitHub Pages) |
 
 ## Building
 

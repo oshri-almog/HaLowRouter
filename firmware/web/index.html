@@ -517,7 +517,7 @@ async function restoreCfg(inp){const f=inp.files[0];if(!f)return;try{const t=awa
 function flash(){const f=$('#fwFile').files[0];if(!f)return toast('Choose a .bin file first',true);if(!confirm('Flash '+f.name+' ('+bytes(f.size)+')?'))return;
  const fd=new FormData();fd.append('firmware',f,f.name);const x=new XMLHttpRequest();x.open('POST','/api/ota?size='+f.size);x.setRequestHeader('X-Requested-With','fetch');
  x.upload.onprogress=e=>$('#fwProg').textContent=Math.round(e.loaded*100/e.total)+'%';
- x.onload=()=>{let r={};try{r=JSON.parse(x.responseText)}catch(e){}if(x.status===200&&r.ok){$('#fwProg').textContent='done';toast('Firmware updated, rebooting...');waitReboot()}else toast('Update failed: '+(r.error||x.status),true)};
+ x.onload=()=>{let r={};try{r=JSON.parse(x.responseText)}catch(e){}if(x.status===200&&r.ok){$('#fwProg').textContent='done';toast('Firmware updated, rebooting...');waitReboot()}else toast(r.error?r.error.replace(/^update failed: /,'Update failed: '):'Update failed: HTTP '+x.status,true)};
  x.onerror=()=>toast('Upload failed',true);x.send(fd)}
 
 // ---------- boot ----------

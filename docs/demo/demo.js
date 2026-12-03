@@ -1,0 +1,321 @@
+// HaLowRouter web UI demo: answers the UI's /api/* requests in the browser.
+//
+// The page is the real web UI (firmware/web/index.html, copied by
+// firmware/tools/build_demo.py). This file replaces fetch() and XMLHttpRequest for
+// /api/* URLs and answers from a simulated router: hlr-config.js (the firmware's
+// config defaults, parsing and validation) and hlr-status.js (status, clients,
+// channels, scans, ping and boot log that follow the configuration).
+//
+// Settings are kept in this browser only (localStorage), so a reload keeps them.
+// Saving settings, Reboot, Factory reset and a firmware upload "reboot" the
+// simulated router: it stops answering for a few seconds, like a real unit.
+(function () {
+  'use strict';
+  var KEY = 'hlr-demo-v1';
+  var DOWN_MS = 7000;           // simulated reboot: no answers for this long
+  var BOOT_AT = Date.now();     // page load, for counters that move
+  var HLR = window.HLR || {};
+  var realFetch = window.fetch ? window.fetch.bind(window) : null;
+  var RealXHR = window.XMLHttpRequest;
+
+  // ---------------------------------------------------------------- state
+  var st = null;
+
+  function load() {
+    try { var t = localStorage.getItem(KEY); if (t) { var s = JSON.parse(t); if (s && s.v === 1 && s.cfg) return s; } } catch (e) {}
+    return null;
+  }
+  function persist() { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} }
+
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function stamp(ms) {
+    var d = new Date(ms);
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function log(line, ms) {
+    st.log.push(stamp(ms || Date.now()) + ' ' + line);
+    if (st.log.length > 400) st.log.splice(0, st.log.length - 400);
+  }
+  function bootLines(atMs) {
+    st.log = [];
+    var lines = [];
+    try { lines = HLR.bootLog(st.cfg, st.board, st.resetReason, { usbPaused: st.usbPaused || '' }) || []; } catch (e) { lines = ['HaLowRouter booting']; }
+    lines.forEach(function (l, i) {
+      log(String(l).replace(/^HaLowRouter [^ ]+ booting/, 'HaLowRouter ' + st.fw + ' booting'), atMs + Math.min(i, 8) * 250);
+    });
+  }
+
+  function fresh(board) {
+    var cfg = HLR.sampleConfig ? HLR.sampleConfig(board) : HLR.defaults(board);
+    st = { v: 1, board: board, cfg: cfg, bootAt: Date.now() - (3 * 3600 + 17 * 60) * 1000, resetReason: 'power-on',
+           downUntil: 0, fw: '1.2.0', log: [] };
+    bootLines(st.bootAt);
+    log('wifi: AP client DA:64:0C:CC:51:6F joined', st.bootAt + 21000);
+    log('wifi: AP client 3C:22:FB:10:7A:02 joined', st.bootAt + 754000);
+    persist();
+  }
+
+  // Reboot the simulated unit: offline for DOWN_MS, then a fresh boot (the log is RAM only).
+  function reboot(reason, usbPaused) {
+    var at = Date.now() + 1500;   // the firmware replies first, then restarts
+    st.resetReason = reason || 'software';
+    st.nextUsbPaused = usbPaused || '';   // "Reboot for flashing": USB networking off for one boot
+    st.downUntil = at + DOWN_MS;
+    st.pendingBoot = true;
+    persist();
+  }
+  function checkBoot() {
+    if (st.pendingBoot && Date.now() >= st.downUntil) {
+      st.pendingBoot = false;
+      st.usbPaused = st.nextUsbPaused || '';
+      st.nextUsbPaused = '';
+      st.bootAt = st.downUntil;
+      bootLines(st.bootAt);
+      persist();
+    }
+  }
+  function offline() { checkBoot(); return st.pendingBoot && Date.now() >= st.downUntil - DOWN_MS; }
+
+  function rt() {
+    return { uptimeS: Math.max(0, Math.floor((Date.now() - st.bootAt) / 1000)), nowS: Math.floor(Date.now() / 1000),
+             resetReason: st.resetReason, configWarning: HLR.configWarning ? HLR.configWarning(st.cfg, st.board) : '',
+             usbPaused: st.usbPaused || '',
+             tick: Math.floor((Date.now() - BOOT_AT) / 1000) };
+  }
+
+  // ---------------------------------------------------------------- API
+  function json(obj, status) { return { status: status || 200, type: 'application/json', body: JSON.stringify(obj) }; }
+  function ok(msg, rb) { return json({ ok: true, msg: msg || 'ok', reboot: !!rb }); }
+  function err(msg, status) { return json({ ok: false, error: msg }, status || 400); }
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  // Returns a promise of {status, type, body} or rejects like a dropped connection.
+  function handle(method, url, body) {
+    if (offline()) return wait(1200).then(function () { throw new TypeError('Failed to fetch'); });
+    var u = new URL(url, location.href), p = u.pathname.replace(/^.*?\/api\//, '/api/'), q = u.searchParams;
+    var cfg = st.cfg, board = st.board;
+    var r = function (x) { return Promise.resolve(x); };
+    if (method === 'GET') {
+      switch (p) {
+        case '/api/status': {
+          var s = HLR.status(cfg, board, rt());
+          if (s && s.sys) s.sys.fw = st.fw;
+          return r(json(s));
+        }
+        case '/api/clients': return r(json(HLR.clients(cfg, board, rt())));
+        case '/api/config': return r(json(q.get('export') === '1' ? HLR.exportConfig(cfg) : HLR.publicConfig(cfg)));
+        case '/api/channels': return r(json(HLR.channels(q.get('region') || 'US', board)));
+        case '/api/scan/halow': return wait(2500).then(function () { return json(HLR.scanHalow(cfg, board)); });
+        case '/api/scan/wifi': return wait(1800).then(function () { return json(HLR.scanWifi(cfg, board)); });
+        case '/api/ping': return wait(900).then(function () {
+          var res = HLR.ping(q.get('host') || '', cfg, board);
+          return res && res.ok === false ? err(res.error, res.status || 400) : json(res);
+        });
+        case '/api/log': return r({ status: 200, type: 'text/plain', body: st.log.join('\n') + '\n' });
+      }
+    } else if (method === 'POST') {
+      switch (p) {
+        case '/api/config': {
+          var res = HLR.applyConfig(cfg, body || '', board);
+          if (!res.ok) { log('web: config rejected: ' + res.error); persist(); return r(err(res.error, res.status || 400)); }
+          st.cfg = res.cfg;
+          var apply = q.get('apply') !== '0';
+          log('web: configuration saved' + (apply ? ', rebooting to apply' : ' (applies at next reboot)'));
+          if (apply) reboot('software'); else persist();
+          return r(ok(apply ? 'saved' : 'saved, applies at next reboot', apply));
+        }
+        case '/api/log/clear': st.log = []; persist(); return r(ok());
+        case '/api/reboot': log('web: reboot requested'); reboot('software'); return r(ok('rebooting', true));
+        case '/api/factory':
+          log('web: factory reset requested');
+          st.cfg = HLR.defaults(board);
+          reboot('software');
+          return r(ok('factory defaults restored', true));
+        case '/api/usb/flashmode':
+          if (!(cfg.usb && cfg.usb.mode === 'lan'))
+            return r(err('USB networking is not running; the USB port is already the USB-Serial/JTAG port', 409));
+          if (st.usbPaused)
+            return r(err('USB networking is not running; the USB port is already the USB-Serial/JTAG port', 409));
+          log('web: reboot for flashing (USB networking paused for one boot)');
+          reboot('software', 'maintenance');
+          return r(ok('rebooting with USB networking paused for one boot', true));
+      }
+    }
+    return r({ status: 404, type: 'text/plain', body: 'Not found' });
+  }
+
+  function isApi(url) {
+    try { return /\/api\//.test(new URL(url, location.href).pathname); } catch (e) { return false; }
+  }
+
+  window.fetch = function (input, init) {
+    var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+    if (!isApi(url)) return realFetch ? realFetch(input, init) : Promise.reject(new TypeError('fetch unavailable'));
+    init = init || {};
+    var method = (init.method || 'GET').toUpperCase();
+    var body = typeof init.body === 'string' ? init.body : '';
+    return handle(method, url, body).then(function (x) {
+      return new Response(x.body, { status: x.status, headers: { 'Content-Type': x.type, 'Cache-Control': 'no-store' } });
+    });
+  };
+
+  // ---------------------------------------------------------------- firmware upload (XHR)
+  // Checks the file like the firmware does before writing it: ESP32 image magic, the
+  // HLRBOARD tag (an image for another board is refused), then "flashes" and reboots.
+  function otaCheck(buf) {
+    var b = new Uint8Array(buf);
+    if (b.length < 4) return { error: 'image too small' };
+    if (b[0] !== 0xE9) return { error: 'not an ESP32 firmware image (bad magic byte)' };
+    var txt = '';
+    var tags = [];
+    // scan for HLRBOARD=<board>;HLRHALOW=<backend>;
+    var key = [72, 76, 82, 66, 79, 65, 82, 68, 61];   // "HLRBOARD="
+    for (var i = 0; i + key.length < b.length; i++) {
+      if (b[i] !== 72) continue;
+      var m = true;
+      for (var k = 1; k < key.length; k++) if (b[i + k] !== key[k]) { m = false; break; }
+      if (!m) continue;
+      txt = '';
+      for (var j = i; j < Math.min(b.length, i + 64) && b[j] >= 32 && b[j] < 127; j++) txt += String.fromCharCode(b[j]);
+      var mm = /^HLRBOARD=([a-z0-9_]+);HLRHALOW=([a-z0-9_]+);/.exec(txt);
+      if (mm) tags.push({ board: mm[1], halow: mm[2] });
+    }
+    var uniq = {};
+    tags.forEach(function (t) { uniq[t.board + '/' + t.halow] = t; });
+    var keys = Object.keys(uniq);
+    if (keys.length > 1) return { error: 'wrong firmware for this board: the image has conflicting board tags' };
+    if (!keys.length) {
+      if (st.board === 'xiao')
+        return { error: "wrong firmware for this board: the image has no XIAO board tag: an RC32 build would hang in Heltec's license check on this board" };
+    } else {
+      var t = uniq[keys[0]];
+      if (t.board !== st.board) return { error: 'wrong firmware for this board: this image is for the ' + t.board + ' board; this unit is ' + st.board };
+      if (st.board === 'xiao' && t.halow !== 'morse') return { error: 'wrong firmware for this board: XIAO images must use the Morse HaLow backend (image: ' + t.halow + ')' };
+    }
+    // esp_app_desc_t.version (offset 0x30 in an app image), e.g. "1.2.0"
+    var ver = '';
+    if (b.length > 0x50 && b[0x20] === 0x32 && b[0x21] === 0x54 && b[0x22] === 0xCD && b[0x23] === 0xAB)
+      for (var v = 0x30; v < 0x50 && b[v]; v++) ver += String.fromCharCode(b[v]);
+    return { ok: true, version: ver };
+  }
+
+  function FakeXHR() {
+    this.readyState = 0; this.status = 0; this.responseText = ''; this.upload = {};
+    this._h = {}; this._real = null;
+  }
+  FakeXHR.prototype.open = function (method, url) {
+    this._method = String(method).toUpperCase(); this._url = url;
+    if (!isApi(url)) { this._real = new RealXHR(); this._real.open.apply(this._real, arguments); }
+    this.readyState = 1;
+  };
+  FakeXHR.prototype.setRequestHeader = function (k, v) { if (this._real) this._real.setRequestHeader(k, v); else this._h[k] = v; };
+  FakeXHR.prototype.getResponseHeader = function (k) { return /content-type/i.test(k) ? 'application/json' : null; };
+  FakeXHR.prototype.abort = function () { this._aborted = true; };
+  FakeXHR.prototype.send = function (body) {
+    var x = this;
+    if (x._real) {
+      var r = x._real;
+      ['onload', 'onerror', 'onreadystatechange'].forEach(function (ev) { r[ev] = function () { x.status = r.status; x.responseText = r.responseText; x.readyState = r.readyState; if (x[ev]) x[ev].apply(x, arguments); }; });
+      if (x.upload.onprogress) r.upload.onprogress = x.upload.onprogress;
+      return r.send(body);
+    }
+    var file = body && body.get ? body.get('firmware') : null;
+    var done = function (status, obj) {
+      if (x._aborted) return;
+      x.readyState = 4; x.status = status; x.responseText = JSON.stringify(obj);
+      if (x.onload) x.onload();
+    };
+    if (offline()) { setTimeout(function () { if (x.onerror) x.onerror(); }, 1200); return; }
+    if (!/\/api\/ota/.test(x._url) || x._method !== 'POST') { setTimeout(function () { done(404, { ok: false, error: 'Not found' }); }, 100); return; }
+    if (!file) { setTimeout(function () { done(500, { ok: false, error: 'update failed: no firmware image received' }); }, 300); return; }
+    var size = file.size || 0;
+    var reader = new FileReader();
+    reader.onerror = function () { if (x.onerror) x.onerror(); };
+    reader.onload = function () {
+      var c = otaCheck(reader.result);
+      // simulated upload at about 600 kbit/s (a real RC32 over its own AP), capped at 12 s
+      var total = Math.min(12000, Math.max(1500, size * 8 / 600));
+      var t0 = Date.now();
+      var failAt = c.ok ? 2 : 0.03;   // a refused image fails right after its header arrives
+      var timer = setInterval(function () {
+        var f = Math.min(1, (Date.now() - t0) / total);
+        if (x.upload.onprogress) x.upload.onprogress({ lengthComputable: true, loaded: Math.round(f * size), total: size });
+        if (f >= failAt || f >= 1) {
+          clearInterval(timer);
+          if (!c.ok) {
+            log('ota: ' + c.error);
+            persist();
+            return done(500, { ok: false, error: 'update failed: ' + c.error });
+          }
+          log('ota: firmware updated, rebooting');
+          if (c.version) st.fw = c.version;
+          reboot('software');
+          done(200, { ok: true, msg: 'firmware updated', reboot: true });
+        }
+      }, 150);
+    };
+    reader.readAsArrayBuffer(file);
+  };
+  window.XMLHttpRequest = FakeXHR;
+
+  // "Download backup" is a plain link to /api/config?export=1: answer it with a file.
+  document.addEventListener('click', function (e) {
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a || !isApi(a.getAttribute('href'))) return;
+    e.preventDefault();
+    if (offline()) return;
+    var blob = new Blob([JSON.stringify(HLR.exportConfig(st.cfg))], { type: 'application/json' });
+    var link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = (st.cfg.sys && st.cfg.sys.hostname || 'halow-router') + '-config.json';
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(function () { URL.revokeObjectURL(link.href); }, 2000);
+  }, true);
+
+  // ---------------------------------------------------------------- banner
+  function banner() {
+    var css = document.createElement('style');
+    css.textContent =
+      '#demoBar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:8px 16px;background:#fff4d6;color:#4a3800;' +
+      'border-bottom:1px solid #e9d28f;font:13px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}' +
+      '#demoBar b{font-weight:600}#demoBar .sp{flex:1}#demoBar select,#demoBar button{font:inherit;padding:3px 8px;border-radius:5px;' +
+      'border:1px solid #c9b267;background:#fffaf0;color:#4a3800;cursor:pointer}' +
+      '#demoBar a{color:#5b4300}' +
+      '@media (prefers-color-scheme:dark){#demoBar{background:#2e2610;color:#f1dfa6;border-color:#5a4a1c}' +
+      '#demoBar select,#demoBar button{background:#3a3015;color:#f1dfa6;border-color:#6b5a26}#demoBar a{color:#f1dfa6}}';
+    document.head.appendChild(css);
+    var d = document.createElement('div');
+    d.id = 'demoBar';
+    d.innerHTML = '<span><b>Demo</b> — the real HaLowRouter web UI, talking to a simulated router in your browser. ' +
+      'Nothing is sent anywhere; settings stay in this browser.</span><span class="sp"></span>' +
+      '<label>Board <select id="demoBoard"><option value="rc32">Heltec RC32 (base unit)</option>' +
+      '<option value="xiao">Seeed XIAO (USB HaLow adapter)</option></select></label>' +
+      '<button type="button" id="demoReset">Reset demo</button>' +
+      '<a href="https://github.com/oshri-almog/HaLowRouter">Project on GitHub</a>';
+    document.body.insertBefore(d, document.body.firstChild);
+    var sel = d.querySelector('#demoBoard');
+    sel.value = st.board;
+    var restart = function (board) { window.onbeforeunload = null; fresh(board); location.hash = ''; location.reload(); };
+    sel.onchange = function () { restart(sel.value); };
+    d.querySelector('#demoReset').onclick = function () { if (confirm('Reset the demo to its starting settings?')) restart(st.board); };
+
+    // On a phone the UI's menu drawer is fixed just under its 46 px header; the banner pushes
+    // the header down, so keep the drawer's top at the header's bottom edge instead.
+    var mq = window.matchMedia('(max-width:760px)');
+    var fitNav = function () {
+      var nav = document.getElementById('nav'), hdr = document.querySelector('header');
+      if (!nav || !hdr) return;
+      nav.style.top = mq.matches ? Math.max(0, hdr.getBoundingClientRect().bottom) + 'px' : '';
+    };
+    window.addEventListener('scroll', fitNav, { passive: true });
+    window.addEventListener('resize', fitNav);
+    document.addEventListener('click', fitNav, true);
+    fitNav();
+  }
+
+  // ---------------------------------------------------------------- start
+  st = load();
+  if (!st || !HLR.status) fresh(st && st.board || 'rc32');
+  checkBoot();
+  if (document.body) banner(); else document.addEventListener('DOMContentLoaded', banner);
+})();
