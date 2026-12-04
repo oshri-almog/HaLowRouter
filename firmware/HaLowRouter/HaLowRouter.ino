@@ -19,6 +19,8 @@
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <esp_sntp.h>
+#include <esp_heap_caps.h>
+#include "cJSON.h"
 
 #include "config.h"
 #include "logbuf.h"
@@ -26,6 +28,7 @@
 #include "dnsproxy.h"
 #include "portfwd.h"
 #include "clients.h"
+#include "uplinks.h"
 #include "dhcpkeep.h"
 #include "webui.h"
 #include "usbnet.h"
@@ -34,6 +37,14 @@
 static const int RESET_BUTTON_PIN = 0;   // BOOT button
 static const uint32_t RESET_HOLD_MS = 6000;
 
+// cJSON trees (status, config, received client-list datagrams) are many small blocks, each below
+// CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL (4 KB), so with plain malloc a whole tree sits in internal
+// RAM: one status build takes 10-19 KB of it at once (that dip is what sets mem.int_min), RAM the
+// HaLow / Wi-Fi data paths need. PSRAM first, internal RAM only without it; free() releases either.
+static void *jsonAlloc(size_t n) {
+  return heap_caps_malloc_prefer(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+}
+
 static void checkResetButton() {
   static uint32_t pressedAt = 0;
   if (digitalRead(RESET_BUTTON_PIN) == LOW) {
@@ -41,8 +52,7 @@ static void checkResetButton() {
     else if (millis() - pressedAt > RESET_HOLD_MS) {
       logf("button: factory reset");
       configErase();
-      delay(300);
-      ESP.restart();
+      netRestart(RST_FACTORY);
     }
   } else {
     pressedAt = 0;
@@ -67,7 +77,7 @@ static void timeAndMdnsLoop() {
 
 // Serial console (115200): recovery and provisioning without the web UI. It is the
 // USB-Serial/JTAG port, or the new USB serial port while USB networking is on.
-//   help | status | clients | config | config set {json} | log | reboot | dfu | factory
+//   help | status | clients | config | config set {json} | log | log clear | uplink ... | reboot | dfu | factory
 static void serialConsole() {
   static String line;
   Stream &con = consoleStream();
@@ -83,7 +93,7 @@ static void serialConsole() {
     line = "";
     if (cmd.isEmpty()) continue;
     if (cmd == "help") {
-      con.println("commands: status | clients | config | config set {json} | log | reboot | dfu | factory");
+      con.println("commands: status | clients | config | config set {json} | log | log clear | uplink | reboot | dfu | factory");
       if (usbnetActive())
         con.println("USB networking is on. To flash: `dfu` (or open this port at 1200 baud, or upload with "
                     "UploadMode=cdc) reboots once with USB networking paused; then flash on the USB-Serial/JTAG port.");
@@ -97,25 +107,32 @@ static void serialConsole() {
       String err;
       if (configSaveJson(cmd.c_str() + 11, err)) {
         con.println("OK saved, rebooting");
-        delay(300);
-        ESP.restart();
+        netRestart(RST_CONFIG);
       } else {
         con.printf("ERR %s\n", err.c_str());
       }
     } else if (cmd == "log") {
       con.print(logDump());
+    } else if (cmd == "log clear") {
+      logClear();
+      con.println("OK");
     } else if (cmd == "reboot") {
-      ESP.restart();
+      netRestart(RST_REBOOT);
     } else if (cmd == "dfu") {
       if (usbnetRequestFlashMode())
         con.println("OK rebooting with USB networking paused for one boot; flash on the USB-Serial/JTAG port");
       else
         con.println("OK USB networking is not running: this is the USB-Serial/JTAG port, flash as usual");
 #if HLR_HALOW_MORSE
+    } else if (cmd == "uplink" || cmd.startsWith("uplink ")) {   // one uplink on this backend (configMaxUplinks)
+      con.println("ERR not available on this firmware (one uplink only)");
     } else if (cmd == "halowtest guard") {   // tests the HaLow bring-up guard (3 in a row -> paused)
       con.println("OK arming the HaLow bring-up guard and restarting");
       con.flush();
       HalowM.testArmGuardAndRestart();
+#else
+    } else if (cmd == "uplink" || cmd.startsWith("uplink ")) {   // several uplinks: status, use, test faults
+      con.println(uplinksCommand(cmd.c_str() + 6));
 #endif
     } else if (cmd == "crashtest") {   // for testing the boot-loop safe mode (3 in a row)
       con.println("OK crashing (abort)");
@@ -125,8 +142,7 @@ static void serialConsole() {
     } else if (cmd == "factory") {
       configErase();
       con.println("OK factory defaults, rebooting");
-      delay(300);
-      ESP.restart();
+      netRestart(RST_FACTORY);
     } else {
       con.println("ERR unknown command (try: help)");
     }
@@ -158,6 +174,8 @@ void setup() {
     }
   }
 
+  cJSON_Hooks jsonHooks = {jsonAlloc, free};   // before configLoad(), the first cJSON user
+  cJSON_InitHooks(&jsonHooks);
   configLoad();
   dhcpKeepBegin();
   netBegin();

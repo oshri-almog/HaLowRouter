@@ -14,6 +14,7 @@
 #include <lwip/udp.h>
 #include <lwip/dns.h>
 #include <lwip/lwip_napt.h>
+#include <lwip/etharp.h>
 #include <lwip/prot/ip.h>
 #include <dhcpserver/dhcpserver.h>
 #include <dhcpserver/dhcpserver_options.h>
@@ -31,6 +32,10 @@
 #include "usbnet.h"
 #include "imgtag.h"
 #include "memguard.h"
+#include "halow_sta.h"
+#include "dnsproxy.h"
+#include "uplink_wrap.h"
+#include "uplinks.h"
 #include <esp_heap_caps.h>
 #if HLR_HALOW_MORSE
 #include <bootloader_random.h>
@@ -60,6 +65,21 @@ static uint8_t s_staLastReason = 0;
 static bool s_halowStarted = false;
 static bool s_halowDhcpOn = false;
 static uint32_t s_wanLostSince = 0;   // millis() when WAN went down (0 = up)
+// The active uplink (a WanIf): the default route, the router's DNS and every "WAN" function
+// and status field follow it. The configured primary until uplinksDecide() has seen which
+// interfaces started. Written by the loop task, read from any task (one byte).
+static volatile uint8_t s_activeWan = WAN_NONE;
+// A routing pass that could not be posted (tcpip mbox full): netLoop retries it on its
+// next 1 s tick. s_cbFail counts such posts (status routing.cb_fail).
+static volatile bool s_routingDirty = false;
+static volatile uint32_t s_cbFail = 0;
+// Several uplinks (uplinks.cpp): why the Wi-Fi client is parked (BLOCK_*, loop task), why the
+// Ethernet uplink is (PARK_*, loop task), and whether the last routing pass left the Ethernet
+// link down for that (tcpip). eth_reparks counts links raised behind our back and parked again.
+static volatile uint8_t s_staBlock = 0;
+static volatile uint8_t s_ethPark = 0;
+static volatile bool s_ethParkedApplied = false;
+static volatile uint32_t s_ethReparks = 0;
 
 // Raw lwIP DHCP servers for the ETH and USB LANs (the Wi-Fi AP uses esp_netif's,
 // HaLow has its own). Only touched from the tcpip thread.
@@ -150,8 +170,8 @@ static struct netif *lanNetif(int i) {
   return nullptr;
 }
 
-static struct netif *wanNetif() {
-  switch (configWanIf(cfg)) {
+struct netif *netUplinkNetif(WanIf w) {
+  switch (w) {
     case WAN_ETH: return s_ethStarted ? implOf(ETH.netif()) : nullptr;
     case WAN_WIFI: return s_wifiStarted ? implOf(WiFi.STA.netif()) : nullptr;
     case WAN_HALOW: return s_halowStarted ? HLR_HALOW.netif() : nullptr;
@@ -159,47 +179,72 @@ static struct netif *wanNetif() {
   }
 }
 
+bool netUplinkPresent(WanIf w) {
+  switch (w) {
+    case WAN_ETH: return s_ethStarted;
+    case WAN_WIFI: return s_wifiStarted;
+    case WAN_HALOW: return s_halowStarted;
+    default: return false;
+  }
+}
+
+static WanIf activeWan() { return (WanIf)s_activeWan; }
+void netSetActiveWan(WanIf w) { s_activeWan = w; }
+WanIf netActiveWan() { return activeWan(); }
+static struct netif *wanNetif() { return netUplinkNetif(activeWan()); }
+
 static uint32_t netifIp(struct netif *n) {
   if (!n || !netif_is_up(n)) return 0;
   return ip4_addr_get_u32(netif_ip4_addr(n));
 }
 
-static const char *wanName() {
-  switch (configWanIf(cfg)) {
-    case WAN_ETH: return "eth";
-    case WAN_WIFI: return "wifi";
-    case WAN_HALOW: return "halow";
-    default: return "none";
+bool netParkedByUs(WanIf w) { return w == WAN_ETH && s_ethParkedApplied; }
+
+// Linked only while the uplink is really connected. A static address stays on the
+// netif when the link drops, so the address alone is not enough. An Ethernet uplink we
+// parked is down for routing only; a link test fault counts as unplugged.
+bool netUplinkLinked(WanIf w) {
+  if (uplinksFaultOf(w) == ULF_LINK) return false;
+  struct netif *n = netUplinkNetif(w);
+  if (!netifIp(n) || !(netif_is_link_up(n) || netParkedByUs(w))) return false;
+  switch (w) {
+    case WAN_HALOW: return HLR_HALOW.status() == WL_CONNECTED;
+    case WAN_WIFI: return WiFi.STA.connected();
+    case WAN_ETH: return ETH.linkUp() && s_ethWanRx;   // W5100: linkUp() is not cable state
+    default: return false;
   }
 }
 
-// WAN address only while the uplink is really connected. A static address stays
-// on the netif when the link drops, so the address alone is not enough.
-static uint32_t wanIpIfLinked() {
-  struct netif *n = wanNetif();
-  uint32_t ip = netifIp(n);
-  if (!ip || !netif_is_link_up(n)) return 0;
-  switch (configWanIf(cfg)) {
-    case WAN_HALOW: return HLR_HALOW.status() == WL_CONNECTED ? ip : 0;
-    case WAN_WIFI: return WiFi.STA.connected() ? ip : 0;
-    case WAN_ETH: return ETH.linkUp() && s_ethWanRx ? ip : 0;   // W5100: linkUp() is not cable state
-    default: return 0;
-  }
-}
-
-bool netWanUp() { return wanIpIfLinked() != 0; }
+bool netWanUp() { return netUplinkLinked(activeWan()); }
 IPAddress netWanIp() { return IPAddress(netifIp(wanNetif())); }
 
-IPAddress netUpstreamDns(uint8_t idx) {
+// The sys.dns override, else the uplink's static servers, else what its DHCP lease gave,
+// else public resolvers. With one uplink in use the lease's servers are the ones
+// learnWanDns() kept, as before. With several, lwIP's global list belongs to the active
+// uplink, so the dns_setserver wrap records each uplink's lease instead (uplink_wrap.h).
+IPAddress netUpstreamDnsFor(int u, uint8_t idx) {
   IPAddress over = idx == 0 ? cfg.sys.dns1 : cfg.sys.dns2;
   if ((uint32_t)over) return over;
-  if (configWanIf(cfg) != WAN_NONE && !cfg.wan.dhcp) {
-    IPAddress st = idx == 0 ? cfg.wan.dns1 : cfg.wan.dns2;
-    if ((uint32_t)st) return st;
+  if (u >= 0 && u < WAN_IF_COUNT) {
+    const UlAddr &a = cfg.ul.ifs[u];
+    uint32_t st = idx == 0 ? a.dns1 : a.dns2;
+    if (!a.dhcp && st) return IPAddress(st);
   }
-  if ((uint32_t)s_wanDns[idx]) return s_wanDns[idx];
+  if (uplinksMulti()) {
+    uint32_t d;
+    if (ulDnsGet(u, idx, &d)) return IPAddress(d);
+  } else if ((uint32_t)s_wanDns[idx]) {
+    return s_wanDns[idx];
+  }
   return idx == 0 ? IPAddress(1, 1, 1, 1) : IPAddress(8, 8, 8, 8);
 }
+
+IPAddress netUpstreamDns(uint8_t idx) { return netUpstreamDnsFor(wanIdx(activeWan()), idx); }
+
+// The active uplink as the last routing pass published it, so a tcpip-side caller gets the
+// servers of the same uplink as the egress netif g_ulActive (the loop task may have moved
+// s_activeWan since)
+IPAddress netUpstreamDnsT(uint8_t idx) { return netUpstreamDnsFor(g_ulActiveIdx, idx); }
 
 bool netIsLanAddress(IPAddress addr) {
   uint32_t a = (uint32_t)addr;
@@ -216,17 +261,41 @@ bool netIsLanAddress(IPAddress addr) {
 bool netIsLanClient(IPAddress peer) {
   uint32_t p = (uint32_t)peer;
   if (!p || netIsLanAddress(peer) || netIsWanAddress(peer)) return false;
+  return netInLanSubnet(p);
+}
+
+bool netInLanSubnet(uint32_t addr) {
+  if (!addr) return false;
   for (int i = 0; i < LAN_COUNT; i++) {
     if (!lanActive(i)) continue;
     uint32_t ip = (uint32_t)lanCfg(i).ip, m = (uint32_t)lanCfg(i).mask;
-    if ((p & m) == (ip & m)) return true;
+    if ((addr & m) == (ip & m)) return true;
   }
   return false;
 }
 
+// Two subnets overlap when they agree on the bits both masks cover (one may contain the other).
+int netLanOverlap(uint32_t ip, uint32_t mask) {
+  for (int i = 0; ip && i < LAN_COUNT; i++) {
+    if (!lanActive(i)) continue;
+    uint32_t l = (uint32_t)lanCfg(i).ip, m = mask & (uint32_t)lanCfg(i).mask;
+    if ((ip & m) == (l & m)) return i;
+  }
+  return -1;
+}
+
+const char *netLanLabel(int lan) {
+  static const char *const label[LAN_COUNT] = {"Ethernet LAN", "Wi-Fi AP LAN", "HaLow LAN", "USB LAN"};
+  return lan >= 0 && lan < LAN_COUNT ? label[lan] : "";
+}
+
+// Every uplink's own address, not only the active one's: a standby uplink is outside too.
 bool netIsWanAddress(IPAddress addr) {
-  uint32_t w = netifIp(wanNetif());
-  return w && w == (uint32_t)addr;
+  uint32_t a = (uint32_t)addr;
+  if (!a) return false;
+  for (WanIf w : {WAN_ETH, WAN_WIFI, WAN_HALOW})
+    if (configIsUplink(cfg, w) && netifIp(netUplinkNetif(w)) == a) return true;
+  return false;
 }
 
 int netLanOfNetif(const struct netif *n) {
@@ -237,6 +306,12 @@ int netLanOfNetif(const struct netif *n) {
 }
 
 bool netIsWanNetif(const struct netif *n) { return n && n == wanNetif(); }
+
+bool netIsUplinkNetifT(const struct netif *n) {
+  for (int k = 0; n && k < WAN_IF_COUNT; k++)
+    if (g_ulNif[k] == n) return true;
+  return false;
+}
 
 bool netLanUp(int lan) { return lan >= 0 && lan < LAN_COUNT && netifIp(lanNetif(lan)) != 0; }
 
@@ -253,7 +328,9 @@ bool netWanMac(uint8_t mac[6]) {
   return true;
 }
 
-// DNS server handed out to DHCP clients on a LAN
+// DNS server handed out to DHCP clients on a LAN. Learned only while one uplink is in use:
+// the GOT_IP getters read lwIP's global list, which with several uplinks belongs to the
+// active uplink; there the dns_setserver wrap records each uplink's own servers instead.
 static void learnWanDns(IPAddress d0, IPAddress d1) {
   if (!(uint32_t)d0 || netIsLanAddress(d0) || netIsWanAddress(d0)) return;   // our own address leaked in
   s_wanDns[0] = d0;
@@ -268,13 +345,48 @@ static IPAddress lanDnsFor(int i) {
 // Routing: default route, NAPT, port forwards (runs in the tcpip thread)
 // ---------------------------------------------------------------------------
 
+// The pair the last pass left in lwIP's global DNS list (0 = none), to tell a foreign change
+// from our own switch to new servers.
+static uint32_t s_dnsLast[2] = {};
+// Status wan.default_if: the WanIf of the uplink whose netif holds lwIP's default route, or
+// DEFAULT_IF_OTHER for any other netif. Written by each routing pass (tcpip), one byte.
+static const uint8_t DEFAULT_IF_OTHER = WAN_IF_COUNT + 1;
+static volatile uint8_t s_defaultIf = WAN_NONE;
+// The netif the last pass left (or found) as the default route. With several uplinks, a
+// default moved away from it before the next pass is someone else's doing (default_foreign;
+// the wrap stops such calls from the tcpip thread, not from other tasks).
+static struct netif *s_defaultLast = nullptr;
+static volatile uint32_t s_routeForeign = 0;
+static int8_t s_lastActiveIdx = -1;   // g_ulActiveIdx of the last pass
+
 static void applyRoutingCb(void *) {
+  if (!g_tcpipTask) g_tcpipTask = xTaskGetCurrentTaskHandle();   // the wraps' "in tcpip" test
+  // uplink netifs and the active one, for the wraps (tcpip state)
+  for (int k = 0; k < WAN_IF_COUNT; k++) {
+    WanIf w = (WanIf)(k + 1);   // inverse of wanIdx()
+    g_ulNif[k] = configIsUplink(cfg, w) ? netUplinkNetif(w) : nullptr;
+  }
+  WanIf a = activeWan();   // the loop task may change it: read once
+  struct netif *wan = netUplinkNetif(a);
+  g_ulActive = wan;
+  g_ulActiveIdx = wanIdx(a);
+
   // 1) default route -> WAN. esp_netif re-picks the default whenever one of
   //    its interfaces changes state and it does not know about the HaLow
   //    netif, so this is re-asserted periodically.
-  struct netif *wan = wanNetif();
   uint32_t wanIp = netifIp(wan);
-  if (wan && wanIp && netif_default != wan) netif_set_default(wan);
+  if (wan && wanIp && netif_default != wan) {
+    if (g_ulMulti && s_defaultLast == wan) s_routeForeign = s_routeForeign + 1;
+    g_ulOwn = true;   // our own call passes the netif_set_default wrap
+    netif_set_default(wan);
+    g_ulOwn = false;
+  }
+  s_defaultLast = wanIp ? wan : nullptr;
+  struct netif *d = netif_default;
+  uint8_t di = d ? DEFAULT_IF_OTHER : WAN_NONE;
+  for (int k = 0; k < WAN_IF_COUNT; k++)
+    if (d && g_ulNif[k] == d) di = k + 1;   // the WanIf of wanIdx k
+  s_defaultIf = di;
 
   // 2) NAPT on each LAN that wants it
   for (int i = 0; i < LAN_COUNT; i++) {
@@ -288,27 +400,82 @@ static void applyRoutingCb(void *) {
     }
   }
 
-  // 3) the router's own resolver uses the upstream DNS
+  // 3) the router's own resolver uses the active uplink's upstream DNS (of this pass's
+  //    snapshot, as g_ulActiveIdx)
   //    (port forwards are handled by portfwd.cpp: this lwIP build has no ip_portmap)
-  uint32_t up = (uint32_t)netUpstreamDns(0);
+  uint32_t up = (uint32_t)netUpstreamDnsFor(wanIdx(a), 0);
   const ip_addr_t *cur0 = dns_getserver(0), *cur1 = dns_getserver(1);
-  uint32_t up1 = (uint32_t)netUpstreamDns(1);
-  bool same = IP_IS_V4(cur0) && ip4_addr_get_u32(ip_2_ip4(cur0)) == up && IP_IS_V4(cur1) &&
-              ip4_addr_get_u32(ip_2_ip4(cur1)) == up1;
+  uint32_t up1 = (uint32_t)netUpstreamDnsFor(wanIdx(a), 1);
+  uint32_t g0 = IP_IS_V4(cur0) ? ip4_addr_get_u32(ip_2_ip4(cur0)) : 0;
+  uint32_t g1 = IP_IS_V4(cur1) ? ip4_addr_get_u32(ip_2_ip4(cur1)) : 0;
+  bool same = IP_IS_V4(cur0) && g0 == up && IP_IS_V4(cur1) && g1 == up1;
+  // status routing.dns_global is the real list as found, before the re-assert below; with
+  // several uplinks, a change to the pair we left in place is someone else's (dns_foreign)
+  bool foreign = g_ulMulti && wanIp && !same && s_dnsLast[0] == up && s_dnsLast[1] == up1;
+  portENTER_CRITICAL(&g_ulDnsMux);
+  g_dnsGlobal[0] = g0;
+  g_dnsGlobal[1] = g1;
+  if (foreign) g_dnsForeign = g_dnsForeign + 1;
+  portEXIT_CRITICAL(&g_ulDnsMux);
   if (wanIp && !same) {
     ip_addr_t d1, d2;
     IP_ADDR4(&d1, 0, 0, 0, 0);
     ip_addr_set_ip4_u32(&d1, up);
-    ip_addr_set_ip4_u32(&d2, (uint32_t)netUpstreamDns(1));
+    ip_addr_set_ip4_u32(&d2, up1);
     IP_SET_TYPE(&d1, IPADDR_TYPE_V4);
     IP_SET_TYPE(&d2, IPADDR_TYPE_V4);
+    g_ulOwn = true;   // our own calls pass the dns_setserver wrap unrecorded
     dns_setserver(0, &d1);
     dns_setserver(1, &d2);
+    g_ulOwn = false;
     s_upstreamApplied = up;
+  }
+  s_dnsLast[0] = wanIp ? up : 0;
+  s_dnsLast[1] = wanIp ? up1 : 0;
+  g_ulDnsDirty = false;
+  // queries still waiting for an answer went out over the old uplink: drop them, clients retry
+  if (g_ulMulti && g_ulActiveIdx != s_lastActiveIdx) dnsProxyFlushT();
+  s_lastActiveIdx = g_ulActiveIdx;
+
+  // 4) several uplinks: a parked Ethernet uplink has its lwIP link held down, so no route
+  //    uses it, while the engine's probes still go out through it (raw, per netif). Decided
+  //    from the flag on every pass: esp_netif raises the link again whenever the driver
+  //    reports it, and only a netif we parked is ever raised here.
+  if (g_ulMulti) {
+    struct netif *n = netUplinkNetif(WAN_ETH);
+    if (s_ethPark && netifIp(n) && netif_is_link_up(n)) {
+      if (s_ethParkedApplied) s_ethReparks = s_ethReparks + 1;
+      netif_set_link_down(n);
+      s_ethParkedApplied = true;
+    } else if (!s_ethPark && s_ethParkedApplied) {
+      if (n) netif_set_link_up(n);
+      s_ethParkedApplied = false;
+    }
   }
 }
 
-static void scheduleRouting() { tcpip_callback(applyRoutingCb, nullptr); }
+void netApplyRoutingCbThunk(void *) { applyRoutingCb(nullptr); }
+
+// Never blocks the caller: tcpip_callback() waits forever on a full tcpip mbox (64
+// entries, shared with RX packets). Every routing pass is an idempotent re-assert, so a
+// failed post only marks the routing dirty; netLoop posts again within 1 s.
+static void scheduleRouting() {
+  if (tcpip_try_callback(applyRoutingCb, nullptr) != ERR_OK) {
+    s_routingDirty = true;
+    s_cbFail = s_cbFail + 1;
+  }
+}
+
+void netScheduleRouting() { scheduleRouting(); }
+void netCountCbFail() { s_cbFail = s_cbFail + 1; }
+
+// Several uplinks: park the Ethernet uplink (applyRoutingCb), or let it go once no reason is left.
+void netEthPark(uint8_t reason, bool on) {
+  uint8_t m = on ? (s_ethPark | reason) : (s_ethPark & ~reason);
+  if (m == s_ethPark) return;
+  s_ethPark = m;
+  scheduleRouting();
+}
 
 // ---------------------------------------------------------------------------
 // Ethernet (W5500 or W5100)
@@ -380,7 +547,7 @@ static void lanDhcpStartCb(void *arg) {
   }
   s_lanDhcpsIp[i] = ip;
   bindDhcpsPcb(n, ip);
-  clientsDhcpServerStarted();
+  clientsDhcpServerStartedT();
   logf("%s: DHCP server %s - %s%s", kLanName[i], l.dhcpStart.toString().c_str(), l.dhcpEnd.toString().c_str(),
        offerRouter ? "" : " (no gateway offered)");
 }
@@ -481,12 +648,13 @@ static void ethBegin() {
        w5100 ? " (polled; the W5100 has no link status)" : "");
   s_ethStarted = true;
   ETH.setHostname(cfg.sys.hostname);
+  const WanCfg wan = configUplinkWan(cfg, WAN_ETH);   // its own addressing as an uplink
   if (e.mode == ETH_LAN) {
     ETH.config(e.lan.ip, e.lan.ip, e.lan.mask, lanDnsFor(LAN_ETH));
     logf("eth: LAN %s/%s", e.lan.ip.toString().c_str(), e.lan.mask.toString().c_str());
-  } else if (!cfg.wan.dhcp) {
-    ETH.config(cfg.wan.ip, cfg.wan.gw, cfg.wan.mask, cfg.wan.dns1, cfg.wan.dns2);
-    logf("eth: WAN static %s gw %s", cfg.wan.ip.toString().c_str(), cfg.wan.gw.toString().c_str());
+  } else if (!wan.dhcp) {
+    ETH.config(wan.ip, wan.gw, wan.mask, wan.dns1, wan.dns2);
+    logf("eth: WAN static %s gw %s", wan.ip.toString().c_str(), wan.gw.toString().c_str());
   } else {
     logf("eth: WAN DHCP client");
   }
@@ -529,11 +697,43 @@ static void wifiApDhcpSetup() {
 }
 
 static void staConnect() {
+  if (s_staBlock) return;   // parked (netWifiBlock)
   const WifiCfg &w = cfg.wifi;
   // AP+client share one radio and the AP follows the uplink's channel; searching
   // only on the AP channel keeps the AP on-air while (re)connecting.
   int32_t ch = w.mode == WIFI_APSTA_M ? w.apChannel : 0;
   WiFi.begin(w.staSsid, w.staPass[0] ? w.staPass : nullptr, ch);
+}
+
+// Several uplinks: park the Wi-Fi client (cold standby, link test fault, subnet overlapping a
+// LAN), or reconnect it once no reason is left.
+void netWifiBlock(uint8_t reason, bool on) {
+  uint8_t was = s_staBlock, m = on ? (was | reason) : (was & ~reason);
+  if (m == was) return;
+  s_staBlock = m;
+  if (on) {
+    s_staRetryAt = 0;
+    logf("wifi: client parked (%s)", reason == BLOCK_COLD    ? "cold standby"
+                                     : reason == BLOCK_FAULT ? "test fault"
+                                                             : "subnet overlaps a LAN");
+    // not WiFi.disconnect(): it does nothing unless connected, and a connect under way must end too
+    esp_wifi_disconnect();
+  } else if (!m) {
+    logf("wifi: client unparked, connecting");
+    s_staBackoffMs = 5000;
+    staConnect();
+  }
+}
+
+uint8_t netWifiBlocked() { return s_staBlock; }
+
+String netWifiStaReason() {
+  uint8_t r = s_staLastReason;
+  if (!r) return "";
+  if (r == WIFI_REASON_NO_AP_FOUND)   // apsta searches the AP channel only (staConnect)
+    return cfg.wifi.mode == WIFI_APSTA_M ? "not found on channel " + String(cfg.wifi.apChannel) : "not found";
+  if (r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || r == WIFI_REASON_HANDSHAKE_TIMEOUT) return "wrong password";
+  return "reason " + String(r);
 }
 
 #if HLR_HALOW_MORSE
@@ -639,13 +839,19 @@ static void wifiBegin() {
     }
   }
   if (w.mode == WIFI_STA_M || w.mode == WIFI_APSTA_M) {
-    if (!cfg.wan.dhcp) WiFi.config(cfg.wan.ip, cfg.wan.gw, cfg.wan.mask, cfg.wan.dns1, cfg.wan.dns2);
+    const WanCfg wan = configUplinkWan(cfg, WAN_WIFI);
+    if (!wan.dhcp) WiFi.config(wan.ip, wan.gw, wan.mask, wan.dns1, wan.dns2);
     // Our own backoff instead of Arduino's immediate retries: in AP+client mode every
     // connect attempt scans away from the AP's channel, so a failing uplink retried
     // every few seconds makes the AP unusable for its clients.
     WiFi.setAutoReconnect(false);
-    staConnect();
-    logf("wifi: connecting to '%s' (%s)", w.staSsid, cfg.wan.dhcp ? "DHCP" : "static");
+    if (g_ulRecord && !uplinksWifiWantedAtBoot()) {   // a cold standby behind another uplink
+      s_staBlock = s_staBlock | BLOCK_COLD;
+      logf("wifi: cold standby, client connects only when needed");
+    } else {
+      staConnect();
+      logf("wifi: connecting to '%s' (%s)", w.staSsid, wan.dhcp ? "DHCP" : "static");
+    }
   }
 }
 
@@ -674,20 +880,21 @@ static void halowBegin() {
 #endif
 
   // validation allows only "off" and "sta" on Morse builds
+  const WanCfg wan = configUplinkWan(cfg, WAN_HALOW);
   HalowMorseParams p{};
   strlcpy(p.region, h.region, sizeof(p.region));
   strlcpy(p.ssid, h.ssid, sizeof(p.ssid));
   strlcpy(p.pass, h.pass, sizeof(p.pass));
-  p.dhcp = cfg.wan.dhcp;
-  p.ip = cfg.wan.ip;
-  p.mask = cfg.wan.mask;
-  p.gw = cfg.wan.gw;
-  p.dns1 = cfg.wan.dns1;
-  p.dns2 = cfg.wan.dns2;
+  p.dhcp = wan.dhcp;
+  p.ip = wan.ip;
+  p.mask = wan.mask;
+  p.gw = wan.gw;
+  p.dns1 = wan.dns1;
+  p.dns2 = wan.dns2;
   p.txPowerDbm = h.txPowerDbm;
   HalowM.beginSta(p, halowEvent, 10000);   // <= 10 s, then setup() continues regardless
   memset(p.pass, 0, sizeof(p.pass));
-  logf("halow: STA '%s' region %s (%s), Morse backend %s", h.ssid, h.region, cfg.wan.dhcp ? "DHCP" : "static",
+  logf("halow: STA '%s' region %s (%s), Morse backend %s", h.ssid, h.region, wan.dhcp ? "DHCP" : "static",
        HalowM.stateName());
   // s_halowStarted is set by netLoop() once the backend is running
 }
@@ -698,9 +905,40 @@ static void halowLeaseCb(IPAddress ip, const uint8_t mac[6]) {
 
 static void halowEvent(HaLowEvent_t ev) {
   logf("halow: %s", HaLow.eventName(ev));
-  if (ev == ARDUINO_HALOW_EVENT_GOT_IP && configWanIf(cfg) == WAN_HALOW) {
+  // HaLow as a configured uplink, not only as the primary: it is the uplink in use when the
+  // primary's interface did not start
+  if (ev == ARDUINO_HALOW_EVENT_GOT_IP && configIsUplink(cfg, WAN_HALOW) && !uplinksMulti()) {
     learnWanDns(HaLow.dnsIP(0), HaLow.dnsIP(1));
   }
+  scheduleRouting();   // as the Morse backend does: route / DNS follow the link at once
+  uplinksKick();
+}
+
+// STA association through halow_sta.cpp instead of HaLow.begin(); the library's status and
+// events are driven from here so HaLow.status(), its onEvent callbacks and netmgr see the same
+// connected STA as with begin(). Runs on the Morse driver thread: must not block (mmwlan.h),
+// unlike begin()'s own callback, which waits forever for room in the event queue.
+static volatile uint32_t s_hevDropped = 0;
+static void heltecStaSink(enum mmwlan_sta_state st) {
+  int32_t ev = st == MMWLAN_STA_CONNECTED    ? HALOW_EVENT_STA_CONNECTED
+               : st == MMWLAN_STA_CONNECTING ? HALOW_EVENT_STA_CONNECTING
+                                             : HALOW_EVENT_STA_DISCONNECTED;
+  if (esp_event_post(HALOW_EVENTS, ev, nullptr, 0, 0) == ESP_OK) return;
+  // queue full: no direct status write here, the events still queued would overwrite it;
+  // netLoop posts a reconcile behind them (halowReconcile)
+  s_hevDropped = s_hevDropped + 1;
+}
+
+// After dropped STA events: runs on the event task behind the events queued before it, so
+// the driver's real state wins. Link up (mmipal) is what the library's GOT_IP reports;
+// HaLow.localIP() cannot be used, it reads 0 unless the status already is WL_CONNECTED.
+ESP_EVENT_DEFINE_BASE(HLR_STA_EVENTS);
+static void halowReconcile(void *, esp_event_base_t, int32_t, void *) {
+  wl_status_t w = halowStaState() != MMWLAN_STA_CONNECTED   ? WL_DISCONNECTED
+                  : mmipal_get_link_state() == MMIPAL_LINK_UP ? WL_CONNECTED
+                                                             : WL_IDLE_STATUS;
+  HalowSTAClass::_setStatus(w);
+  scheduleRouting();
 }
 
 static void halowBegin() {
@@ -716,12 +954,13 @@ static void halowBegin() {
   HaLow.onEvent(halowEvent);
   const char *pass = h.pass[0] ? h.pass : nullptr;
   bool isLan = h.mode == HALOW_AP || h.mode == HALOW_MESH_GW;
+  const WanCfg wan = configUplinkWan(cfg, WAN_HALOW);   // STA / mesh point: its own addressing
 
   if (isLan) {
     IPAddress dns = lanDnsFor(LAN_HALOW);
     HaLow.config(h.lan.ip, h.lan.ip, h.lan.mask, dns, netUpstreamDns(1));
-  } else if (!cfg.wan.dhcp) {
-    HaLow.config(cfg.wan.ip, cfg.wan.gw, cfg.wan.mask, cfg.wan.dns1, cfg.wan.dns2);
+  } else if (!wan.dhcp) {
+    HaLow.config(wan.ip, wan.gw, wan.mask, wan.dns1, wan.dns2);
   }
   if (h.mode == HALOW_AP) {
     if (h.beaconTU) HaLow.setBeaconIntervalTUs(h.beaconTU);
@@ -744,12 +983,21 @@ static void halowBegin() {
       ok = HaLow.AP(h.ssid, pass, h.channel, h.bwMhz, h.maxStas);
       logf("halow: AP '%s' region %s ch %u bw %u MHz -> %s", h.ssid, h.region, h.channel, h.bwMhz, ok ? "ok" : "FAILED");
       break;
-    case HALOW_STA:
-      // begin() copies the passphrase with strncpy: pass "" (never NULL) for open networks
-      HaLow.begin(h.ssid, h.pass, h.pass[0] ? MMWLAN_SAE : MMWLAN_OPEN, h.region);
-      ok = true;
-      logf("halow: STA connecting to '%s' region %s (%s)", h.ssid, h.region, cfg.wan.dhcp ? "DHCP" : "static");
+    case HALOW_STA: {
+      // What HaLow.begin() sets for the rest of the library: the VIF (macAddress) and the
+      // status, whose event group is created here, before the driver thread can race its
+      // lazy creation. WL_STOPPED until the first event, as after begin().
+      halow_mode = MMWLAN_VIF_STA;
+      HalowSTAClass::_setStatus(WL_STOPPED);
+      if (esp_event_handler_register(HLR_STA_EVENTS, 0, halowReconcile, nullptr) != ESP_OK)
+        logf("halow: STA reconcile handler not registered");
+      halowStaSetChannelList(mmwlan_lookup_regulatory_domain(get_regulatory_db(), h.region));
+      enum mmwlan_status st = halowStaStart(h.ssid, h.pass, nullptr, heltecStaSink);
+      ok = true;   // a failed enable is retried by halowStaService()
+      logf("halow: STA connecting to '%s' region %s (%s), scan back-off <= %u s%s", h.ssid, h.region,
+           wan.dhcp ? "DHCP" : "static", (unsigned)HLR_HALOW_SCAN_LIMIT_S, st == MMWLAN_SUCCESS ? "" : ", enable FAILED");
       break;
+    }
     case HALOW_MESH_GW:
     case HALOW_MESH_POINT: {
       uint8_t peers[4][MMWLAN_MAC_ADDR_LEN];
@@ -786,16 +1034,16 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
       break;
     case ARDUINO_EVENT_ETH_GOT_IP:
       logf("eth: got IP %s gw %s", ETH.localIP().toString().c_str(), ETH.gatewayIP().toString().c_str());
-      if (cfg.eth.mode == ETH_WAN) learnWanDns(ETH.dnsIP(0), ETH.dnsIP(1));
+      if (cfg.eth.mode == ETH_WAN && !uplinksMulti()) learnWanDns(ETH.dnsIP(0), ETH.dnsIP(1));
       tcpip_callback(lanDhcpStartCb, (void *)(uintptr_t)LAN_ETH);
       break;
     case ARDUINO_EVENT_ETH_LOST_IP: logf("eth: lost IP"); break;
     case ARDUINO_EVENT_WIFI_STA_CONNECTED: logf("wifi: connected to '%s'", cfg.wifi.staSsid); break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
       uint8_t r = info.wifi_sta_disconnected.reason;
-      if (r != s_staLastReason) logf("wifi: disconnected (reason %u), retrying with backoff", r);
+      if (r != s_staLastReason) logf("wifi: disconnected (reason %u)%s", r, s_staBlock ? "" : ", retrying with backoff");
       s_staLastReason = r;
-      if (cfg.wifi.mode == WIFI_STA_M || cfg.wifi.mode == WIFI_APSTA_M) {
+      if (!s_staBlock && (cfg.wifi.mode == WIFI_STA_M || cfg.wifi.mode == WIFI_APSTA_M)) {
         s_staRetryAt = millis() + s_staBackoffMs;
         if (!s_staRetryAt) s_staRetryAt = 1;
         s_staBackoffMs = min(s_staBackoffMs * 2, (uint32_t)300000);
@@ -807,7 +1055,7 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
       s_staRetryAt = 0;
       s_staLastReason = 0;
       logf("wifi: got IP %s gw %s", WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str());
-      learnWanDns(WiFi.dnsIP(0), WiFi.dnsIP(1));
+      if (!uplinksMulti()) learnWanDns(WiFi.dnsIP(0), WiFi.dnsIP(1));
       break;
     case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
       logf("wifi: AP client %s joined", macStr(info.wifi_ap_staconnected.mac).c_str());
@@ -821,16 +1069,60 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
     default: break;
   }
   scheduleRouting();
+  uplinksKick();
 }
 
 // ---------------------------------------------------------------------------
-// HaLow link-health watchdog (HaLow client / mesh point as WAN)
+// Restart record: why the firmware restarted itself (status sys.last_restart).
+// esp_reset_reason() only says "software"; this tells a watchdog restart from a
+// config apply or a user reboot, which the tests (and users) need to see.
+// ---------------------------------------------------------------------------
+
+#define RST_MAGIC 0x48525354u   // "HRST"
+RTC_NOINIT_ATTR static uint32_t s_rstMagic;
+RTC_NOINIT_ATTR static uint32_t s_rstCause;
+RTC_NOINIT_ATTR static uint32_t s_rstUptime;
+static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota"};
+static uint8_t s_lastRstCause = RST_NONE;   // the record this boot started from (RST_NONE = none)
+static uint32_t s_lastRstUptime = 0;
+
+// Valid only right after our own restart: RTC RAM is random after power-on, and a
+// record left by a restart that never happened (a panic during the delay) is stale.
+static void restartRecordTake() {
+  if (esp_reset_reason() == ESP_RST_SW && s_rstMagic == RST_MAGIC && s_rstCause > RST_NONE && s_rstCause < RST_COUNT) {
+    s_lastRstCause = (uint8_t)s_rstCause;
+    s_lastRstUptime = s_rstUptime;
+  }
+  s_rstMagic = 0;
+}
+
+void netRestart(uint8_t cause) {
+  s_rstMagic = RST_MAGIC;
+  s_rstCause = cause;
+  s_rstUptime = millis() / 1000;
+  delay(200);   // let the last log line / serial reply / HTTP response out
+  ESP.restart();
+}
+
+// ---------------------------------------------------------------------------
+// HaLow link-health watchdog (HaLow client / mesh point as an uplink)
 //
 // Seen on hardware: after the AP restarts, the station sometimes re-associates
 // into a state where it reports "connected" and keeps its IP, but no data passes
-// in either direction until the station side is restarted. While HaLow is the
-// uplink and claims to be connected, ping the gateway every 10 s; after 4
+// in either direction until the station side is restarted. While HaLow is an
+// uplink and claims to be connected, ping its gateway every 10 s; after 4
 // consecutive failures (~40 s) restart, which reliably clears the condition.
+// HaLow STA first re-associates once (cheaper, keeps the other interfaces up) and
+// restarts only if the gateway still does not answer ~40 s after that, or the link is
+// not back (WL_CONNECTED) within 60 s of the re-association; a mesh point
+// (also a HaLow uplink, but no STA association to redo) restarts straight away.
+//
+// With several uplinks the uplink engine probes HaLow anyway, so its replies replace the
+// ping: a check passes when the gateway, or with the internet probe on an internet host,
+// answered over HaLow within the last probe round. A restart then also weighs the other
+// uplinks (halowWdEscalate): while another one is healthy, the unit restarts only for a
+// HaLow that is the uplink it should be using, and only once HaLow has been stuck for
+// 10 min; a stuck backup HaLow never restarts the unit and is re-associated every 10 min.
 // ---------------------------------------------------------------------------
 
 // Consecutive watchdog restarts, kept across restarts in RTC memory, so a
@@ -845,45 +1137,213 @@ static bool s_wdGaveUp = false;
 
 static esp_ping_handle_t s_gwPing = nullptr;
 static volatile bool s_gwPingOk = false, s_gwPingDone = false;
+// several uplinks: the next check takes the engine's replies over HaLow as its result, where
+// a ping would have been started (so one result per 10 s, the first 10 s after the link is up)
+static bool s_gwProbeDue = false;
 static uint8_t s_gwFails = 0;
+// Re-associate once before restarting. Cleared only when the gateway answers (or, with several
+// uplinks, at most every 10 min: for a stuck backup HaLow, halowWdEscalate, and for one back from
+// losing the BASE by itself, halowLinkCheck): the link drops while re-associating, and that path
+// wipes s_gwFails (see halowLinkCheck).
+static bool s_wdReassocTried = false;
+// set while a watchdog re-association is pending: on Morse it runs in the halow task, and a
+// failed enable there only retries every 10 s, so the link check decides here
+static uint32_t s_wdReassocAt = 0;
+static const uint32_t WD_REASSOC_MS = 60000;
+// status halow.wd: re-associations started since boot, and since when (millis(), 0 = not)
+// the gateway has not answered. The episode survives the link drops in between: only an
+// answer ends it. But a disassociated HaLow is not stuck: while it is away (not watched, and
+// no watchdog re-association pending, which is the watchdog's own drop) the episode's clock
+// stands still, from s_halowAwaySince (0 = not away) until it is watched again.
+static uint32_t s_wdReassocs = 0;
+static uint32_t s_halowStuckSince = 0;
+static uint32_t s_halowAwaySince = 0;
+
+// ms HaLow has been stuck in this episode, without the time it was away
+static uint32_t halowStuckMs() {
+  return s_halowStuckSince ? (s_halowAwaySince ? s_halowAwaySince : millis()) - s_halowStuckSince : 0;
+}
+// Several uplinks with another one healthy (halowWdEscalate): HaLow stuck this long restarts
+// the unit if HaLow is the uplink to use; a backup HaLow is re-associated this often instead.
+static const uint32_t WD_STUCK_RESTART_MS = 600000;
+static uint32_t s_halowLastReassoc = 0;   // millis() of the last re-association attempt
+static uint8_t s_wdEscLogged = 0;         // the escalation line logged this episode: 1 restart planned, 2 backup
+
+// the capped restart (WD_MAX_RESTARTS across restarts, then stand down)
+static void halowWdRestart(const char *why) {
+  if (s_wdMagic != WD_MAGIC) { s_wdMagic = WD_MAGIC; s_wdRestarts = 0; }   // power-on: RTC RAM is random
+  if (s_wdRestarts < WD_MAX_RESTARTS) {
+    s_wdRestarts++;
+    logf("halow: %s; restarting to recover the link (%u/%u)", why, (unsigned)s_wdRestarts, (unsigned)WD_MAX_RESTARTS);
+    netRestart(RST_HALOW_WD);
+  } else if (!s_wdGaveUp) {
+    s_wdGaveUp = true;
+    logf("halow: gateway still unreachable after %u restarts; link watchdog paused (check the WAN gateway setting)",
+         (unsigned)WD_MAX_RESTARTS);
+  }
+}
+
+// owner of the STA calls: the loop task on Heltec, the halow task (queued) on Morse
+static bool halowReassociate() {
+#if HLR_HALOW_MORSE
+  return HalowM.reassociate();
+#else
+  return halowStaReassociate("watchdog") == MMWLAN_SUCCESS;
+#endif
+}
+
+#if !HLR_HALOW_MORSE
+// Several uplinks, a link test fault on the HaLow STA (loop task, its owner here): the station
+// is off until released. A watchdog re-association still pending is moot meanwhile.
+void netHalowHold(bool hold) {
+  if (!s_halowStarted || cfg.halow.mode != HALOW_STA) return;
+  if (hold) {
+    s_wdReassocAt = 0;
+    s_gwFails = 0;
+  }
+  halowStaHold(hold);
+}
+#endif
 
 static void gwPingOk(esp_ping_handle_t, void *) { s_gwPingOk = true; }
 static void gwPingEnd(esp_ping_handle_t, void *) { s_gwPingDone = true; }
 
+// HaLow is checked whenever it is an uplink and associated, active or not: a stuck standby
+// would otherwise only be found when it is needed (a link test fault takes it off the air)
+static bool halowWatching() {
+  return configIsUplink(cfg, WAN_HALOW) && s_halowStarted && HLR_HALOW.status() == WL_CONNECTED &&
+         uplinksFaultOf(WAN_HALOW) != ULF_LINK;
+}
+
+// What a stuck HaLow leads to once re-associating has not helped (or cannot be done): the
+// capped restart, unless several uplinks are in use and another one is healthy. Then a
+// disassociated HaLow is not stuck (its station keeps reconnecting by itself); a stuck one
+// that is the uplink to use restarts the unit after 10 min of being stuck, still capped; a
+// stuck backup never does, and is re-associated every 10 min instead.
+static void halowWdEscalate(const char *why) {
+  WanIf backup = uplinksMulti() ? uplinksOtherHealthy(WAN_HALOW) : WAN_NONE;
+  if (backup == WAN_NONE) {
+    halowWdRestart(why);
+    return;
+  }
+  if (!halowWatching()) return;
+  uint32_t now = millis(), stuck = halowStuckMs();
+  if (uplinksHalowIsTop()) {
+    if (stuck >= WD_STUCK_RESTART_MS) {
+      halowWdRestart(why);
+    } else if (s_wdEscLogged != 1) {
+      s_wdEscLogged = 1;
+      logf("halow: %s; %s carries the traffic, restart in %u s unless HaLow recovers", why, wanIfName(backup),
+           (unsigned)((WD_STUCK_RESTART_MS - stuck + 999) / 1000));
+    }
+    return;
+  }
+  if (s_wdEscLogged != 2) {
+    s_wdEscLogged = 2;
+    logf("halow: %s; HaLow is a backup uplink, not restarting", why);
+  }
+  if (now - s_halowLastReassoc >= WD_STUCK_RESTART_MS) s_wdReassocTried = false;   // the next failed check re-associates
+}
+
+// One check while HaLow is watched: ok = its gateway answered the ping (several uplinks:
+// uplinksHalowDataOk). True when it started a re-association: the link is going down, so
+// no new check this tick.
+static bool halowGwResult(bool ok) {
+  if (s_wdMagic != WD_MAGIC) { s_wdMagic = WD_MAGIC; s_wdRestarts = 0; }   // power-on: RTC RAM is random
+  if (ok) {
+    if (s_gwFails >= 2) logf("halow: gateway reachable again");
+    s_gwFails = 0;
+    s_wdRestarts = 0;
+    s_wdGaveUp = false;
+    s_wdReassocTried = false;
+    s_wdReassocAt = 0;
+    s_halowStuckSince = 0;
+    s_halowAwaySince = 0;
+    s_wdEscLogged = 0;
+    return false;
+  }
+  if (!s_halowStuckSince) {
+    uint32_t t = millis();
+    s_halowStuckSince = t ? t : 1;
+  }
+  if (++s_gwFails >= 4) {
+    const char *why = "associated but the gateway has not answered for ~40 s";
+    if (cfg.halow.mode == HALOW_STA && !s_wdReassocTried) {
+      s_wdReassocTried = true;
+      s_gwFails = 0;
+      logf("halow: %s", why);   // halow_sta.cpp logs the re-association itself
+      bool started = halowReassociate();
+      uint32_t t = millis();
+      s_halowLastReassoc = t ? t : 1;
+      if (started) {
+        s_wdReassocAt = s_halowLastReassoc;
+        s_wdReassocs++;
+        return true;
+      }
+      why = "re-association could not be started";
+    }
+    halowWdEscalate(why);
+  } else if (s_gwFails == 2) {
+    logf("halow: gateway not answering (link check %u/4)", s_gwFails);
+  }
+  return false;
+}
+
 static void halowLinkCheck() {
-  bool watching = configWanIf(cfg) == WAN_HALOW && s_halowStarted && HLR_HALOW.status() == WL_CONNECTED;
+#if HLR_HALOW_MORSE
+  // the queued re-association could not enable the station: restart now, as on Heltec
+  if (HalowM.takeReassocFailed() && s_wdReassocAt) {
+    s_wdReassocAt = 0;
+    halowWdEscalate("re-association could not be started");
+  }
+#endif
+  bool watching = halowWatching();
+  uint32_t now = millis();
+  if (!watching) {
+    if (s_halowStuckSince && !s_wdReassocAt && !s_halowAwaySince) s_halowAwaySince = now ? now : 1;
+  } else if (s_halowAwaySince) {   // back: the time away was not stuck time
+    s_halowStuckSince += now - s_halowAwaySince;
+    if (!s_halowStuckSince) s_halowStuckSince = 1;
+    s_halowAwaySince = 0;
+    // Several uplinks: the station lost the BASE by itself, so a new association that is still
+    // stuck re-associates first again (at most every 10 min, as a stuck backup HaLow does).
+    // With one uplink the restart follows at once, as before. Stations only: a mesh point
+    // never re-associates (s_halowLastReassoc stays 0), so this would log the escalation line
+    // again on every re-join instead of once per episode.
+    if (uplinksMulti() && cfg.halow.mode == HALOW_STA && now - s_halowLastReassoc >= WD_STUCK_RESTART_MS) {
+      s_wdReassocTried = false;
+      s_wdEscLogged = 0;
+    }
+  }
   if (s_gwPing) {
     if (!s_gwPingDone) return;              // previous probe still running
     esp_ping_delete_session(s_gwPing);
     s_gwPing = nullptr;
-    if (watching) {
-      if (s_wdMagic != WD_MAGIC) { s_wdMagic = WD_MAGIC; s_wdRestarts = 0; }   // power-on: RTC RAM is random
-      if (s_gwPingOk) {
-        if (s_gwFails >= 2) logf("halow: gateway reachable again");
-        s_gwFails = 0;
-        s_wdRestarts = 0;
-        s_wdGaveUp = false;
-      } else if (++s_gwFails >= 4) {
-        if (s_wdRestarts < WD_MAX_RESTARTS) {
-          s_wdRestarts++;
-          logf("halow: associated but the gateway has not answered for ~40 s; restarting to recover the link (%u/%u)",
-               (unsigned)s_wdRestarts, (unsigned)WD_MAX_RESTARTS);
-          delay(200);
-          ESP.restart();
-        } else if (!s_wdGaveUp) {
-          s_wdGaveUp = true;
-          logf("halow: gateway still unreachable after %u restarts; link watchdog paused (check the WAN gateway setting)",
-               (unsigned)WD_MAX_RESTARTS);
-        }
-      } else if (s_gwFails == 2) {
-        logf("halow: gateway not answering (link check %u/4)", s_gwFails);
-      }
-    }
+    if (watching && halowGwResult(s_gwPingOk)) return;   // re-associating: no probe this tick
+  } else if (s_gwProbeDue) {
+    s_gwProbeDue = false;
+    if (watching && halowGwResult(uplinksHalowDataOk())) return;
   }
-  if (!watching) { s_gwFails = 0; return; }
-  struct netif *w = wanNetif();
+  if (!watching) {
+    s_gwFails = 0;   // s_wdReassocTried stays set on purpose
+    // the re-association has not brought the link back (enable keeps failing, or associated
+    // but never up): restart, still capped (a healthy backup uplink: no restart, see
+    // halowWdEscalate); not kept in RTC RAM, so a BASE that is really gone costs at most
+    // this one restart, not a boot loop
+    if (s_wdReassocAt && configIsUplink(cfg, WAN_HALOW) && (int32_t)(now - s_wdReassocAt) >= (int32_t)WD_REASSOC_MS) {
+      s_wdReassocAt = 0;
+      halowWdEscalate("re-association did not bring the link back within 60 s");
+    }
+    return;
+  }
+  s_wdReassocAt = 0;   // associated again: the gateway probe takes over
+  struct netif *w = netUplinkNetif(WAN_HALOW);
   uint32_t gw = w ? ip4_addr_get_u32(netif_ip4_gw(w)) : 0;
   if (!gw) return;
+  if (uplinksMulti()) {   // the uplink engine probes HaLow anyway: no ping session of our own
+    s_gwProbeDue = true;
+    return;
+  }
   esp_ping_config_t pc = ESP_PING_DEFAULT_CONFIG();
   pc.count = 3;
   pc.interval_ms = 300;
@@ -898,11 +1358,75 @@ static void halowLinkCheck() {
   else s_gwPing = nullptr;
 }
 
-// W5100 as WAN: the chip has no link-status register, so ETH.linkUp() only means
+// Status halow.wd.reboot_in_s: seconds until the restart halowWdEscalate holds back for a
+// stuck HaLow that is the uplink to use while a backup carries the traffic (0 = at its next
+// failed check), -1 while no such restart is ahead. With one uplink in use the restart follows
+// the failed re-association directly, with no countdown.
+static int32_t halowWdRebootIn() {
+  if (!uplinksMulti() || !s_halowStuckSince || (s_wdMagic == WD_MAGIC && s_wdRestarts >= WD_MAX_RESTARTS) ||
+      !halowWatching() || uplinksOtherHealthy(WAN_HALOW) == WAN_NONE || !uplinksHalowIsTop())
+    return -1;
+  // The restart comes with an escalation once HaLow has been stuck for 10 min: at the 4th
+  // failed check in a row (one every 10 s) of one association, after a station's
+  // re-association if that is still due (the next tick sees the re-join, then 4 checks
+  // again). A link that drops and re-joins faster starts over each time. So: the later of
+  // the 10 min mark and the checks still needed, the earliest the restart can come, and 0
+  // only when the next failed check restarts.
+  uint32_t stuck = halowStuckMs();
+  uint32_t clock = stuck < WD_STUCK_RESTART_MS ? (WD_STUCK_RESTART_MS - stuck + 999) / 1000 : 0;
+  bool reassocDue = cfg.halow.mode == HALOW_STA && !s_wdReassocTried;
+  uint32_t left = 4 - (s_gwFails < 4 ? s_gwFails : 4);   // failed checks still needed
+  uint32_t checks = reassocDue ? left * 10 + 10 + 40 : (left <= 1 ? 0 : left * 10);
+  return (int32_t)(clock > checks ? clock : checks);
+}
+
+// tcpip thread. Every BASE answers on the same gateway IP with its own MAC: drop the
+// old entries now instead of waiting out ARP_MAXAGE (300 s).
+static void halowArpFlushCb(void *) {
+  struct netif *n = s_halowStarted ? HLR_HALOW.netif() : nullptr;   // the HaLow netif is never freed
+  if (n) etharp_cleanup_netif(n);
+}
+
+// Posted without blocking the loop task on a full tcpip mbox: while it cannot be posted,
+// netLoop tries again every 1 s (counted in routing.cb_fail, as a routing pass is).
+static bool s_arpFlushPending = false;
+static void halowArpFlushPost() {
+  s_arpFlushPending = tcpip_try_callback(halowArpFlushCb, nullptr) != ERR_OK;
+  if (s_arpFlushPending) s_cbFail = s_cbFail + 1;
+}
+
+// The HaLow STA associated again: to another BASE, or to the same one after a drop or a
+// re-association. Forget what was learned through the old association.
+static void halowAssocCheck() {
+  HalowStaChange c;
+  if (!halowStaTakeChange(c)) return;
+  if (cfg.halow.mode != HALOW_STA) return;   // (a HaLow STA is always an uplink)
+  char ch[16] = "";
+  if (c.chan) snprintf(ch, sizeof(ch), " ch %u", (unsigned)c.chan);
+  if (c.moved)
+    logf("halow: now on %s%s (was %s); refreshing ARP, DNS and the client list", macStr(c.bssid).c_str(), ch,
+         macStr(c.was).c_str());
+  else
+    logf("halow: re-associated to %s%s; refreshing ARP, DNS and the client list", macStr(c.bssid).c_str(), ch);
+  halowArpFlushPost();
+  // the DNS answers and the client list came through the active uplink: a standby HaLow
+  // re-associating leaves them valid
+  if (!uplinksMulti() || activeWan() == WAN_HALOW) {
+    dnsProxyFlush();
+    clientsUplinkChanged();
+  }
+  scheduleRouting();
+}
+
+// W5100 as an uplink: the chip has no link-status register, so ETH.linkUp() only means
 // "the chip answers on SPI" and an unplugged cable would look like a live uplink.
 // Count the uplink as up only while frames arrive. After 10 s of silence, ping the
 // gateway so its ARP / ICMP replies show up as traffic; after 30 s without any
-// frame netWanUp() goes false, which the status page and the WAN watchdog see.
+// frame the uplink is no longer linked (netUplinkLinked), which the status page and
+// the WAN watchdog see.
+// With several uplinks the engine's probes go out through it every wan.probe_s anyway, so
+// there is no ping; and a W5100 without frames is also parked: its lwIP link is held down
+// (applyRoutingCb) so no route uses it, while the probes still go out and bring it back.
 static const uint32_t ETH_WAN_PING_AFTER_MS = 10000, ETH_WAN_DEAD_AFTER_MS = 30000;
 static esp_ping_handle_t s_ethPing = nullptr;
 static volatile bool s_ethPingDone = false;
@@ -915,7 +1439,7 @@ static void ethW5100WanCheck(uint32_t now) {
     esp_ping_delete_session(s_ethPing);
     s_ethPing = nullptr;
   }
-  if (!s_ethStarted || s_ethChip != ETH_CHIP_W5100 || configWanIf(cfg) != WAN_ETH) {
+  if (!s_ethStarted || s_ethChip != ETH_CHIP_W5100 || cfg.eth.mode != ETH_WAN) {
     s_ethWanRx = true;
     s_ethRxAt = 0;
     return;
@@ -930,11 +1454,17 @@ static void ethW5100WanCheck(uint32_t now) {
   bool rx = quiet < ETH_WAN_DEAD_AFTER_MS;
   if (rx != s_ethWanRx) {
     s_ethWanRx = rx;
-    logf(rx ? "eth: WAN frames arriving again"
-            : "eth: no frames from the WAN for 30 s (cable or upstream down?); WAN counted as down");
+    if (uplinksMulti()) {
+      logf(rx ? "eth: uplink frames arriving again"
+              : "eth: no frames from the uplink for 30 s (cable or upstream down?); counted as down and parked");
+      netEthPark(PARK_DEAD, !rx);
+    } else {
+      logf(rx ? "eth: WAN frames arriving again"
+              : "eth: no frames from the WAN for 30 s (cable or upstream down?); WAN counted as down");
+    }
   }
-  if (quiet < ETH_WAN_PING_AFTER_MS || s_ethPing) return;
-  struct netif *w = wanNetif();
+  if (uplinksMulti() || quiet < ETH_WAN_PING_AFTER_MS || s_ethPing) return;
+  struct netif *w = netUplinkNetif(WAN_ETH);
   uint32_t gw = w ? ip4_addr_get_u32(netif_ip4_gw(w)) : 0;
   if (!gw) return;
   esp_ping_config_t pc = ESP_PING_DEFAULT_CONFIG();
@@ -955,10 +1485,22 @@ static void ethW5100WanCheck(uint32_t now) {
 // ---------------------------------------------------------------------------
 
 void netBegin() {
+  restartRecordTake();
   memset(s_leases, 0, sizeof(s_leases));
   Network.onEvent(onNetEvent);
-  logf("net: WAN=%s eth=%s wifi=%s halow=%s usb=%s", wanName(), ethModeName(cfg.eth.mode), wifiModeName(cfg.wifi.mode),
-       halowModeName(cfg.halow.mode), usbModeName(cfg.usb.mode));
+  uplinksInit();
+  s_activeWan = configWanIf(cfg);   // until uplinksDecide() knows which interfaces started
+  {
+    WanIf ul[WAN_IF_COUNT];
+    int n = configUplinks(cfg, ul);
+    char order[20] = "";   // "eth>halow>wifi" at most
+    for (int i = 0; i < n; i++) {
+      if (i) strlcat(order, ">", sizeof(order));
+      strlcat(order, wanIfName(ul[i]), sizeof(order));
+    }
+    logf("net: uplinks=%s eth=%s wifi=%s halow=%s usb=%s", n ? order : "none", ethModeName(cfg.eth.mode),
+         wifiModeName(cfg.wifi.mode), halowModeName(cfg.halow.mode), usbModeName(cfg.usb.mode));
+  }
   // HaLow first: it needs the most contiguous internal RAM for its buffers.
   // USB last: it takes the USB port over from USB-Serial/JTAG (console moves).
 #if HLR_HALOW_MORSE
@@ -968,6 +1510,7 @@ void netBegin() {
   if (!Network.begin()) logf("net: esp_netif init FAILED");
   entropyBegin();   // before the HaLow driver seeds its DRBG (see entropyBegin)
 #endif
+  ulWrapBegin();   // the wrap self-test (posted once the tcpip thread exists)
   HEAPWATCH("netBegin start");
   halowBegin();
   HEAPWATCH("after halowBegin");
@@ -975,8 +1518,11 @@ void netBegin() {
   HEAPWATCH("after wifiBegin");
   ethBegin();
   HEAPWATCH("after ethBegin");
+  uplinksDecide();   // all three interfaces started (or failed to): the active uplink
+  if (!uplinksMulti()) logf("net: WAN=%s", wanIfName(activeWan()));
   usbnetBegin();
   HEAPWATCH("after usbnetBegin");
+  uplinksBegin();   // several uplinks: the probe socket
   scheduleRouting();
 }
 
@@ -989,8 +1535,17 @@ void netUsbLinkChanged(bool up) {
 void netLoop() {
   static uint32_t lastTick = 0;
   uint32_t now = millis();
+  uplinksLoop(now);   // several uplinks: every pass, so a link event is acted on at once
   if (now - lastTick < 1000) return;
   lastTick = now;
+  // a routing post failed (tcpip mbox full), or the dns_setserver wrap's or the HaLow
+  // ARP flush could not be posted: try again
+  if (s_routingDirty || g_ulDnsDirty) {
+    s_routingDirty = false;
+    scheduleRouting();
+  }
+  if (s_arpFlushPending) halowArpFlushPost();
+  ulWrapLoop();
   HEAPWATCH("loop");
 #ifdef HLR_HEAPWATCH
   {
@@ -1007,6 +1562,9 @@ void netLoop() {
     s_staRetryAt = 0;
     if (!WiFi.STA.connected()) staConnect();
   }
+  // a parked client that connected anyway: Arduino retries once on its own after the first
+  // failed connect, and a connect may have been under way
+  if (s_staBlock && WiFi.STA.connected()) esp_wifi_disconnect();
 
 #if HLR_HALOW_MORSE
   // Morse backend: HaLow counts as started once its bring-up task finished
@@ -1054,6 +1612,22 @@ void netLoop() {
     }
   }
 
+#if !HLR_HALOW_MORSE
+  // HaLow STA through halow_sta.cpp: the loop task owns its driver calls on this backend
+  // (on Morse the halow task runs this)
+  if (s_halowStarted && halowStaRunning()) halowStaService();
+  // dropped STA events: re-read the state behind the queued ones; if this post fails
+  // too, the next pass tries again (unsigned difference survives the counter wrapping)
+  static uint32_t hevDropped = 0;
+  uint32_t dropped = s_hevDropped;
+  if (dropped != hevDropped && esp_event_post(HLR_STA_EVENTS, 0, nullptr, 0, pdMS_TO_TICKS(100)) == ESP_OK) {
+    logf("halow: event queue full, %u STA event(s) dropped; status re-read from the driver",
+         (unsigned)(dropped - hevDropped));
+    hevDropped = dropped;
+  }
+#endif
+  halowAssocCheck();   // ARP / DNS / client list after a new association
+
   // HaLow uplink health (every 10 s)
   static uint8_t linkTick = 0;
   if (++linkTick >= 10) { linkTick = 0; halowLinkCheck(); }
@@ -1073,9 +1647,9 @@ void netLoop() {
     } else {
       if (!s_wanLostSince) s_wanLostSince = now ? now : 1;
       if (cfg.sys.wanWatchdogMin && now - s_wanLostSince > (uint32_t)cfg.sys.wanWatchdogMin * 60000UL) {
-        logf("wan: down for %u min, rebooting (watchdog)", cfg.sys.wanWatchdogMin);
-        delay(200);
-        ESP.restart();
+        logf(uplinksMulti() ? "wan: no uplink up for %u min, rebooting (watchdog)" : "wan: down for %u min, rebooting (watchdog)",
+             cfg.sys.wanWatchdogMin);
+        netRestart(RST_WAN_WD);
       }
     }
   }
@@ -1117,6 +1691,102 @@ static const char *resetReasonStr() {
   }
 }
 
+// The active uplink ("wan"), every configured uplink ("uplinks") and the routing state:
+// part of the status, and on its own the serial `uplink` command's reply.
+static void addUplinkStatus(cJSON *root) {
+  // WAN: the active uplink. multi = several uplinks are switched between; default_if = the
+  // uplink lwIP's default route is on, as the last routing pass left it
+  WanIf act = activeWan();
+  cJSON *wan = cJSON_AddObjectToObject(root, "wan");
+  cJSON_AddStringToObject(wan, "iface", wanIfName(act));
+  cJSON_AddBoolToObject(wan, "up", netWanUp());
+  bool dhcp = act != WAN_NONE ? cfg.ul.ifs[wanIdx(act)].dhcp : cfg.wan.dhcp;
+  cJSON_AddStringToObject(wan, "proto", dhcp ? "dhcp" : "static");
+  addIp(wan, "ip", netWanIp());
+  {
+    struct netif *w = wanNetif();
+    addIp(wan, "mask", IPAddress(w ? ip4_addr_get_u32(netif_ip4_netmask(w)) : 0));
+    addIp(wan, "gw", IPAddress(w ? ip4_addr_get_u32(netif_ip4_gw(w)) : 0));
+  }
+  addIp(wan, "dns1", netUpstreamDns(0));
+  addIp(wan, "dns2", netUpstreamDns(1));
+  cJSON_AddNumberToObject(wan, "down_s", s_wanLostSince ? (millis() - s_wanLostSince) / 1000 : 0);
+  cJSON_AddBoolToObject(wan, "multi", uplinksMulti());
+  uint8_t di = s_defaultIf;
+  cJSON_AddStringToObject(wan, "default_if", di == DEFAULT_IF_OTHER ? "other" : wanIfName((WanIf)di));
+
+  // Uplinks, the configured ones in priority order. With several in use, the engine reports
+  // their health (uplinks.cpp). With one, nothing is probed: the active uplink's state is its
+  // link, and an uplink whose interface did not start is listed as absent (the UI warns about it).
+  WanIf ul[WAN_IF_COUNT];
+  int nul = configUplinks(cfg, ul);
+  cJSON *ups = cJSON_AddArrayToObject(root, "uplinks");
+  if (uplinksMulti()) {
+    uplinksStatusJson(wan, ups);
+  } else {
+    for (int i = 0; i < nul; i++) {
+      WanIf w = ul[i];
+      bool present = uplinksPresent(w);
+      if (present && w != act) continue;   // not routed while one uplink is in use
+      struct netif *n = netUplinkNetif(w);
+      bool linked = netUplinkLinked(w);
+      cJSON *o = cJSON_CreateObject();
+      cJSON_AddStringToObject(o, "iface", wanIfName(w));
+      cJSON_AddNumberToObject(o, "prio", i + 1);
+      cJSON_AddBoolToObject(o, "active", w == act);
+      cJSON_AddStringToObject(o, "state", !present ? "absent" : linked ? "healthy" : "down");
+      cJSON_AddBoolToObject(o, "link", linked);
+      cJSON_AddStringToObject(o, "proto", cfg.ul.ifs[wanIdx(w)].dhcp ? "dhcp" : "static");
+      addIp(o, "ip", IPAddress(netifIp(n)));
+      addIp(o, "mask", IPAddress(n ? ip4_addr_get_u32(netif_ip4_netmask(n)) : 0));
+      addIp(o, "gw", IPAddress(n ? ip4_addr_get_u32(netif_ip4_gw(n)) : 0));
+      addIp(o, "dns1", w == act ? netUpstreamDns(0) : IPAddress());
+      addIp(o, "dns2", w == act ? netUpstreamDns(1) : IPAddress());
+      for (const char *k : {"gw_ok", "gw_rtt_ms", "inet_ok", "inet_rtt_ms"}) cJSON_AddNullToObject(o, k);
+      cJSON_AddItemToArray(ups, o);
+    }
+  }
+
+  // Routing: multi as wan.multi; present = the configured uplinks whose interface started,
+  // in priority order; wraps = the netif_set_default / dns_setserver wraps were reached
+  // (uplink_wrap.h); default_foreign = default route moves the routing pass had to undo (see
+  // applyRoutingCb); dns_global = lwIP's global DNS list as the last routing pass found it;
+  // cb_fail = posts to the tcpip thread that failed and were retried (routing passes, see
+  // scheduleRouting; the HaLow ARP flush; the uplink engine's ticks); eth_parked = the last
+  // routing pass left the Ethernet uplink's lwIP link held down (uplinks[].link counts a
+  // parked link as up); eth_reparks = a parked Ethernet uplink's link raised behind our back
+  // and parked again
+  cJSON *routing = cJSON_AddObjectToObject(root, "routing");
+  cJSON_AddBoolToObject(routing, "multi", uplinksMulti());
+  cJSON_AddBoolToObject(routing, "wraps", ulWrapsSeen());
+  cJSON *pr = cJSON_AddArrayToObject(routing, "present");
+  for (int i = 0; i < nul; i++)
+    if (uplinksPresent(ul[i])) cJSON_AddItemToArray(pr, cJSON_CreateString(wanIfName(ul[i])));
+  cJSON_AddNumberToObject(routing, "default_blocked", g_ulBlocked);
+  cJSON_AddNumberToObject(routing, "default_foreign", s_routeForeign);
+  {
+    uint32_t g[2];
+    portENTER_CRITICAL(&g_ulDnsMux);
+    g[0] = g_dnsGlobal[0];
+    g[1] = g_dnsGlobal[1];
+    portEXIT_CRITICAL(&g_ulDnsMux);
+    cJSON *dg = cJSON_AddArrayToObject(routing, "dns_global");
+    for (int i = 0; i < 2; i++) cJSON_AddItemToArray(dg, cJSON_CreateString(IPAddress(g[i]).toString().c_str()));
+  }
+  cJSON_AddNumberToObject(routing, "dns_foreign", g_dnsForeign);
+  cJSON_AddNumberToObject(routing, "dns_recorded", g_ulDnsRec);
+  cJSON_AddNumberToObject(routing, "dns_blocked", g_ulDnsBlocked);
+  cJSON_AddNumberToObject(routing, "cb_fail", s_cbFail);
+  cJSON_AddBoolToObject(routing, "eth_parked", s_ethParkedApplied);
+  cJSON_AddNumberToObject(routing, "eth_reparks", s_ethReparks);
+}
+
+String netUplinkStatusJson() {
+  cJSON *root = cJSON_CreateObject();
+  addUplinkStatus(root);
+  return printAndFree(root);
+}
+
 String netStatusJson() {
   cJSON *root = cJSON_CreateObject();
 
@@ -1131,6 +1801,12 @@ String netStatusJson() {
   memguardJson(cJSON_AddObjectToObject(root, "mem"));
   cJSON_AddNumberToObject(sys, "cpu_mhz", ESP.getCpuFreqMHz());
   cJSON_AddStringToObject(sys, "reset_reason", resetReasonStr());
+  {
+    cJSON *lr = cJSON_AddObjectToObject(sys, "last_restart");
+    cJSON_AddStringToObject(lr, "cause", s_lastRstCause ? kRestartCause[s_lastRstCause] : resetReasonStr());
+    if (s_lastRstCause) cJSON_AddNumberToObject(lr, "uptime_s", s_lastRstUptime);
+    else cJSON_AddNullToObject(lr, "uptime_s");
+  }
   if (configWarning.length()) cJSON_AddStringToObject(sys, "config_warning", configWarning.c_str());
   cJSON_AddNumberToObject(sys, "temp_c", temperatureRead());
   time_t t = time(nullptr);
@@ -1151,22 +1827,10 @@ String netStatusJson() {
     cJSON_AddBoolToObject(caps, "wifi", configBoardHasWifi());
     cJSON_AddBoolToObject(caps, "eth", configBoardHasEth());
     cJSON_AddBoolToObject(caps, "halow_scan", true);
+    cJSON_AddNumberToObject(caps, "max_uplinks", configMaxUplinks());
   }
 
-  // WAN
-  cJSON *wan = cJSON_AddObjectToObject(root, "wan");
-  cJSON_AddStringToObject(wan, "iface", wanName());
-  cJSON_AddBoolToObject(wan, "up", netWanUp());
-  cJSON_AddStringToObject(wan, "proto", cfg.wan.dhcp ? "dhcp" : "static");
-  addIp(wan, "ip", netWanIp());
-  {
-    struct netif *w = wanNetif();
-    addIp(wan, "mask", IPAddress(w ? ip4_addr_get_u32(netif_ip4_netmask(w)) : 0));
-    addIp(wan, "gw", IPAddress(w ? ip4_addr_get_u32(netif_ip4_gw(w)) : 0));
-  }
-  addIp(wan, "dns1", netUpstreamDns(0));
-  addIp(wan, "dns2", netUpstreamDns(1));
-  cJSON_AddNumberToObject(wan, "down_s", s_wanLostSince ? (millis() - s_wanLostSince) / 1000 : 0);
+  addUplinkStatus(root);
 
   // Ethernet
   cJSON *eth = cJSON_AddObjectToObject(root, "eth");
@@ -1244,7 +1908,7 @@ String netStatusJson() {
 #endif
   if (s_halowStarted) {
     cJSON_AddBoolToObject(hl, "connected", HLR_HALOW.status() == WL_CONNECTED);
-    if (configWanIf(cfg) == WAN_HALOW) cJSON_AddNumberToObject(hl, "link_check_fails", s_gwFails);
+    if (configIsUplink(cfg, WAN_HALOW)) cJSON_AddNumberToObject(hl, "link_check_fails", s_gwFails);
     cJSON_AddStringToObject(hl, "mac", HLR_HALOW.macAddress().c_str());
     addIp(hl, "ip", HLR_HALOW.localIP());
     cJSON_AddStringToObject(hl, "region", cfg.halow.region);
@@ -1336,6 +2000,21 @@ String netStatusJson() {
       }
     }
 #endif
+  }
+  // Link watchdog, while HaLow is an uplink. Its restart count lives in RTC RAM, which is
+  // random after power-on until the watchdog first runs. reboot_in_s is the countdown for a
+  // stuck HaLow while a backup uplink carries the traffic, so null with one uplink in use.
+  if (configIsUplink(cfg, WAN_HALOW)) {
+    cJSON *wd = cJSON_AddObjectToObject(hl, "wd");
+    cJSON_AddNumberToObject(wd, "fails", s_gwFails);
+    cJSON_AddBoolToObject(wd, "reassoc_tried", s_wdReassocTried);
+    cJSON_AddNumberToObject(wd, "reassocs", s_wdReassocs);
+    cJSON_AddNumberToObject(wd, "stuck_s", halowStuckMs() / 1000);
+    cJSON_AddNumberToObject(wd, "restarts", s_wdMagic == WD_MAGIC ? s_wdRestarts : 0);
+    cJSON_AddBoolToObject(wd, "gave_up", s_wdGaveUp);
+    int32_t ri = halowWdRebootIn();
+    if (ri >= 0) cJSON_AddNumberToObject(wd, "reboot_in_s", ri);
+    else cJSON_AddNullToObject(wd, "reboot_in_s");
   }
 
   // USB network adapter

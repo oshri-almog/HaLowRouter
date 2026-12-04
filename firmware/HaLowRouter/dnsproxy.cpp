@@ -9,6 +9,8 @@
 #include "config.h"
 #include "logbuf.h"
 #include "clients.h"
+#include "uplinks.h"
+#include "uplink_wrap.h"
 #include <esp_random.h>
 
 // Everything below runs in the lwIP tcpip thread, so no locking is needed.
@@ -86,10 +88,13 @@ static void onClientQuery(void *, struct udp_pcb *, struct pbuf *p, const ip_add
   // Only serve clients that reached us on a LAN address (not the WAN)
   const ip_addr_t *dst = ip_current_dest_addr();
   uint32_t dstIp = dst ? ip4_addr_get_u32(ip_2_ip4(dst)) : 0;
-  // Only serve hosts inside a LAN subnet that asked one of our LAN addresses
+  // Only serve hosts inside a LAN subnet that asked one of our LAN addresses. With several
+  // uplinks, also never a query that came in over an uplink: a host on an uplink network
+  // whose subnet overlaps a LAN would pass the subnet test.
   uint32_t srcIp = IP_IS_V4(addr) ? ip4_addr_get_u32(ip_2_ip4(addr)) : 0;
+  bool multi = uplinksMulti();
   if (!cfg.sys.dnsProxy || !netIsLanAddress(IPAddress(dstIp)) || !netIsLanClient(IPAddress(srcIp)) ||
-      p->tot_len < 17 || p->tot_len > MAX_MSG) {
+      (multi && netIsUplinkNetifT(ip_current_input_netif())) || p->tot_len < 17 || p->tot_len > MAX_MSG) {
     pbuf_free(p);
     return;
   }
@@ -146,8 +151,15 @@ static void onClientQuery(void *, struct udp_pcb *, struct pbuf *p, const ip_add
   s_buf[0] = s.upId >> 8;
   s_buf[1] = s.upId & 0xFF;
 
-  // Send to both upstream servers; the first reply wins.
-  uint32_t ups[2] = {(uint32_t)netUpstreamDns(0), (uint32_t)netUpstreamDns(1)};
+  // Send to both upstream servers; the first reply wins. With several uplinks they are the
+  // active uplink's, as the last routing pass published it, and the query leaves through
+  // that uplink: routing would send it over a standby uplink whose subnet holds the server
+  // (on-link there), even while that standby passes no data. A server inside a LAN (a
+  // Pi-hole) is routed as usual.
+  uint32_t ups[2];
+  for (int i = 0; i < 2; i++) ups[i] = (uint32_t)(multi ? netUpstreamDnsT(i) : netUpstreamDns(i));
+  struct netif *o = multi ? g_ulActive : nullptr;
+  if (o && (!netif_is_up(o) || !ip4_addr_get_u32(netif_ip4_addr(o)))) o = nullptr;
   s.ups[0] = ups[0];
   s.ups[1] = ups[1];
   for (int i = 0; i < 2; i++) {
@@ -158,7 +170,8 @@ static void onClientQuery(void *, struct udp_pcb *, struct pbuf *p, const ip_add
     ip_addr_t up;
     ip_addr_set_ip4_u32(&up, ups[i]);
     IP_SET_TYPE(&up, IPADDR_TYPE_V4);
-    udp_sendto(s_up, q, &up, 53);
+    if (o && !netInLanSubnet(ups[i])) udp_sendto_if(s_up, q, &up, 53, o);
+    else udp_sendto(s_up, q, &up, 53);
     pbuf_free(q);
   }
 }
@@ -194,6 +207,16 @@ static void startCb(void *) {
   udp_recv(s_srv, onClientQuery, nullptr);
   udp_recv(s_up, onUpstreamReply, nullptr);
   logf("dns: proxy listening on LAN addresses, port 53");
+}
+
+void dnsProxyFlushT() {
+  for (int i = 0; i < SLOTS; i++) s_slots[i].used = false;
+}
+
+static void flushCb(void *) { dnsProxyFlushT(); }
+
+void dnsProxyFlush() {
+  if (cfg.sys.dnsProxy) tcpip_callback(flushCb, nullptr);
 }
 
 void dnsProxyBegin() {

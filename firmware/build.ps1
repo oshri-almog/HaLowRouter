@@ -131,6 +131,10 @@ if ($ExtraDefines) { $Defs += " " + $ExtraDefines.Trim() }
 $ExtraLibs = "-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500"
 # HaLow data-path RAM guard (HaLowRouter\memguard.h): every variant links these Morse libraries
 $ExtraLibs += " -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx"
+# Uplink arbitration (HaLowRouter\uplink_wrap.h): every variant links these lwIP wraps
+$ExtraLibs += " -Wl,--wrap=netif_set_default -Wl,--wrap=dns_setserver"
+# the uplink engine's test-fault filter sees every received frame (uplinks.cpp, Heltec builds)
+if ($HalowBackend -ne 'morse') { $ExtraLibs += " -Wl,--wrap=tcpip_input" }
 $CleanArg = @(); if ($Clean) { $CleanArg = @("--clean") }
 # vendored libraries (TinyUSB_HaLow for USB networking), see libraries\TinyUSB_HaLow\README.md
 $Libs = Join-Path $Here "libraries"
@@ -174,6 +178,10 @@ if ($LASTEXITCODE) { throw "nm failed on $Elf" }
 foreach ($w in '__wrap_mmwlan_alloc_mmpkt_for_tx', '__wrap_mmwlan_tx_wait_until_ready', '__wrap_mmhal_wlan_alloc_mmpkt_for_rx') {
   if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "HaLow RAM guard not linked: $w missing" }
 }
+# every variant: the uplink wraps (uplink_wrap.cpp, extern "C" so unmangled)
+foreach ($w in '__wrap_netif_set_default', '__wrap_dns_setserver') {
+  if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "uplink wrap not linked: $w missing" }
+}
 # every variant: exactly one board tag, matching the variant (OTA board marker, see HaLowRouter\imgtag.h)
 $bin = [IO.File]::ReadAllBytes($AppBin)
 $txt = [Text.Encoding]::ASCII.GetString($bin)
@@ -194,6 +202,8 @@ if ($HalowBackend -eq 'morse') {
   foreach ($need in 'bcf_binary_start', 'firmware_binary_start', 'mmwlan_sta_enable', 'mmipal_init') {
     if (-not ($syms | Select-String -CaseSensitive -Quiet "\b$need\b")) { throw "Morse build is missing $need" }
   }
+  # one uplink only: the multi-uplink engine (uplinks.cpp; its tick is extern "C") must not be linked
+  if ($wrapSyms | Select-String -CaseSensitive -Quiet '\buplinksTickT\b') { throw "Morse build must not link the uplink engine" }
   $mapTxt = [IO.File]::ReadAllText($Map)
   if ($mapTxt.Contains("libheltec_halow.a(HaLow.cpp.o)")) { throw "Morse build pulled libheltec_halow.a(HaLow.cpp.o)" }
   if ($Board -eq 'xiao') {
@@ -201,7 +211,12 @@ if ($HalowBackend -eq 'morse') {
     if ($mapTxt.Contains("libbcf_HC01")) { throw "XIAO build links the RC32 (HC01) BCF" }
   }
   Write-Host "Post-link checks: no Heltec HaLow wrapper / license code linked, BCF + MM6108 firmware present"
+} elseif (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\buplinksTickT\b')) {
+  throw "uplink engine not linked: uplinksTickT missing"
+} elseif (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\b__wrap_tcpip_input\b')) {
+  throw "uplink engine's input filter not linked: __wrap_tcpip_input missing"
 }
+Write-Host "Post-link checks: uplink wraps linked$(if ($HalowBackend -eq 'morse') { ', no uplink engine' } else { ', uplink engine linked' })"
 
 # 5b) one image for a blank chip (web flasher / esptool at 0x0):
 #     bootloader @0x0, partition table @0x8000, boot_app0 @0xe000, app @0x10000

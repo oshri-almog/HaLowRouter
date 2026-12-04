@@ -13,14 +13,20 @@
 #include "logbuf.h"
 #include "usbnet.h"
 #include "imgtag.h"
+#include "uplinks.h"
 
 static WebServer server(80);
 static uint32_t s_rebootAt = 0;
+static uint8_t s_rebootCause;   // RestartCause handed to netRestart
 static uint32_t s_flashModeAt = 0;   // reboot with USB networking paused (after the reply)
 static bool s_otaAuthorized = false;
 static bool s_otaFailed = false;
 
-static void scheduleReboot(uint32_t ms) { s_rebootAt = millis() + ms; if (!s_rebootAt) s_rebootAt = 1; }
+static void scheduleReboot(uint32_t ms, uint8_t cause) {
+  s_rebootAt = millis() + ms;
+  if (!s_rebootAt) s_rebootAt = 1;
+  s_rebootCause = cause;
+}
 
 // ---- access control ----------------------------------------------------------
 
@@ -28,8 +34,12 @@ static void scheduleReboot(uint32_t ms) { s_rebootAt = millis() + ms; if (!s_reb
 // else only when "remote admin" is enabled. The decision uses the peer address:
 // lwIP accepts packets for any of our addresses on any interface, so checking
 // which local address was used would let a WAN host in via a LAN address.
+// With several uplinks a connection to an uplink's own address is refused as well: a
+// standby uplink's network may use a LAN's subnet (refused as an uplink, but still
+// connected until parked), and its hosts would pass the peer test.
 static bool allowedSource() {
   if (cfg.sys.remoteAdmin) return true;
+  if (uplinksMulti() && netIsWanAddress(server.client().localIP())) return false;   // accepted on an uplink address
   return netIsLanClient(server.client().remoteIP());
 }
 
@@ -191,7 +201,7 @@ static void handleConfigPost() {
   bool reboot = server.arg("apply") != "0";
   logf("web: configuration saved%s", reboot ? ", rebooting to apply" : " (applies at next reboot)");
   sendOk(reboot ? "saved" : "saved, applies at next reboot", reboot);
-  if (reboot) scheduleReboot(1500);
+  if (reboot) scheduleReboot(1500, RST_CONFIG);
 }
 
 // OTA, written for a unit that receives the image over its own 2.4 GHz AP.
@@ -234,7 +244,7 @@ static void handleOtaDone() {
   s_otaDone = false;
   logf("ota: firmware updated, rebooting");
   sendOk("firmware updated", true);
-  scheduleReboot(1500);
+  scheduleReboot(1500, RST_OTA);
 }
 
 // Board check before anything is erased or the boot partition is switched (imgtag.h):
@@ -342,7 +352,7 @@ static void handleOtaUpload() {
       // the WebServer reports ABORTED when the client vanished right after END: the
       // image is already committed, so activate it instead of leaving it pending
       logf("ota: client gone after the image was committed, rebooting into it");
-      scheduleReboot(1500);
+      scheduleReboot(1500, RST_OTA);
       return;
     }
     logf("ota: upload aborted after %u bytes", (unsigned)up.totalSize);
@@ -365,6 +375,22 @@ void webBegin() {
   server.on("/api/scan/halow", HTTP_GET, [] { if (checkPost()) sendJson(netHalowScanJson()); });
   server.on("/api/scan/wifi", HTTP_GET, [] { if (checkPost()) sendJson(netWifiScanJson()); });
   server.on("/api/ping", HTTP_GET, handlePing);
+  // "Use now": pins the active uplink until the next restart; "auto" clears the pin
+  server.on("/api/uplink/use", HTTP_POST, [] {
+    if (!checkPost()) return;
+    String iface = server.arg("iface"), err;
+    WanIf w = WAN_NONE;
+    if (!iface.equalsIgnoreCase("auto") && !wanIfFrom(iface.c_str(), w)) {
+      sendErr("unknown interface '" + iface + "' (eth, halow, wifi or auto)", 400);
+      return;
+    }
+    if (!uplinksUse(iface.c_str(), err)) {
+      sendErr(err, 409);
+      return;
+    }
+    // a pin takes over on the next loop pass; after "auto" the engine decides there too
+    sendJson(String("{\"ok\":true,\"active\":\"") + wanIfName(w != WAN_NONE ? w : netActiveWan()) + "\"}");
+  });
   server.on("/api/log", HTTP_GET, [] {
     if (!checkAuth()) return;
     server.sendHeader("Cache-Control", "no-store");
@@ -375,7 +401,7 @@ void webBegin() {
     if (!checkPost()) return;
     logf("web: reboot requested");
     sendOk("rebooting", true);
-    scheduleReboot(1000);
+    scheduleReboot(1000, RST_REBOOT);
   });
   server.on("/api/usb/flashmode", HTTP_POST, [] {
     if (!checkPost()) return;
@@ -392,7 +418,7 @@ void webBegin() {
     logf("web: factory reset requested");
     configErase();
     sendOk("factory defaults restored", true);
-    scheduleReboot(1000);
+    scheduleReboot(1000, RST_FACTORY);
   });
   server.on("/api/ota", HTTP_POST, handleOtaDone, handleOtaUpload);
   server.onNotFound([] {
@@ -405,10 +431,7 @@ void webBegin() {
 
 void webLoop() {
   server.handleClient();
-  if (s_rebootAt && (int32_t)(millis() - s_rebootAt) >= 0) {
-    delay(100);
-    ESP.restart();
-  }
+  if (s_rebootAt && (int32_t)(millis() - s_rebootAt) >= 0) netRestart(s_rebootCause);
   if (s_flashModeAt && (int32_t)(millis() - s_flashModeAt) >= 0) {
     s_flashModeAt = 0;
     usbnetRequestFlashMode();

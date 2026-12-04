@@ -12,6 +12,7 @@
 (function () {
   'use strict';
   var KEY = 'hlr-demo-v1';
+  var FW = '1.3.0';             // the simulated firmware (hlr-config.js / hlr-status.js)
   var DOWN_MS = 7000;           // simulated reboot: no answers for this long
   var BOOT_AT = Date.now();     // page load, for counters that move
   var HLR = window.HLR || {};
@@ -22,7 +23,18 @@
   var st = null;
 
   function load() {
-    try { var t = localStorage.getItem(KEY); if (t) { var s = JSON.parse(t); if (s && s.v === 1 && s.cfg) return s; } } catch (e) {}
+    try {
+      var t = localStorage.getItem(KEY);
+      if (!t) return null;
+      var s = JSON.parse(t);
+      if (s && s.v === 1 && s.cfg) {
+        // kept by the 1.2.0 demo: the unit is "updated", and configLoad() reads the old settings
+        s.cfg = HLR.exportConfig(HLR.loadSavedConfig(JSON.stringify(s.cfg), s.board).cfg);
+        if (s.fw === '1.2.0') s.fw = FW;
+        s.v = 2;
+      }
+      if (s && s.v === 2 && s.cfg) return s;
+    } catch (e) {}
     return null;
   }
   function persist() { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} }
@@ -47,8 +59,8 @@
 
   function fresh(board) {
     var cfg = HLR.sampleConfig ? HLR.sampleConfig(board) : HLR.defaults(board);
-    st = { v: 1, board: board, cfg: cfg, bootAt: Date.now() - (3 * 3600 + 17 * 60) * 1000, resetReason: 'power-on',
-           downUntil: 0, fw: '1.2.0', log: [] };
+    st = { v: 2, board: board, cfg: cfg, bootAt: Date.now() - (3 * 3600 + 17 * 60) * 1000, resetReason: 'power-on',
+           downUntil: 0, fw: FW, log: [] };
     bootLines(st.bootAt);
     log('wifi: AP client DA:64:0C:CC:51:6F joined', st.bootAt + 21000);
     log('wifi: AP client 3C:22:FB:10:7A:02 joined', st.bootAt + 754000);
@@ -56,10 +68,13 @@
   }
 
   // Reboot the simulated unit: offline for DOWN_MS, then a fresh boot (the log is RAM only).
-  function reboot(reason, usbPaused) {
+  // cause: the restart record netRestart() leaves for sys.last_restart (config, reboot, factory,
+  // ota); none for the flashing reboot, which restarts without one.
+  function reboot(reason, usbPaused, cause) {
     var at = Date.now() + 1500;   // the firmware replies first, then restarts
     st.resetReason = reason || 'software';
     st.nextUsbPaused = usbPaused || '';   // "Reboot for flashing": USB networking off for one boot
+    st.nextRestart = cause ? { cause: cause, uptimeS: Math.floor((at - st.bootAt) / 1000) } : null;
     st.downUntil = at + DOWN_MS;
     st.pendingBoot = true;
     persist();
@@ -69,6 +84,12 @@
       st.pendingBoot = false;
       st.usbPaused = st.nextUsbPaused || '';
       st.nextUsbPaused = '';
+      st.lastRestart = st.nextRestart || null;
+      st.nextRestart = null;
+      // the uplink engine's state is RAM only: no pin, no hold, no switches yet
+      st.pin = st.hold = '';
+      st.holdUntil = st.holdThen = st.lastSwitch = null;
+      st.switches = 0;
       st.bootAt = st.downUntil;
       bootLines(st.bootAt);
       persist();
@@ -76,11 +97,27 @@
   }
   function offline() { checkBoot(); return st.pendingBoot && Date.now() >= st.downUntil - DOWN_MS; }
 
+  // A switch the uplink engine held back after "auto" (the failback time, or the 10 s between
+  // automatic switches) happens when its time comes.
+  function settle() {
+    if (!st.hold || st.holdUntil == null) return;
+    var at = st.bootAt + st.holdUntil * 1000, s = st.holdThen;
+    if (Date.now() < at) return;
+    log('wan: switched ' + s.from + ' -> ' + s.to + ' (' + s.reason + ')', at);
+    st.switches = (st.switches || 0) + 1;
+    st.lastSwitch = s;
+    st.hold = '';
+    st.holdUntil = st.holdThen = null;
+    persist();
+  }
+
   function rt() {
     return { uptimeS: Math.max(0, Math.floor((Date.now() - st.bootAt) / 1000)), nowS: Math.floor(Date.now() / 1000),
              resetReason: st.resetReason, configWarning: HLR.configWarning ? HLR.configWarning(st.cfg, st.board) : '',
              usbPaused: st.usbPaused || '',
-             tick: Math.floor((Date.now() - BOOT_AT) / 1000) };
+             tick: Math.floor((Date.now() - BOOT_AT) / 1000),
+             pin: st.pin || '', hold: st.hold || '', holdUntilS: st.holdUntil == null ? null : st.holdUntil,
+             switches: st.switches || 0, lastSwitch: st.lastSwitch || null, lastRestart: st.lastRestart || null };
   }
 
   // ---------------------------------------------------------------- API
@@ -92,6 +129,7 @@
   // Returns a promise of {status, type, body} or rejects like a dropped connection.
   function handle(method, url, body) {
     if (offline()) return wait(1200).then(function () { throw new TypeError('Failed to fetch'); });
+    settle();
     var u = new URL(url, location.href), p = u.pathname.replace(/^.*?\/api\//, '/api/'), q = u.searchParams;
     var cfg = st.cfg, board = st.board;
     var r = function (x) { return Promise.resolve(x); };
@@ -108,7 +146,7 @@
         case '/api/scan/halow': return wait(2500).then(function () { return json(HLR.scanHalow(cfg, board)); });
         case '/api/scan/wifi': return wait(1800).then(function () { return json(HLR.scanWifi(cfg, board)); });
         case '/api/ping': return wait(900).then(function () {
-          var res = HLR.ping(q.get('host') || '', cfg, board);
+          var res = HLR.ping(q.get('host') || '', cfg, board, 0, rt());
           return res && res.ok === false ? err(res.error, res.status || 400) : json(res);
         });
         case '/api/log': return r({ status: 200, type: 'text/plain', body: st.log.join('\n') + '\n' });
@@ -121,16 +159,32 @@
           st.cfg = res.cfg;
           var apply = q.get('apply') !== '0';
           log('web: configuration saved' + (apply ? ', rebooting to apply' : ' (applies at next reboot)'));
-          if (apply) reboot('software'); else persist();
+          if (apply) reboot('software', '', 'config'); else persist();
           return r(ok(apply ? 'saved' : 'saved, applies at next reboot', apply));
         }
         case '/api/log/clear': st.log = []; persist(); return r(ok());
-        case '/api/reboot': log('web: reboot requested'); reboot('software'); return r(ok('rebooting', true));
+        case '/api/reboot': log('web: reboot requested'); reboot('software', '', 'reboot'); return r(ok('rebooting', true));
         case '/api/factory':
           log('web: factory reset requested');
           st.cfg = HLR.defaults(board);
-          reboot('software');
+          reboot('software', '', 'factory');
           return r(ok('factory defaults restored', true));
+        case '/api/uplink/use': {   // "Use now": until the next restart; "auto" hands back to the engine
+          var u2 = HLR.uplinkUse(cfg, board, rt(), q.get('iface') || '');
+          if (!u2.ok) return r(err(u2.error, u2.status));
+          u2.log.forEach(function (l) { log(l); });
+          st.pin = u2.pin;
+          st.hold = u2.hold;
+          st.holdUntil = u2.holdUntilS;
+          st.holdThen = u2.then;
+          if (u2.sw) {
+            log('wan: switched ' + u2.sw.from + ' -> ' + u2.sw.to + ' (' + u2.sw.reason + ')');
+            st.switches = (st.switches || 0) + 1;
+            st.lastSwitch = u2.sw;
+          }
+          persist();
+          return r(json({ ok: true, active: u2.active }));
+        }
         case '/api/usb/flashmode':
           if (!(cfg.usb && cfg.usb.mode === 'lan'))
             return r(err('USB networking is not running; the USB port is already the USB-Serial/JTAG port', 409));
@@ -249,7 +303,7 @@
           }
           log('ota: firmware updated, rebooting');
           if (c.version) st.fw = c.version;
-          reboot('software');
+          reboot('software', '', 'ota');
           done(200, { ok: true, msg: 'firmware updated', reboot: true });
         }
       }, 150);

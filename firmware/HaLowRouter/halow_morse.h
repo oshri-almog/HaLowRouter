@@ -77,6 +77,14 @@ class HalowMorseClass {
   // Returns the number of entries, or -1 with err set.
   int scan(HalowScanEntry *out, int max, uint32_t timeoutMs, String &err);
 
+  // Queue a re-association (abort scan, disable, enable with the same args) or a retarget
+  // to bssid (all zero = any AP) for the halow task (halow_sta.cpp). Any task, never blocks;
+  // false if HaLow is not running or the queue is full.
+  bool reassociate();
+  // true once if the last queued re-association failed to enable the station
+  bool takeReassocFailed();
+  bool retarget(const uint8_t bssid[6]);
+
   // Test hook (console "halowtest guard"): arm the bring-up guard, as if a reset
   // happened during bring-up, then restart.
   void testArmGuardAndRestart();

@@ -5,7 +5,7 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.2.0"
+#define FW_VERSION "1.3.0"
 
 #define MAX_PORT_FORWARDS 16
 
@@ -31,10 +31,29 @@ struct LanCfg {
   bool nat;             // NAPT this segment out of the WAN (off = plain routing)
 };
 
-// The single upstream (WAN) interface: DHCP client or static.
+// Legacy mirror of the PRIMARY uplink's addressing (old tools, downgrades): DHCP client or static.
 struct WanCfg {
   bool dhcp;
   IPAddress ip, mask, gw, dns1, dns2;
+};
+
+// ---- Uplinks: every interface in a client role is one ----------------------------
+
+#define WAN_IF_COUNT 3
+static inline int wanIdx(WanIf w) { return (int)w - 1; }   // eth 0, wifi 1, halow 2 (WAN_NONE -> -1)
+
+enum InetProbe : uint8_t { INET_PROBE_AUTO = 0, INET_PROBE_ON, INET_PROBE_OFF };
+// Compact addressing of one uplink (lwIP byte order, as (uint32_t)IPAddress): 24 B instead
+// of a WanCfg's ~144 B, because cfg lives in internal RAM.
+struct UlAddr { bool dhcp; uint32_t ip, mask, gw, dns1, dns2; };
+struct UplinkCfg {
+  UlAddr ifs[WAN_IF_COUNT];    // index wanIdx()
+  WanIf order[WAN_IF_COUNT];   // always a permutation of ETH, HALOW, WIFI
+  InetProbe inetProbe;         // AUTO = on when 2+ uplinks are configured
+  uint32_t probe[2];           // internet probe targets, 0 = unused
+  uint8_t probeS, failN, okN;  // probe period (s); failed / ok rounds to change state
+  uint16_t failbackS;          // 0 = never fail back automatically
+  bool wifiCold;               // Wi-Fi standby: false hot, true cold
 };
 
 struct PortForward {
@@ -107,6 +126,7 @@ struct SysCfg {
 struct RouterConfig {
   SysCfg sys;
   WanCfg wan;
+  UplinkCfg ul;
   EthCfg eth;
   WifiCfg wifi;
   HalowCfg halow;
@@ -123,14 +143,27 @@ bool configSave();                       // write the running cfg to NVS
 void configErase();                      // factory reset
 String configToJson(bool includeSecrets);
 String configToJson(const RouterConfig &c, bool includeSecrets);
-// Parse JSON on top of `base`, validate, and on success store it in `out`.
-bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, String &err);
+// Parse JSON on top of `base`, validate, and on success store it in `out`. posted: a user's
+// change on top of the running config (web POST, serial `config set`), not a stored config.
+bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, String &err, bool posted = false);
 // Parse + validate on top of the running cfg and save to flash WITHOUT touching
 // the running cfg (applied at the next boot).
 bool configSaveJson(const char *json, String &err);
 // Parse into the running cfg (boot time only, before anything reads it).
 bool configFromJson(const char *json, String &err);
+// The configured primary: the first configured uplink in wan.order (WAN_NONE if none).
+// Which uplink is active or present at runtime is netmgr's business.
 WanIf configWanIf(const RouterConfig &c);
+bool configIsUplink(const RouterConfig &c, WanIf w);       // interface is in a client role
+int configUplinks(const RouterConfig &c, WanIf *out = nullptr);   // configured uplinks in wan.order (out[3])
+int configMaxUplinks();                                    // 1 on the Morse backend, else 3
+bool configInetProbeOn(const RouterConfig &c);             // wan.inet_probe with AUTO resolved
+WanCfg configUplinkWan(const RouterConfig &c, WanIf w);    // IPAddress view of ul.ifs[wanIdx(w)]
+void ulFromWan(UlAddr &a, const WanCfg &w);
+void ulToWan(WanCfg &w, const UlAddr &a);
+const char *wanIfName(WanIf w);                            // "eth" / "wifi" / "halow" / "none"
+bool wanIfFrom(const char *s, WanIf &out);                 // case-insensitive
+const char *wanIfLabel(WanIf w);                           // "Ethernet" / "Wi-Fi client" / "HaLow client"
 bool configParseMac(const char *s, uint8_t out[6]);   // strict "AA:BB:CC:DD:EE:FF", unicast
 // Non-empty when the saved config could not be used as-is at boot (shown in the UI)
 extern String configWarning;

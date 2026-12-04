@@ -139,11 +139,94 @@ static bool ethChipFrom(const char *s, EthChip &out) {
   return true;
 }
 
+// ---- uplinks -------------------------------------------------------------------
+
+const char *wanIfName(WanIf w) {
+  switch (w) {
+    case WAN_ETH: return "eth";
+    case WAN_WIFI: return "wifi";
+    case WAN_HALOW: return "halow";
+    default: return "none";
+  }
+}
+bool wanIfFrom(const char *s, WanIf &out) {
+  if (!s) return false;
+  if (!strcasecmp(s, "eth")) out = WAN_ETH;
+  else if (!strcasecmp(s, "wifi")) out = WAN_WIFI;
+  else if (!strcasecmp(s, "halow")) out = WAN_HALOW;
+  else return false;
+  return true;
+}
+const char *wanIfLabel(WanIf w) {
+  switch (w) {
+    case WAN_ETH: return "Ethernet";
+    case WAN_WIFI: return "Wi-Fi client";
+    case WAN_HALOW: return "HaLow client";
+    default: return "none";
+  }
+}
+
+bool configIsUplink(const RouterConfig &c, WanIf w) {
+  switch (w) {
+    case WAN_ETH: return c.eth.mode == ETH_WAN;
+    case WAN_WIFI: return c.wifi.mode == WIFI_STA_M || c.wifi.mode == WIFI_APSTA_M;
+    case WAN_HALOW: return c.halow.mode == HALOW_STA || c.halow.mode == HALOW_MESH_POINT;
+    default: return false;
+  }
+}
+
+int configUplinks(const RouterConfig &c, WanIf *out) {
+  int n = 0;
+  for (int i = 0; i < WAN_IF_COUNT; i++)
+    if (configIsUplink(c, c.ul.order[i])) {
+      if (out) out[n] = c.ul.order[i];
+      n++;
+    }
+  return n;
+}
+
+// The Morse backend's netif cannot be told apart from another uplink by the routing
+// engine, so those images keep the one-WAN rule.
+int configMaxUplinks() {
+#if HLR_HALOW_MORSE
+  return 1;
+#else
+  return WAN_IF_COUNT;
+#endif
+}
+
+bool configInetProbeOn(const RouterConfig &c) {
+  if (c.ul.inetProbe == INET_PROBE_ON) return true;
+  if (c.ul.inetProbe == INET_PROBE_OFF) return false;
+  return configUplinks(c) >= 2;
+}
+
 WanIf configWanIf(const RouterConfig &c) {
-  if (c.eth.mode == ETH_WAN) return WAN_ETH;
-  if (c.halow.mode == HALOW_STA || c.halow.mode == HALOW_MESH_POINT) return WAN_HALOW;
-  if (c.wifi.mode == WIFI_STA_M || c.wifi.mode == WIFI_APSTA_M) return WAN_WIFI;
+  for (int i = 0; i < WAN_IF_COUNT; i++)
+    if (configIsUplink(c, c.ul.order[i])) return c.ul.order[i];
   return WAN_NONE;
+}
+
+void ulFromWan(UlAddr &a, const WanCfg &w) {
+  a.dhcp = w.dhcp;
+  a.ip = (uint32_t)w.ip;
+  a.mask = (uint32_t)w.mask;
+  a.gw = (uint32_t)w.gw;
+  a.dns1 = (uint32_t)w.dns1;
+  a.dns2 = (uint32_t)w.dns2;
+}
+void ulToWan(WanCfg &w, const UlAddr &a) {
+  w.dhcp = a.dhcp;
+  w.ip = IPAddress(a.ip);
+  w.mask = IPAddress(a.mask);
+  w.gw = IPAddress(a.gw);
+  w.dns1 = IPAddress(a.dns1);
+  w.dns2 = IPAddress(a.dns2);
+}
+WanCfg configUplinkWan(const RouterConfig &c, WanIf w) {
+  WanCfg v;
+  ulToWan(v, c.ul.ifs[wanIdx(w)]);
+  return v;
 }
 
 static void lanDefaults(LanCfg &l, uint8_t third) {
@@ -184,13 +267,27 @@ void configDefaults(RouterConfig &c) {
   c.sys.mdns = true;
   c.sys.shareClients = true;
 
-  // WAN (used by whichever interface is in a client role)
+  // WAN: the legacy mirror of the primary uplink, and the template of every uplink below
   c.wan.dhcp = true;
   c.wan.ip = IPAddress(192, 168, 1, 2);
   c.wan.mask = IPAddress(255, 255, 255, 0);
   c.wan.gw = IPAddress(192, 168, 1, 1);
   c.wan.dns1 = IPAddress(1, 1, 1, 1);
   c.wan.dns2 = IPAddress(8, 8, 8, 8);
+
+  // Uplinks: each starts from the same template; Ethernet first, then HaLow, then Wi-Fi
+  for (int i = 0; i < WAN_IF_COUNT; i++) ulFromWan(c.ul.ifs[i], c.wan);
+  c.ul.order[0] = WAN_ETH;
+  c.ul.order[1] = WAN_HALOW;
+  c.ul.order[2] = WAN_WIFI;
+  c.ul.inetProbe = INET_PROBE_AUTO;
+  c.ul.probe[0] = (uint32_t)IPAddress(1, 1, 1, 1);
+  c.ul.probe[1] = (uint32_t)IPAddress(8, 8, 8, 8);
+  c.ul.probeS = 5;
+  c.ul.failN = 3;
+  c.ul.okN = 3;
+  c.ul.failbackS = 60;
+  c.ul.wifiCold = false;
 
   // Ethernet: W5500 hat pinout (see hardware/README.md)
   c.eth.mode = ETH_WAN;
@@ -277,6 +374,15 @@ static cJSON *lanToJson(const LanCfg &l) {
   return o;
 }
 
+static void wanToJson(cJSON *o, const WanCfg &w) {
+  cJSON_AddBoolToObject(o, "dhcp", w.dhcp);
+  addIp(o, "ip", w.ip);
+  addIp(o, "mask", w.mask);
+  addIp(o, "gw", w.gw);
+  addIp(o, "dns1", w.dns1);
+  addIp(o, "dns2", w.dns2);
+}
+
 String configToJson(bool includeSecrets) { return configToJson(cfg, includeSecrets); }
 
 String configToJson(const RouterConfig &c, bool includeSecrets) {
@@ -296,13 +402,23 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddBoolToObject(sys, "mdns", c.sys.mdns);
   cJSON_AddBoolToObject(sys, "share_clients", c.sys.shareClients);
 
+  // The legacy keys keep addressing the primary uplink, for older tools and firmware.
   cJSON *wan = cJSON_AddObjectToObject(root, "wan");
-  cJSON_AddBoolToObject(wan, "dhcp", c.wan.dhcp);
-  addIp(wan, "ip", c.wan.ip);
-  addIp(wan, "mask", c.wan.mask);
-  addIp(wan, "gw", c.wan.gw);
-  addIp(wan, "dns1", c.wan.dns1);
-  addIp(wan, "dns2", c.wan.dns2);
+  WanIf prim = configWanIf(c);
+  wanToJson(wan, prim != WAN_NONE ? configUplinkWan(c, prim) : c.wan);
+  cJSON *order = cJSON_AddArrayToObject(wan, "order");
+  for (int i = 0; i < WAN_IF_COUNT; i++) cJSON_AddItemToArray(order, cJSON_CreateString(wanIfName(c.ul.order[i])));
+  cJSON *ifs = cJSON_AddObjectToObject(wan, "ifs");
+  for (WanIf w : {WAN_ETH, WAN_WIFI, WAN_HALOW}) wanToJson(cJSON_AddObjectToObject(ifs, wanIfName(w)), configUplinkWan(c, w));
+  static const char *const probeNames[] = {"auto", "on", "off"};
+  cJSON_AddStringToObject(wan, "inet_probe", probeNames[c.ul.inetProbe]);
+  cJSON *probe = cJSON_AddArrayToObject(wan, "probe");
+  for (uint32_t p : c.ul.probe) cJSON_AddItemToArray(probe, cJSON_CreateString(IPAddress(p).toString().c_str()));
+  cJSON_AddNumberToObject(wan, "probe_s", c.ul.probeS);
+  cJSON_AddNumberToObject(wan, "fail_n", c.ul.failN);
+  cJSON_AddNumberToObject(wan, "ok_n", c.ul.okN);
+  cJSON_AddNumberToObject(wan, "failback_s", c.ul.failbackS);
+  cJSON_AddStringToObject(wan, "wifi_standby", c.ul.wifiCold ? "cold" : "hot");
 
   cJSON *eth = cJSON_AddObjectToObject(root, "eth");
   cJSON_AddStringToObject(eth, "mode", ethModeName(c.eth.mode));
@@ -440,6 +556,7 @@ static bool validMask(IPAddress m) {
 static uint32_t ipU32(IPAddress a) {
   return ((uint32_t)a[0] << 24) | ((uint32_t)a[1] << 16) | ((uint32_t)a[2] << 8) | a[3];
 }
+static uint32_t ulU32(uint32_t lwip) { return ipU32(IPAddress(lwip)); }   // UlAddr field -> host order
 
 static bool validateLan(const char *name, const LanCfg &l, String &err) {
   if (!validMask(l.mask)) { err = String(name) + ": invalid netmask"; return false; }
@@ -488,15 +605,20 @@ static bool validate(const RouterConfig &c, String &err) {
   }
   if (!configBoardHasWifi() && c.wifi.mode != WIFI_OFF_M) { err = "The XIAO build keeps the 2.4 GHz Wi-Fi radio off"; return false; }
   if (!configBoardHasEth() && c.eth.mode != ETH_OFF) { err = "Ethernet is not available on the XIAO build"; return false; }
-  // At most one WAN
-  int wans = 0;
-  if (c.eth.mode == ETH_WAN) wans++;
-  if (c.halow.mode == HALOW_STA || c.halow.mode == HALOW_MESH_POINT) wans++;
-  if (c.wifi.mode == WIFI_STA_M || c.wifi.mode == WIFI_APSTA_M) wans++;
-  if (wans > 1) {
-    err = "Only one interface can be the WAN (uplink): Ethernet WAN, Wi-Fi client, or HaLow client/mesh point";
+  WanIf ul[WAN_IF_COUNT];
+  int wans = configUplinks(c, ul);
+  if (wans > configMaxUplinks()) {
+    err = configMaxUplinks() == 1
+              ? String("Only one interface can be the WAN (uplink): Ethernet WAN, Wi-Fi client, or HaLow client/mesh point")
+              : "At most " + String(configMaxUplinks()) + " uplinks";
     return false;
   }
+  if (wans > 1 && !c.sys.dnsProxy) {
+    err = "Several uplinks need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the upstream DNS changes with the active uplink";
+    return false;
+  }
+  // "WAN: ..." as before with one uplink; with several, each message names its uplink
+  auto wanPrefix = [&](WanIf w) { return wans == 1 ? String("WAN: ") : String("WAN (") + wanIfLabel(w) + "): "; };
   if (!c.sys.hostname[0]) { err = "hostname required"; return false; }
   for (const char *h = c.sys.hostname; *h; h++)
     if (!isalnum((unsigned char)*h) && *h != '-') { err = "hostname may only contain letters, digits and '-'"; return false; }
@@ -515,8 +637,12 @@ static bool validate(const RouterConfig &c, String &err) {
       if (overlaps(ipU32(lans[i]->ip), ipU32(lans[i]->mask), ipU32(lans[j]->ip), ipU32(lans[j]->mask))) {
         err = String(names[i]) + " overlaps " + names[j]; return false;
       }
-    if (!c.wan.dhcp && wans && overlaps(ipU32(lans[i]->ip), ipU32(lans[i]->mask), ipU32(c.wan.ip), ipU32(c.wan.mask))) {
-      err = String(names[i]) + " overlaps the WAN subnet"; return false;
+    for (int u = 0; u < wans; u++) {
+      const UlAddr &a = c.ul.ifs[wanIdx(ul[u])];
+      if (!a.dhcp && overlaps(ipU32(lans[i]->ip), ipU32(lans[i]->mask), ulU32(a.ip), ulU32(a.mask))) {
+        err = String(names[i]) + (wans == 1 ? String(" overlaps the WAN subnet") : String(" overlaps the ") + wanIfLabel(ul[u]) + " uplink subnet");
+        return false;
+      }
     }
   }
   // Keep the web UI reachable: a LAN, or a WAN with remote admin on
@@ -524,11 +650,30 @@ static bool validate(const RouterConfig &c, String &err) {
     err = "No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable";
     return false;
   }
-  if (wans && !c.wan.dhcp) {
-    uint32_t ip = ipU32(c.wan.ip), m = ipU32(c.wan.mask), gw = ipU32(c.wan.gw);
-    if (!validMask(c.wan.mask)) { err = "WAN: invalid netmask"; return false; }
-    if (!ip || (ip & ~m) == 0 || (ip | m) == 0xFFFFFFFF) { err = "WAN: a valid static IP is required"; return false; }
-    if (!gw || gw == ip || (gw & m) != (ip & m)) { err = "WAN: gateway must be another host in the WAN subnet"; return false; }
+  for (int u = 0; u < wans; u++) {
+    const UlAddr &a = c.ul.ifs[wanIdx(ul[u])];
+    if (a.dhcp) continue;
+    uint32_t ip = ulU32(a.ip), m = ulU32(a.mask), gw = ulU32(a.gw);
+    if (!validMask(IPAddress(a.mask))) { err = wanPrefix(ul[u]) + "invalid netmask"; return false; }
+    if (!ip || (ip & ~m) == 0 || (ip | m) == 0xFFFFFFFF) { err = wanPrefix(ul[u]) + "a valid static IP is required"; return false; }
+    if (!gw || gw == ip || (gw & m) != (ip & m)) { err = wanPrefix(ul[u]) + "gateway must be another host in the WAN subnet"; return false; }
+    for (int v = 0; v < u; v++) {   // the same subnet is fine (warned at runtime), the same address is not
+      const UlAddr &b = c.ul.ifs[wanIdx(ul[v])];
+      if (!b.dhcp && b.ip == a.ip) {
+        err = String("WAN (") + wanIfLabel(ul[v]) + ") and WAN (" + wanIfLabel(ul[u]) + ") use the same static IP " + IPAddress(a.ip).toString();
+        return false;
+      }
+    }
+  }
+  if (configInetProbeOn(c)) {
+    if (!c.ul.probe[0] && !c.ul.probe[1]) { err = "Internet probe needs at least one address (or set wan.inet_probe to off)"; return false; }
+    for (uint32_t p : c.ul.probe) {
+      if (!p) continue;
+      uint32_t d = ulU32(p);
+      bool bad = (d >> 24) == 0 || (d >> 24) == 127 || (d >> 28) >= 0xE;   // 0/8, loopback, multicast/reserved, broadcast
+      for (int k = 0; k < n && !bad; k++) bad = (d & ipU32(lans[k]->mask)) == (ipU32(lans[k]->ip) & ipU32(lans[k]->mask));
+      if (bad) { err = "wan.probe: " + IPAddress(p).toString() + " is not a public host outside the LANs"; return false; }
+    }
   }
 
   if (c.wifi.mode != WIFI_OFF_M) {
@@ -606,7 +751,10 @@ static bool validate(const RouterConfig &c, String &err) {
       if (d == lip || (sameNet && ((d & ~lm) == 0 || (d | lm) == 0xFFFFFFFF))) bad = true;
       if ((d & lm) == (lip & lm)) inLan = true;
     }
-    if (!c.wan.dhcp && d == ipU32(c.wan.ip)) bad = true;
+    for (int u = 0; u < wans; u++) {
+      const UlAddr &a = c.ul.ifs[wanIdx(ul[u])];
+      if (!a.dhcp && d == ulU32(a.ip)) bad = true;
+    }
     if (bad) { err = "port forward: destination " + p.dstIp.toString() + " is not a valid host (it is the router itself, a network/broadcast or reserved address)"; return false; }
     if (!inLan) { err = "port forward: destination " + p.dstIp.toString() + " is not inside any LAN subnet"; return false; }
     for (int j = 0; j < i; j++)
@@ -617,14 +765,103 @@ static bool validate(const RouterConfig &c, String &err) {
   return true;
 }
 
-bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, String &err) {
-  cJSON *root = cJSON_Parse(json);
-  if (!root) { err = "malformed JSON"; return false; }
-  if (!cJSON_IsObject(root)) { cJSON_Delete(root); err = "config must be a JSON object"; return false; }
-  RouterConfig *c = new RouterConfig(base);
+// The uplink part of the "wan" object (everything but the legacy keys).
+static bool uplinksFromJson(cJSON *o, UplinkCfg &u, bool ifsGiven[WAN_IF_COUNT], String &err) {
+  cJSON *ifs = cJSON_GetObjectItemCaseSensitive(o, "ifs"), *m;
+  if (ifs && !cJSON_IsObject(ifs)) { err = "wan.ifs must be an object"; return false; }
+  cJSON_ArrayForEach(m, ifs) {
+    WanIf w;
+    if (!wanIfFrom(m->string, w)) { err = String("wan.ifs: unknown interface '") + m->string + "'"; return false; }
+    if (!cJSON_IsObject(m)) { err = String("wan.ifs.") + m->string + " must be an object"; return false; }
+    int k = wanIdx(w);
+    WanCfg t;   // partial members merge into what is there
+    ulToWan(t, u.ifs[k]);
+    getBool(m, "dhcp", t.dhcp);
+    if (!getIp(m, "ip", t.ip, err) || !getIp(m, "mask", t.mask, err) || !getIp(m, "gw", t.gw, err) ||
+        !getIp(m, "dns1", t.dns1, err) || !getIp(m, "dns2", t.dns2, err))
+      return false;
+    ulFromWan(u.ifs[k], t);
+    ifsGiven[k] = true;
+  }
+
+  cJSON *ord = cJSON_GetObjectItemCaseSensitive(o, "order");
+  if (ord) {
+    static const char *const listErr = "wan.order must be a list of interface names (eth, halow, wifi)";
+    if (!cJSON_IsArray(ord)) { err = listErr; return false; }
+    WanIf seq[WAN_IF_COUNT];
+    int n = 0;
+    cJSON_ArrayForEach(m, ord) {
+      WanIf w;
+      if (!cJSON_IsString(m)) { err = listErr; return false; }
+      if (!wanIfFrom(m->valuestring, w)) { err = String("wan.order: unknown interface '") + m->valuestring + "'"; return false; }
+      for (int i = 0; i < n; i++)
+        if (seq[i] == w) { err = String("wan.order: '") + m->valuestring + "' listed twice"; return false; }
+      seq[n++] = w;   // three names, no repeats: n never passes WAN_IF_COUNT
+    }
+    for (WanIf w : {WAN_ETH, WAN_HALOW, WAN_WIFI}) {   // the ones left out, in the default order
+      bool listed = false;
+      for (int i = 0; i < n; i++) listed |= seq[i] == w;
+      if (!listed) seq[n++] = w;
+    }
+    memcpy(u.order, seq, sizeof(seq));
+  }
+
+  const char *s;
+  cJSON *v = cJSON_GetObjectItemCaseSensitive(o, "inet_probe");
+  if (v) {
+    s = cJSON_IsString(v) ? v->valuestring : "";
+    if (!strcasecmp(s, "auto")) u.inetProbe = INET_PROBE_AUTO;
+    else if (!strcasecmp(s, "on")) u.inetProbe = INET_PROBE_ON;
+    else if (!strcasecmp(s, "off")) u.inetProbe = INET_PROBE_OFF;
+    else { err = String("wan.inet_probe: unknown value '") + s + "' (auto, on or off)"; return false; }
+  }
+  cJSON *pr = cJSON_GetObjectItemCaseSensitive(o, "probe");
+  if (pr) {
+    uint32_t p[2] = {0, 0};
+    int n = 0;
+    bool good = cJSON_IsArray(pr) && cJSON_GetArraySize(pr) <= 2;
+    if (good) cJSON_ArrayForEach(m, pr) {
+      IPAddress ip;
+      if (!cJSON_IsString(m) || (*m->valuestring && (!ip.fromString(m->valuestring) || ip.type() != IPv4))) good = false;
+      else p[n++] = *m->valuestring ? (uint32_t)ip : 0;   // "" = unused
+    }
+    if (!good) { err = "wan.probe must be a list of up to 2 IPv4 addresses"; return false; }
+    memcpy(u.probe, p, sizeof(p));
+  }
+  if (!getNum(o, "probe_s", u.probeS, 2, 10, err) || !getNum(o, "fail_n", u.failN, 1, 10, err) ||
+      !getNum(o, "ok_n", u.okN, 1, 10, err) || !getNum(o, "failback_s", u.failbackS, 0, 3600, err))
+    return false;
+  v = cJSON_GetObjectItemCaseSensitive(o, "wifi_standby");
+  if (v) {
+    s = cJSON_IsString(v) ? v->valuestring : "";
+    if (!strcasecmp(s, "hot")) u.wifiCold = false;
+    else if (!strcasecmp(s, "cold")) u.wifiCold = true;
+    else { err = String("wan.wifi_standby: unknown value '") + s + "' (hot or cold)"; return false; }
+  }
+  return true;
+}
+
+static bool ulSame(const UlAddr &a, const UlAddr &b) {
+  return a.dhcp == b.dhcp && a.ip == b.ip && a.mask == b.mask && a.gw == b.gw && a.dns1 == b.dns1 && a.dns2 == b.dns2;
+}
+
+// One addressing field given both as a legacy wan key and in wan.ifs.<primary>, each compared
+// with the running config: a change made in one place only is kept (in prim). False when both
+// places were changed to different values.
+template <typename T> static bool mergeLegacyField(T legacy, T legacyWas, T &prim, T primWas) {
+  if (legacy == legacyWas || legacy == prim) return true;   // the copy is unchanged, or agrees
+  if (prim != primWas) return false;
+  prim = legacy;
+  return true;
+}
+
+// Every section of `root` on top of `c` (a copy of `base`): type and range checks only,
+// the cross-field rules are in validate(). posted: see configParse.
+static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, String &err, bool posted) {
   bool ok = true;
   cJSON *o;
   const char *s;
+  bool legacyGiven = false, ifsGiven[WAN_IF_COUNT] = {};
 
   if ((o = cJSON_GetObjectItem(root, "sys"))) {
     char oldPass[64];
@@ -643,9 +880,12 @@ bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, 
          getNum(o, "wan_watchdog_min", c->sys.wanWatchdogMin, 0, 1440, err);
   }
   if (ok && (o = cJSON_GetObjectItem(root, "wan"))) {
+    for (const char *k : {"dhcp", "ip", "mask", "gw", "dns1", "dns2"})
+      legacyGiven |= cJSON_GetObjectItemCaseSensitive(o, k) != nullptr;
     getBool(o, "dhcp", c->wan.dhcp);
     ok = getIp(o, "ip", c->wan.ip, err) && getIp(o, "mask", c->wan.mask, err) && getIp(o, "gw", c->wan.gw, err) &&
-         getIp(o, "dns1", c->wan.dns1, err) && getIp(o, "dns2", c->wan.dns2, err);
+         getIp(o, "dns1", c->wan.dns1, err) && getIp(o, "dns2", c->wan.dns2, err) &&
+         uplinksFromJson(o, c->ul, ifsGiven, err);
   }
   if (ok && (o = cJSON_GetObjectItem(root, "eth"))) {
     if ((s = jstr(o, "mode")) && !ethModeFrom(s, c->eth.mode)) { err = String("eth.mode: unknown value '") + s + "'"; ok = false; }
@@ -716,6 +956,64 @@ bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, 
       c->pfCount++;
     }
   }
+
+  // Which uplink block the legacy wan keys address, now that the modes and order are final.
+  // Old tools send only the legacy keys, meaning the primary.
+  WanIf p = configWanIf(*c);
+  if (ok && p != WAN_NONE && !ifsGiven[wanIdx(p)]) {
+    if (legacyGiven) ulFromWan(c->ul.ifs[wanIdx(p)], c->wan);
+    // a single-WAN config moved to another interface: its one address block moves along (not
+    // when the old WAN stays on as a second uplink: it keeps that block, and two uplinks with
+    // the same static address would be refused)
+    else if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1)
+      ulFromWan(c->ul.ifs[wanIdx(p)], base.wan);
+  } else if (ok && p != WAN_NONE && legacyGiven && posted) {
+    // Both given: a whole document (GET /api/config, a backup, the `config` output) carries the
+    // legacy keys as a copy of wan.ifs.<primary>, and a tool that knows only the legacy keys edits
+    // that copy. Compared with the running config: a changed copy beside an unchanged
+    // wan.ifs.<primary> is the primary's new block, also when the document moves the WAN. Such a
+    // tool (the 1.2.0 page after an OTA, a read-modify-write script) that moves a single WAN
+    // without editing either copy leaves the old WAN's block in the legacy keys: it moves along,
+    // as it does without wan.ifs. With both changed, each field is taken from where it changed,
+    // and one changed differently in both is refused instead of one change being dropped
+    // silently. (At boot wan.ifs wins: when a repair moved the primary, the stored legacy keys
+    // still copy the old one.)
+    UlAddr l, lw;   // the legacy keys as posted, and as the running config has them
+    ulFromWan(l, c->wan);
+    ulFromWan(lw, base.wan);
+    UlAddr &u = c->ul.ifs[wanIdx(p)];
+    const UlAddr &uw = base.ul.ifs[wanIdx(p)];
+    if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1 && ulSame(l, lw) &&
+        ulSame(u, uw)) {
+      u = lw;   // the one WAN moved, neither copy changed
+    } else if (!ulSame(l, lw) && ulSame(u, uw)) {
+      u = l;   // only the copy changed
+    } else if (!ulSame(l, lw)) {   // both changed
+      const char *clash = !mergeLegacyField(l.dhcp, lw.dhcp, u.dhcp, uw.dhcp) ? "dhcp" :
+                          !mergeLegacyField(l.ip, lw.ip, u.ip, uw.ip) ? "ip" :
+                          !mergeLegacyField(l.mask, lw.mask, u.mask, uw.mask) ? "mask" :
+                          !mergeLegacyField(l.gw, lw.gw, u.gw, uw.gw) ? "gw" :
+                          !mergeLegacyField(l.dns1, lw.dns1, u.dns1, uw.dns1) ? "dns1" :
+                          !mergeLegacyField(l.dns2, lw.dns2, u.dns2, uw.dns2) ? "dns2" : nullptr;
+      if (clash) {
+        err = String("wan.") + clash + " and wan.ifs." + wanIfName(p) + "." + clash +
+              " disagree (the top-level wan keys are a copy of the primary uplink's): change only one of them";
+        ok = false;
+      }
+    }
+  }
+  if (ok && p == WAN_NONE && legacyGiven && !ifsGiven[0] && !ifsGiven[1] && !ifsGiven[2])
+    for (UlAddr &a : c->ul.ifs) ulFromWan(a, c->wan);   // no uplink yet: keep the block for later
+  if (ok && p != WAN_NONE) ulToWan(c->wan, c->ul.ifs[wanIdx(p)]);
+  return ok;
+}
+
+bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, String &err, bool posted) {
+  cJSON *root = cJSON_Parse(json);
+  if (!root) { err = "malformed JSON"; return false; }
+  if (!cJSON_IsObject(root)) { cJSON_Delete(root); err = "config must be a JSON object"; return false; }
+  RouterConfig *c = new RouterConfig(base);
+  bool ok = parseInto(root, base, c, err, posted);
   cJSON_Delete(root);
 
   if (ok) ok = validate(*c, err);
@@ -741,10 +1039,26 @@ static bool hasSharePortForward(cJSON *root) {
   return false;
 }
 
+// Section `name` of a config tree (case-insensitive, like configParse), created or
+// replaced when it is missing or not an object.
+static cJSON *jsonSection(cJSON *root, const char *name) {
+  cJSON *o = cJSON_GetObjectItem(root, name);
+  if (!cJSON_IsObject(o)) {
+    cJSON_DeleteItemFromObject(root, name);
+    o = cJSON_AddObjectToObject(root, name);
+  }
+  return o;
+}
+static void jsonSet(cJSON *o, const char *key, cJSON *v) {
+  cJSON_DeleteItemFromObjectCaseSensitive(o, key);
+  cJSON_AddItemToObject(o, key, v);
+}
+
 // Boot-time repair of a saved config that no longer validates. Each step keeps
 // as much as possible and re-validates:
 //   0) targeted fixes, only where they apply: turn client-list sharing off if UDP 5356
-//      is port-forwarded; move a Wi-Fi AP channel of 12 or 13 to 11,
+//      is port-forwarded; move a Wi-Fi AP channel of 12 or 13 to 11; keep one uplink
+//      on one-uplink firmware; turn the DNS proxy on when there are several uplinks,
 //   1) drop the port-forward rules,
 //   2) turn off Ethernet (pins / LAN settings),
 //   3) reset each LAN segment's addressing to its default,
@@ -758,13 +1072,7 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
   for (int step = 0; step <= 4 && !ok; step++) {
     if (step == 0) {
       if (hasSharePortForward(root)) {
-        cJSON *sy = cJSON_GetObjectItem(root, "sys");
-        if (!cJSON_IsObject(sy)) {
-          cJSON_DeleteItemFromObject(root, "sys");
-          sy = cJSON_AddObjectToObject(root, "sys");
-        }
-        cJSON_DeleteItemFromObjectCaseSensitive(sy, "share_clients");
-        cJSON_AddBoolToObject(sy, "share_clients", false);
+        jsonSet(jsonSection(root, "sys"), "share_clients", cJSON_CreateFalse());
         fixed = "client-list sharing turned off (UDP 5356 is port-forwarded)";
       }
       // channels 12-13 were accepted before, but the AP never started on them
@@ -775,6 +1083,32 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
         fixed += "Wi-Fi AP channel " + String((int)ch->valuedouble) + " changed to " + String(WIFI_MAX_CHANNEL);
         cJSON_ReplaceItemInObjectCaseSensitive(w, "ap_channel", cJSON_CreateNumber(WIFI_MAX_CHANNEL));
       }
+      // Uplink rules, judged on the parsed modes (a missing key means the default one)
+      RouterConfig *t = new RouterConfig(def);
+      String e0;
+      if (parseInto(root, def, t, e0, false)) {
+        WanIf ul[WAN_IF_COUNT];
+        int wans = configUplinks(*t, ul);
+        // More uplinks than this firmware runs, e.g. a multi-uplink config after a switch to
+        // the Morse backend. Only one-uplink (Morse) firmware gets here, as there are three
+        // interfaces: keep HaLow, the reason to run that backend, else the first in wan.order.
+        if (wans > configMaxUplinks()) {
+          WanIf keep = configIsUplink(*t, WAN_HALOW) ? WAN_HALOW : ul[0];
+          for (int u = 0; u < wans; u++) {
+            if (ul[u] != keep)   // the interface names are the section names
+              jsonSet(jsonSection(root, wanIfName(ul[u])), "mode", cJSON_CreateString(ul[u] == WAN_WIFI ? "ap" : "off"));
+          }
+          wans = 1;
+          if (fixed.length()) fixed += ", ";
+          fixed += String("kept only the ") + wanIfLabel(keep) + " uplink (this firmware supports one)";
+        }
+        if (wans > 1 && !t->sys.dnsProxy) {
+          jsonSet(jsonSection(root, "sys"), "dns_proxy", cJSON_CreateTrue());
+          if (fixed.length()) fixed += ", ";
+          fixed += "DNS proxy turned on (needed with several uplinks)";
+        }
+      }
+      delete t;
       if (!fixed.length()) continue;
     }
     if (step == 1) cJSON_DeleteItemFromObject(root, "port_forwards");
@@ -936,7 +1270,7 @@ bool configSave() { return saveConfig(cfg); }
 // struct and a "save without reboot" cannot leave the device in a mixed state.
 bool configSaveJson(const char *json, String &err) {
   RouterConfig *n = new RouterConfig();
-  bool ok = configParse(json, cfg, *n, err);
+  bool ok = configParse(json, cfg, *n, err, true);
   if (ok && !saveConfig(*n)) { err = "saving to flash failed"; ok = false; }
   delete n;
   return ok;

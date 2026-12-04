@@ -15,6 +15,7 @@
 // Sharing protocol (UDP 5356, unauthenticated: display data only):
 //  REPORT  unit -> its WAN gateway, every 10 s and at most every 2 s on change:
 //          this unit + its devices + the subtrees its downstream units reported.
+//          With several uplinks: the active uplink's gateway, sent out of that uplink.
 //  NETWORK gateway -> the reporting unit: the gateway's merged view of the
 //          whole network (minus what the receiver reported itself).
 // Each datagram is a self-contained JSON object of at most 1400 bytes (no IP
@@ -42,6 +43,8 @@
 #include "logbuf.h"
 #include "usbnet.h"
 #include "dhcpkeep.h"
+#include "uplinks.h"
+#include "uplink_wrap.h"
 
 static const char *const kIfName[CIF_COUNT] = {"eth", "wifi", "halow", "usb"};
 const char *clientIfName(uint8_t iface) { return iface < CIF_COUNT ? kIfName[iface] : "?"; }
@@ -433,6 +436,9 @@ static void hookScan() {
 static void hookCb(void *) { hookScan(); }
 
 void clientsDhcpServerStarted() { tcpip_callback(hookCb, nullptr); }
+// Never the blocking post from the tcpip thread: once RX has filled its mbox, the thread
+// would wait on itself forever.
+void clientsDhcpServerStartedT() { hookScan(); }
 
 // ARP: shows LAN devices with static addresses (and anything without a lease).
 static void arpScan(uint32_t now) {
@@ -523,6 +529,7 @@ static void openCb(void *) {
 struct TxBatch {
   uint32_t dst;
   uint8_t n;
+  bool viaUplink;   // dst is our WAN gateway (a REPORT)
   uint16_t len[MAX_PARTS];
   char data[MAX_PARTS][DGRAM_MAX];
 };
@@ -533,11 +540,19 @@ static void txCb(void *arg) {
     ip_addr_t dst;
     ip_addr_set_ip4_u32(&dst, b->dst);
     IP_SET_TYPE(&dst, IPADDR_TYPE_V4);
+    // With several uplinks a REPORT leaves through the active uplink (as the last routing pass
+    // published it), so the parent lists this unit at that uplink's address: routing could pick a
+    // standby whose subnet also holds the gateway. Only while the batch is for that uplink (dst is
+    // its gateway): when a switch's routing pass could not be posted yet, dst routes as usual.
+    struct netif *o = b->viaUplink && uplinksMulti() ? g_ulActive : nullptr;
+    if (o && (!netif_is_up(o) || !ip4_addr_get_u32(netif_ip4_addr(o)) || ip4_addr_get_u32(netif_ip4_gw(o)) != b->dst))
+      o = nullptr;
     for (int i = 0; i < b->n; i++) {
       struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, b->len[i], PBUF_RAM);
       if (!p) break;
       memcpy(p->payload, b->data[i], b->len[i]);
-      udp_sendto(s_pcb, p, &dst, CLIENTS_PORT);
+      if (o) udp_sendto_if(s_pcb, p, &dst, CLIENTS_PORT, o);
+      else udp_sendto(s_pcb, p, &dst, CLIENTS_PORT);
       pbuf_free(p);
     }
   }
@@ -590,6 +605,8 @@ static View *s_down = nullptr;   // MAX_DOWN downstream subtrees, keyed by sende
 static View *s_up = nullptr;     // view received from our WAN gateway
 static Stage *s_stage = nullptr;
 static uint16_t s_msgId = 0;
+static uint32_t s_repLastMs = 0;              // last REPORT sent (reportTick), 0 = send now
+static volatile bool s_upChanged = false;     // clientsUplinkChanged() -> clientsLoop
 
 static bool fresh(const View &v, uint32_t now) { return v.src && now - v.rxMs < VIEW_TTL_MS; }
 
@@ -848,12 +865,14 @@ struct PartWriter {
 
 // Send the merged view (as built) to dst. skip: a downstream view whose units
 // (and their devices) are left out because the receiver reported them itself.
-static void sendMerged(uint32_t dst, const char *type, const View *skip) {
+// viaUplink: dst is our WAN gateway, reached over the active uplink (see txCb).
+static void sendMerged(uint32_t dst, const char *type, const View *skip, bool viaUplink) {
   TxBatch *b = (TxBatch *)heap_caps_malloc(sizeof(TxBatch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!b) b = (TxBatch *)malloc(sizeof(TxBatch));
   if (!b) return;
   b->dst = dst;
   b->n = 0;
+  b->viaUplink = viaUplink;
   PartWriter w;
   w.b = b;
   w.type = type;
@@ -985,7 +1004,7 @@ static void commitReport(Stage &st, uint32_t now) {
     slot->replyMs = now;
     budgetN++;
     buildMerged(true, now);
-    sendMerged(slot->src, "net", slot);
+    sendMerged(slot->src, "net", slot, false);
   }
 }
 
@@ -1045,15 +1064,16 @@ static void handleDatagram(const RxSlot &rx, uint32_t now) {
 }
 
 static void reportTick(uint32_t now) {
-  static uint32_t lastMs = 0, lastSig = 0, lastGw = 0;
+  static uint32_t lastSig = 0, lastGw = 0;
   uint32_t gw = netWanGateway();
-  if (!gw) { lastMs = 0; return; }
+  if (!gw) { s_repLastMs = 0; return; }
   buildMerged(false, now);
   uint32_t sig = mergedSignature();
-  bool due = !lastMs || gw != lastGw || now - lastMs >= REPORT_MS || (sig != lastSig && now - lastMs >= REPORT_MIN_MS);
+  bool due = !s_repLastMs || gw != lastGw || now - s_repLastMs >= REPORT_MS ||
+             (sig != lastSig && now - s_repLastMs >= REPORT_MIN_MS);
   if (!due) return;
-  sendMerged(gw, "rep", nullptr);
-  lastMs = now ? now : 1;
+  sendMerged(gw, "rep", nullptr, true);
+  s_repLastMs = now ? now : 1;
   lastSig = sig;
   lastGw = gw;
 }
@@ -1145,6 +1165,8 @@ bool clientsDnsLookup(const char *q, uint32_t *ip) {
 // Written by hand: a cJSON tree for a few hundred devices would take tens of KB
 // of small internal-RAM allocations. Every string written here is sanitised
 // ([A-Za-z0-9.+:-] only), so none needs escaping.
+void clientsUplinkChanged() { s_upChanged = true; }
+
 String clientsJson() {
   if (!s_mu) return "{\"self\":\"\",\"share\":false,\"units\":[],\"devices\":[]}";
   uint32_t now = millis();
@@ -1224,6 +1246,22 @@ void clientsLoop() {
     portENTER_CRITICAL(&s_rxMux);
     s_rxTail = (t + 1) % RX_SLOTS;
     portEXIT_CRITICAL(&s_rxMux);
+  }
+
+  // after the drain, so a NETWORK from the old parent still in the ring cannot refill s_up
+  // (every BASE uses the same gateway IP, so its source address cannot tell them apart)
+  if (s_upChanged) {
+    s_upChanged = false;
+    if (s_up) {
+      s_up->src = 0;
+      s_up->rxMs = 0;
+      s_up->nUnits = 0;
+      s_up->nDev = 0;
+    }
+    for (int i = 0; s_stage && i < STAGES; i++)
+      if (s_stage[i].type == 2) s_stage[i].type = 0;   // half-reassembled NETWORK from the old parent
+    s_repLastMs = 0;   // REPORT to the new parent on the next tick; it answers with its NETWORK
+    rebuildDns(now);   // drop the old parent's .lan names now
   }
 
   static uint32_t lastTick = 0;

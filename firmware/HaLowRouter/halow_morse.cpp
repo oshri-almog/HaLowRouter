@@ -4,6 +4,8 @@
 // license check and with every error checked instead of asserted):
 //   mmhal_init -> mmwlan_init -> regulatory channel list -> power save off ->
 //   mmwlan_boot -> [TX power override] -> mmipal_init -> link callback -> mmwlan_sta_enable
+// The STA association args and re-association / retarget live in halow_sta.cpp (shared
+// with the Heltec backend); this task is their owner on this backend.
 // The event loop / tcpip thread are created by netmgr (Network.begin()) before this runs.
 //
 // This translation unit is empty unless the firmware is built with HLR_HALOW_MORSE=1.
@@ -21,12 +23,10 @@
 #include "mmhal.h"
 #include "logbuf.h"
 #include "memguard.h"
+#include "halow_sta.h"
 
 #ifndef HLR_HALOW_SUBBANDS
 #define HLR_HALOW_SUBBANDS 1   // 0: mmwlan_set_subbands_enabled(false) (fallback for some BCFs)
-#endif
-#ifndef HLR_HALOW_SCAN_LIMIT_S
-#define HLR_HALOW_SCAN_LIMIT_S 30   // reconnect scan back-off limit (SDK default 512 s)
 #endif
 
 HalowMorseClass HalowM;
@@ -98,8 +98,13 @@ static void guardArm(bool on) {
 // Events: driver callbacks only queue a message; the halow task handles them
 // ---------------------------------------------------------------------------
 
-enum : uint32_t { MSG_STA = 1, MSG_LINK = 2, MSG_SCAN = 3 };
+enum : uint32_t { MSG_STA = 1, MSG_LINK = 2, MSG_SCAN = 3, MSG_REASSOC = 4, MSG_TARGET = 5 };
 static inline uint32_t msg(uint32_t type, uint32_t val) { return (type << 24) | (val & 0xFFFFFF); }
+// at most one request of each kind waits in the queue, so requests cannot crowd out driver events
+static volatile bool s_reassocQueued = false, s_targetQueued = false;
+// the last queued re-association could not enable the station (halow_sta.cpp then retries
+// every 10 s); netmgr's watchdog takes this and restarts instead of waiting
+static volatile bool s_reassocFailed = false;
 
 // morse thread: must not block or call mmwlan
 static void staCb(enum mmwlan_sta_state st) {
@@ -169,21 +174,6 @@ static const char *rsnSecurity(const uint8_t *ies, uint16_t len) {
   return "OPEN";
 }
 
-// The AP's operating channel: the regulatory entry of its operating bandwidth that
-// contains the frequency the probe response arrived on (the AP's primary channel).
-static uint16_t chanOf(uint32_t freqHz, uint8_t bw, uint8_t opBw) {
-  const struct mmwlan_s1g_channel_list *cl = s_chanList;
-  if (!cl) return 0;
-  for (unsigned i = 0; opBw && i < cl->num_channels; i++) {
-    const struct mmwlan_s1g_channel &c = cl->channels[i];
-    uint32_t half = (uint32_t)c.bw_mhz * 500000u;
-    if (c.bw_mhz == opBw && freqHz + half > c.centre_freq_hz && freqHz < c.centre_freq_hz + half) return c.s1g_chan_num;
-  }
-  for (unsigned i = 0; i < cl->num_channels; i++)
-    if (cl->channels[i].centre_freq_hz == freqHz && cl->channels[i].bw_mhz == bw) return cl->channels[i].s1g_chan_num;
-  return 0;
-}
-
 // morse thread: copy only, never block
 static void scanRxCb(const struct mmwlan_scan_result *r, void *arg) {
   if ((uint32_t)(uintptr_t)arg != s_scanGen) return;
@@ -197,7 +187,7 @@ static void scanRxCb(const struct mmwlan_scan_result *r, void *arg) {
   e.freqHz = r->channel_freq_hz;
   e.bw = r->bw_mhz;
   e.opBw = r->op_bw_mhz;
-  e.chan = chanOf(r->channel_freq_hz, r->bw_mhz, r->op_bw_mhz);
+  e.chan = halowChanOf(s_chanList, r->channel_freq_hz, r->bw_mhz, r->op_bw_mhz);
   strlcpy(e.sec, r->ies ? rsnSecurity(r->ies, r->ies_len) : "OPEN", sizeof(e.sec));
   portENTER_CRITICAL(&s_mux);
   int k = 0;
@@ -309,6 +299,7 @@ static bool bringUp() {
   if (!s_chanList) { fail("region %s is not in the regulatory database", p.region); return false; }
   enum mmwlan_status st = mmwlan_set_channel_list(s_chanList);
   if (st != MMWLAN_SUCCESS) { fail("mmwlan_set_channel_list failed (status %d)", (int)st); return false; }
+  halowStaSetChannelList(s_chanList);
   // WAKE / BUSY are not fitted on the XIAO module: with power save on the driver stalls.
   // Off on every Morse build (a router wants it off anyway).
   enum mmwlan_status ps = mmwlan_set_power_save_mode(MMWLAN_PS_DISABLED);
@@ -375,21 +366,9 @@ static bool bringUp() {
   if (s_nifSem && tcpip_callback(findNetifCb, nullptr) == ERR_OK) xSemaphoreTake(s_nifSem, pdMS_TO_TICKS(2000));
   if (!s_snap.nif) logf("halow: warning: MM netif not found after mmipal_init");
 
-  struct mmwlan_sta_args sa = MMWLAN_STA_ARGS_INIT;
-  size_t sl = strnlen(p.ssid, sizeof(sa.ssid));
-  memcpy(sa.ssid, p.ssid, sl);
-  sa.ssid_len = sl;
-  if (p.pass[0]) {
-    sa.security_type = MMWLAN_SAE;
-    strlcpy(sa.passphrase, p.pass, sizeof(sa.passphrase));
-    sa.passphrase_len = strlen(sa.passphrase);
-  } else {
-    sa.security_type = MMWLAN_OPEN;   // empty passphrase, never NULL
-  }
-  sa.scan_interval_limit_s = HLR_HALOW_SCAN_LIMIT_S;
   s_status = WL_DISCONNECTED;
-  st = mmwlan_sta_enable(&sa, staCb);
-  memset(sa.passphrase, 0, sizeof(sa.passphrase));
+  st = halowStaStart(p.ssid, p.pass, nullptr, staCb);
+  memset(s_p.pass, 0, sizeof(s_p.pass));   // halow_sta keeps the one copy re-association needs
   if (st != MMWLAN_SUCCESS) {
     s_status = WL_STOPPED;
     fail("mmwlan_sta_enable failed (status %d)", (int)st);
@@ -429,18 +408,32 @@ static void halowTask(void *) {
             break;
         }
       } else if (type == MSG_LINK) {
-        s_status = val ? WL_CONNECTED : WL_IDLE_STATUS;
+        // link down only demotes "connected": after STA_DISABLED (e.g. while re-associating)
+        // it must not make the station look associated again
+        if (val) s_status = WL_CONNECTED;
+        else if (s_status == WL_CONNECTED) s_status = WL_IDLE_STATUS;
         ev = val ? HLR_HEV_GOT_IP : HLR_HEV_LOST_IP;
       } else if (type == MSG_SCAN) {
         startScan();
+      } else if (type == MSG_REASSOC || type == MSG_TARGET) {
+        if (type == MSG_REASSOC) s_reassocQueued = false;
+        else s_targetQueued = false;
+        // a reset inside the driver calls counts toward the bring-up guard (3 in a row -> PAUSED)
+        bool arm = !disarmAt;
+        if (arm) guardArm(true);
+        if (type == MSG_REASSOC) s_reassocFailed = halowStaReassociate("watchdog") != MMWLAN_SUCCESS;
+        else halowStaApplyTarget();
+        if (arm) guardArm(false);
       }
       if (ev >= 0) {
         HEAPWATCH(HalowM.eventName((HlrHalowEvent)ev));
         refreshSnapshot();
         if (s_cb) s_cb((HlrHalowEvent)ev);
       }
+      if (type == MSG_STA) halowStaService();   // association change (BSSID read right after CONNECTED)
     } else {
       refreshSnapshot();
+      halowStaService();   // enable retries, a BSSID that was not readable yet
     }
     if (disarmAt && (int32_t)(millis() - disarmAt) >= 0) {
       guardArm(false);
@@ -636,6 +629,31 @@ int HalowMorseClass::scan(HalowScanEntry *out, int max, uint32_t timeoutMs, Stri
   if (st == 4) { err = "scan request rejected by the driver"; return -1; }
   if (st == 3 && n == 0) { err = "scan rejected (radio busy, try again)"; return -1; }
   return n;
+}
+
+static bool postRequest(volatile bool &queued, uint32_t type) {
+  if (s_state != HalowMorseClass::RUNNING) return false;
+  if (queued) return true;
+  queued = true;
+  uint32_t m = msg(type, 0);
+  if (xQueueSend(s_q, &m, 0) != pdTRUE) {
+    queued = false;
+    return false;
+  }
+  return true;
+}
+
+bool HalowMorseClass::reassociate() { return postRequest(s_reassocQueued, MSG_REASSOC); }
+
+bool HalowMorseClass::takeReassocFailed() {
+  bool f = s_reassocFailed;
+  s_reassocFailed = false;
+  return f;
+}
+
+bool HalowMorseClass::retarget(const uint8_t bssid[6]) {
+  halowStaSetTarget(bssid);
+  return postRequest(s_targetQueued, MSG_TARGET);
 }
 
 void HalowMorseClass::testArmGuardAndRestart() {

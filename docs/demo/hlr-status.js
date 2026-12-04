@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: SIMULATION of the firmware's status output.
  *
- * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.2.0 unit
+ * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.3.0 unit
  * would return, from the demo's configuration, so the real web UI (served from GitHub Pages
  * with demo.js intercepting /api/*) behaves like a live unit:
  *
@@ -10,15 +10,22 @@
  *   HLR.channels(region, board)      GET /api/channels     netChannelsJson()      netmgr.cpp
  *   HLR.scanHalow(cfg, board)        GET /api/scan/halow   netHalowScanJson()     netmgr.cpp
  *   HLR.scanWifi(cfg, board)         GET /api/scan/wifi    netWifiScanJson()      netmgr.cpp
- *   HLR.ping(host, cfg, board)       GET /api/ping         handlePing()           webui.cpp
+ *   HLR.ping(host, cfg, board, count, rt)  GET /api/ping   handlePing()           webui.cpp
+ *   HLR.uplinkUse(cfg, board, rt, iface)   POST /api/uplink/use  uplinksUse()    webui.cpp, uplinks.cpp
  *   HLR.bootLog(cfg, board, reason, opts)  boot lines of /api/log (logf formats of setup() and netBegin());
  *                                    opts.usbPaused as rt.usbPaused
  *
- *   board: "rc32" (Heltec HaLow backend, every feature) or "xiao" (Morse backend: HaLow off/sta,
- *          regions US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet)
- *   rt:    { uptimeS, nowS, resetReason, configWarning, tick, usbPaused }  (tick = seconds since page load;
- *          usbPaused = "maintenance" for the one boot after POST /api/usb/flashmode, or "safe_mode")
- *          With sys.wan_watchdog_min set and the WAN down, the uptime is folded into the watchdog
+ *   board: "rc32" (Heltec HaLow backend, every feature, up to 3 uplinks) or "xiao" (Morse backend:
+ *          HaLow off/sta, regions US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet, one uplink)
+ *   rt:    { uptimeS, nowS, resetReason, configWarning, tick, usbPaused,
+ *            pin, hold, holdUntilS, switches, lastSwitch, lastRestart }
+ *          tick = seconds since page load; usbPaused = "maintenance" for the one boot after POST
+ *          /api/usb/flashmode, or "safe_mode". The rest is the RAM state of the running unit that
+ *          demo.js keeps, from HLR.uplinkUse() and reboots: the uplink chosen with "Use now", the
+ *          uplink the engine stays on until uptime holdUntilS (null = until a restart) after "auto",
+ *          the switches made since boot and the last one ({from, to, reason, at_s}), and the
+ *          restart record ({cause, uptimeS}, sys.last_restart).
+ *          With sys.wan_watchdog_min set and no uplink up, the uptime is folded into the watchdog
  *          period and reset_reason becomes "software" (the unit has restarted itself).
  *
  * The simulated world (all names, MACs and addresses are samples: documentation-style or private
@@ -31,11 +38,13 @@
  *   - remote unit "halow-router-dd60": a HaLow client of SSID "HaLowRouter" / "halowrouter" (US),
  *     sharing its clients camera, nas (Ethernet) and tablet (Wi-Fi)
  *   - LAN devices: phone and laptop on Wi-Fi, a printer on an Ethernet LAN, "usb-pc" on USB.
- *     A unit whose uplink is HaLow plays the remote role: tablet on Wi-Fi, camera and nas on
+ *     A unit with a HaLow uplink plays the remote role: tablet on Wi-Fi, camera and nas on
  *     Ethernet.
  * Links come up only when the configuration would really work (matching SSID / password /
  * region / channel, pins of the W5500 hat, DHCP on, ...); everything else reports "down" or
- * "not connected" exactly like the firmware does.
+ * "not connected" exactly like the firmware does. Every network reaches the internet, so with
+ * several uplinks each linked one passes its probes: it is checked for wan.ok_n rounds after
+ * the start, then healthy.
  *
  * Plain ES2019, no modules, no libraries.
  */
@@ -43,9 +52,27 @@
   'use strict';
   var HLR = window.HLR = window.HLR || {};
 
-  var FW = '1.2.0';
+  var FW = '1.3.0';
   var ZERO = '0.0.0.0';
   var ZERO_MAC = '00:00:00:00:00:00';
+
+  // ------------------------------------------------------------------ uplinks (config.h, uplinks.cpp)
+
+  var UL_ORDER = ['eth', 'halow', 'wifi'];   // the default wan.order
+  var UL_KEYS = ['dhcp', 'ip', 'mask', 'gw', 'dns1', 'dns2'];   // one uplink's addressing
+  var UL_LABEL = { eth: 'Ethernet', wifi: 'Wi-Fi client', halow: 'HaLow client' };   // wanIfLabel
+  var LAN_LABEL = { eth: 'Ethernet LAN', wifi: 'Wi-Fi AP LAN', halow: 'HaLow LAN', usb: 'USB LAN' };   // netLanLabel
+  var TIER = { healthy: 3, checking: 2, failed: 1 };   // tierOf(): the other states are not usable
+  var UL_RTT = { eth: [2, 24], wifi: [6, 36], halow: [17, 63] };   // probe round trips (ms): gateway, internet
+  var LINK_S = 3;            // start -> an uplink's link is up with its address (several uplinks)
+  var ANTIFLAP_S = 10;       // automatic switches at least this far apart
+  var BOOT_FAILBACK_S = 90;  // failback without the wan.failback_s hold this long after the start
+  var COLD_BOOT_S = 30;      // a cold Wi-Fi standby is not wanted while the uplinks ahead still start
+  function isUplink(c, k) {   // configIsUplink(): the interface is in a client role
+    if (k === 'eth') return c.eth.mode === 'wan';
+    if (k === 'wifi') return c.wifi.mode === 'sta' || c.wifi.mode === 'apsta';
+    return k === 'halow' && (c.halow.mode === 'sta' || c.halow.mode === 'mesh_point');
+  }
 
   // ------------------------------------------------------------------ boards
 
@@ -269,6 +296,18 @@
     return { ip: '192.168.' + third + '.1', mask: '255.255.255.0', dhcp: true, dhcp_start: '192.168.' + third + '.100',
              dhcp_end: '192.168.' + third + '.199', lease_min: 120, nat: true };
   }
+  function addrDefaults() {
+    return { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0', gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' };
+  }
+  // the top-level keys mirror the primary uplink's addressing; ifs holds every uplink's own
+  function wanDefaults() {
+    var w = addrDefaults();
+    w.order = UL_ORDER.slice();
+    w.ifs = { eth: addrDefaults(), wifi: addrDefaults(), halow: addrDefaults() };
+    w.inet_probe = 'auto'; w.probe = ['1.1.1.1', '8.8.8.8']; w.probe_s = 5; w.fail_n = 3; w.ok_n = 3;
+    w.failback_s = 60; w.wifi_standby = 'hot';
+    return w;
+  }
   // configDefaults() for the board; a stored demo config is laid over it
   function defaults(B) {
     var suffix = B.hostname.slice(-4).toUpperCase();
@@ -276,7 +315,7 @@
       sys: { hostname: B.hostname, admin_user: 'admin', admin_pass: 'admin', ntp: 'pool.ntp.org', tz: 'UTC0',
              remote_admin: false, dns_proxy: true, dns1: ZERO, dns2: ZERO, wan_watchdog_min: 0, mdns: true,
              share_clients: true },
-      wan: { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0', gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' },
+      wan: wanDefaults(),
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20 },
       wifi: { mode: 'ap', ap_ssid: 'HaLowRouter-' + suffix, ap_pass: 'halowsetup', ap_channel: 6, ap_hidden: false,
@@ -297,6 +336,10 @@
   }
   function canon(cfg, B) {
     var c = merge(defaults(B), cfg || {});
+    // a config saved before 1.3.0 has only the top-level block, which addresses its one uplink
+    if (!(cfg && isObj(cfg.wan) && isObj(cfg.wan.ifs))) {
+      UL_ORDER.forEach(function (k) { UL_KEYS.forEach(function (f) { c.wan.ifs[k][f] = c.wan[f]; }); });
+    }
     c.halow.region = String(c.halow.region || '').toUpperCase();
     ['eth', 'wifi', 'halow', 'usb'].forEach(function (k) { c[k].mode = lc(c[k].mode); });
     if (!Array.isArray(c.port_forwards)) c.port_forwards = [];
@@ -307,25 +350,60 @@
   // ------------------------------------------------------------------ the model
   // One description of the unit, used by every endpoint so they agree with each other.
 
-  // WAN watchdog (netLoop): with sys.wan_watchdog_min set, a unit whose WAN stays down reboots
-  // (ESP.restart, reset reason "software") once it has been down longer than that, so its
-  // uptime never runs past one watchdog period. The WAN state does not depend on the uptime,
-  // so the model is built once and, if the watchdog would have fired, rebuilt with the
-  // uptime folded into the period.
+  // WAN watchdog (netLoop): with sys.wan_watchdog_min set, a unit with no uplink up reboots
+  // (netRestart, reset reason "software") once that has lasted longer than the setting, so its
+  // uptime never runs past one watchdog period. Whether an uplink comes up does not depend on
+  // the uptime, so the model is built once and, if the watchdog would have fired, rebuilt with
+  // the uptime folded into the period and the RAM state of the earlier run gone.
   var WD_BOOT_S = 3;   // boot -> first loop() pass that notes the WAN down
+
+  // netUpstreamDnsFor(): the sys.dns override, else the uplink's static servers, else what its
+  // lease gave, else public resolvers
+  function dnsFor(M, k) {
+    var c = M.c, x = M.ul[k];
+    return [0, 1].map(function (i) {
+      var over = i ? c.sys.dns2 : c.sys.dns1;
+      if (nz(over)) return norm(over);
+      if (x && !x.a.dhcp) { var s = i ? x.a.dns2 : x.a.dns1; if (nz(s)) return norm(s); }
+      if (x && nz(x.learned[i])) return x.learned[i];
+      return i ? '8.8.8.8' : '1.1.1.1';
+    });
+  }
+  // switchReason() in uplinks.cpp: why the engine left cur for want
+  function switchReason(M, cur, want) {
+    var a = M.ul[cur];
+    if (a.tier === M.ul[want].tier) return want + ' is ahead in wan.order';   // neither proven yet
+    switch (a.state) {
+      case 'failed': return cur + ' failed: ' + (M.probeOn ? 'internet' : 'gateway') + ' probe ' + M.c.wan.fail_n + 'x';
+      case 'down': return cur + ' link down';
+      case 'refused': return cur + ' refused: subnet overlaps a LAN';
+      case 'checking': return cur + ' not healthy yet';
+      default: return cur + ' unavailable';
+    }
+  }
+  // the later of the switch at the start and the last one made at run time
+  function lastSwitch(M, rt) {
+    var r = rt.lastSwitch, b = M.bootSwitch;
+    return r && (!b || r.at_s >= b.at_s) ? r : b;
+  }
+
   function model(cfgIn, boardIn, rtIn) {
     var rt = rtIn || {};
     var M = model0(cfgIn, boardIn, rt);
     var min = Math.floor(Number(M.c.sys.wan_watchdog_min) || 0);
     M.wdRebooted = false;
-    if (min > 0 && M.wanIf !== 'none' && !M.wan.up) {
+    if (min > 0 && M.active !== 'none' && !M.wan.up) {
       var period = WD_BOOT_S + min * 60 + 1;   // "> min * 60000 ms" down, then restart
       if (M.up >= period) {
         var rt2 = {};
         Object.keys(rt).forEach(function (k) { rt2[k] = rt[k]; });
         rt2.uptimeS = M.up % period;
+        rt2.pin = rt2.hold = '';
+        rt2.switches = 0;
+        rt2.lastSwitch = null;
         M = model0(cfgIn, boardIn, rt2);
         M.wdRebooted = true;
+        M.wdUptime = period;   // the restart record's uptime
       }
     }
     return M;
@@ -339,11 +417,9 @@
     M.base = pickBase(bn, c.sys.hostname);
     M.hnets = halowNets(M.base);
 
-    // configWanIf()
-    M.wanIf = c.eth.mode === 'wan' ? 'eth'
-      : (c.halow.mode === 'sta' || c.halow.mode === 'mesh_point') ? 'halow'
-      : (c.wifi.mode === 'sta' || c.wifi.mode === 'apsta') ? 'wifi' : 'none';
-    M.role = M.wanIf === 'halow' ? 'remote' : 'base';
+    // configUplinks(): the interfaces in a client role, in wan.order; the first is the primary
+    M.order = c.wan.order.filter(function (k) { return isUplink(c, k); });
+    M.role = has(M.order, 'halow') ? 'remote' : 'base';
 
     // ---- Ethernet (ethBegin)
     var e = { mode: c.eth.mode, on: B.eth && c.eth.mode !== 'off', present: false, chip: '' };
@@ -423,40 +499,6 @@
     M.usb.started = M.usb.on && !M.usb.paused;
     M.usb.link = M.usb.started && up >= LOCAL.usb.join;
 
-    // ---- WAN
-    var wan = { iface: M.wanIf, up: false, ip: ZERO, mask: ZERO, gw: ZERO, learned: [ZERO, ZERO], mac: ZERO_MAC, netif: false };
-    var st = !c.wan.dhcp;
-    if (M.wanIf === 'eth' && e.present) {
-      wan.netif = true; wan.mac = B.mac.eth; wan.up = true;
-      if (st) { wan.ip = norm(c.wan.ip); wan.mask = norm(c.wan.mask); wan.gw = norm(c.wan.gw); }
-      else { wan.ip = HOME.ip; wan.mask = HOME.mask; wan.gw = HOME.gw; wan.learned = [HOME.dns, ZERO]; }
-    } else if (M.wanIf === 'wifi' && w.started) {
-      wan.netif = true; wan.mac = B.mac.sta; wan.up = !!w.connected;
-      if (w.connected) {
-        if (st) { wan.ip = norm(c.wan.ip); wan.mask = norm(c.wan.mask); wan.gw = norm(c.wan.gw); }
-        else { wan.ip = w.net.ip; wan.mask = w.net.mask; wan.gw = w.net.gw; wan.learned = [w.net.dns, ZERO]; }
-      } else if (st) { wan.mask = norm(c.wan.mask); wan.gw = norm(c.wan.gw); }
-    } else if (M.wanIf === 'halow' && h.started) {
-      wan.netif = true; wan.mac = B.mac.halow; wan.up = !!h.connected;
-      if (st) { wan.ip = norm(c.wan.ip); wan.mask = norm(c.wan.mask); wan.gw = norm(c.wan.gw); }
-      else if (h.connected) { wan.ip = h.net.ip; wan.mask = h.net.mask; wan.gw = h.net.gw; wan.learned = [h.net.dns, ZERO]; }
-    }
-    if (st && wan.up) wan.learned = [norm(c.wan.dns1), norm(c.wan.dns2)];
-    // netUpstreamDns()
-    wan.dns = [0, 1].map(function (i) {
-      var over = i ? c.sys.dns2 : c.sys.dns1;
-      if (nz(over)) return norm(over);
-      if (M.wanIf !== 'none' && st) { var s = i ? c.wan.dns2 : c.wan.dns1; if (nz(s)) return norm(s); }
-      if (nz(wan.learned[i])) return wan.learned[i];
-      return i ? '8.8.8.8' : '1.1.1.1';
-    });
-    wan.downS = M.wanIf !== 'none' && !wan.up ? Math.max(0, up - WD_BOOT_S) : 0;
-    M.wan = wan;
-    // the upstream side: a HaLowRouter base (shares its network list) reachable as our gateway
-    M.upBase = null;
-    if (M.wanIf === 'halow' && wan.up && h.net && h.net.base &&
-        inNet(wan.ip, BASE_LAN.ip, BASE_LAN.mask) && wan.gw === BASE_LAN.ip) M.upBase = h.net.base;
-
     // ---- LANs (lanActive order: eth, wifi, halow, usb)
     M.lans = [];
     function addLan(iface, l, active, isUp) {
@@ -469,6 +511,110 @@
     addLan('usb', c.usb.lan, M.usb.on, M.usb.link);
     M.lan = {};
     M.lans.forEach(function (x) { M.lan[x.iface] = x; });
+    // netLanOverlap(): the LAN a subnet overlaps (compared with the shorter of the two masks)
+    function lanOverlap(ip, mask) {
+      var a = ipToInt(ip), m = ipToInt(mask), hit = '';
+      if (!a) return '';
+      M.lans.forEach(function (x) {
+        var l = ipToInt(x.l.ip), mm = (m & ipToInt(x.l.mask)) >>> 0;
+        if (!hit && ((a & mm) >>> 0) === ((l & mm) >>> 0)) hit = LAN_LABEL[x.iface];
+      });
+      return hit;
+    }
+
+    // ---- uplinks: every interface in a client role (uplinksDecide, the engine in uplinks.cpp)
+    // The network each one joins: the home router on the Ethernet port, a 2.4 GHz or a HaLow network.
+    var reach = { eth: e.present ? HOME : null, wifi: w.connected ? w.net : null, halow: h.connected ? h.net : null };
+    var started = { eth: e.present, wifi: w.started, halow: h.started };
+    var L = {};
+    M.order.forEach(function (k, i) {
+      L[k] = { k: k, prio: i + 1, a: c.wan.ifs[k], present: !!started[k], net: reach[k],
+               mac: B.mac[k === 'wifi' ? 'sta' : k] };
+    });
+    M.ul = L;
+    M.present = M.order.filter(function (k) { return L[k].present; });
+    // the engine runs with two or more present uplinks; the Morse backend has none
+    M.multi = !B.morse && M.present.length >= 2;
+    M.probeOn = c.wan.inet_probe === 'on' || (c.wan.inet_probe !== 'off' && M.order.length >= 2);   // configInetProbeOn
+    var okS = (Number(c.wan.ok_n) || 3) * (Number(c.wan.probe_s) || 5);   // wan.ok_n passed rounds make it healthy
+    // A cold Wi-Fi standby (wan.wifi_standby) stays parked while another uplink will do; with
+    // none it connects once the start-up time is over.
+    M.coldEff = M.multi && c.wan.wifi_standby === 'cold' && !!L.wifi && L.wifi.present && M.present[0] !== 'wifi';
+    var others = M.present.some(function (k) {
+      var n = L[k].net;
+      return k !== 'wifi' && n && !lanOverlap(L[k].a.dhcp ? n.ip : L[k].a.ip, L[k].a.dhcp ? n.mask : L[k].a.mask);
+    });
+    M.order.forEach(function (k) {
+      var x = L[k], a = x.a, n = x.net;
+      x.parkedUntil = k === 'wifi' && M.coldEff ? (others ? Infinity : COLD_BOOT_S) : 0;
+      x.linkAt = n && x.present && x.parkedUntil !== Infinity ? x.parkedUntil + (M.multi ? LINK_S : 0) : null;
+      x.addr = a.dhcp ? (n ? [n.ip, n.mask, n.gw] : [ZERO, ZERO, ZERO]) : [norm(a.ip), norm(a.mask), norm(a.gw)];
+      var linked = x.linkAt != null && up >= x.linkAt;
+      // A lease inside a LAN's subnet is refused; the Wi-Fi client is parked for it, which
+      // drops its link (single uplink: no engine, used as it is)
+      x.overlap = M.multi && linked ? lanOverlap(x.addr[0], x.addr[1]) : '';
+      x.link = linked && !(k === 'wifi' && x.overlap);
+      if (!x.present) x.state = 'absent';
+      else if (!M.multi) x.state = x.link ? 'healthy' : 'down';
+      else if (x.overlap) x.state = 'refused';
+      else if (up < x.parkedUntil) x.state = 'cold';
+      else if (!x.link) x.state = 'down';
+      else x.state = up < x.linkAt + okS ? 'checking' : 'healthy';
+      x.tier = TIER[x.state] || 0;
+      x.healthyAt = x.linkAt == null ? null : x.linkAt + okS;
+      x.since = x.state === 'healthy' ? x.healthyAt : x.state === 'checking' || x.state === 'refused' ? x.linkAt
+        : x.state === 'down' && x.parkedUntil && up >= x.parkedUntil ? x.parkedUntil : 0;
+      // the netif's address: a lease while linked; a static one as configured (a Wi-Fi client's IP
+      // only while connected); the DNS servers it came with
+      x.ip = x.mask = x.gw = ZERO;
+      x.learned = [ZERO, ZERO];
+      if (!x.present) return;
+      if (!a.dhcp) {
+        x.mask = x.addr[1]; x.gw = x.addr[2];
+        if (x.link || k !== 'wifi') x.ip = x.addr[0];
+        if (x.link) x.learned = [norm(a.dns1), norm(a.dns2)];
+      } else if (x.link) {
+        x.ip = x.addr[0]; x.mask = x.addr[1]; x.gw = x.addr[2];
+        x.learned = [n.dns, ZERO];
+      }
+    });
+    if (L.wifi && !L.wifi.link) w.connected = false;   // parked by the engine, or not up yet
+
+    // uplinksDecide(): the first present uplink, or the first configured one if none started;
+    // selectActive(): with several, the best state (healthy > checking > failed), the earlier
+    // one in wan.order on a tie, unless chosen with "Use now". Nothing usable keeps the one in
+    // use. All links come up together, so after the start only a first uplink that is down or
+    // refused hands over (the start switch).
+    var first = M.present[0] || M.order[0] || 'none';
+    M.active = M.best = first;
+    M.pin = '';
+    M.bootSwitch = null;
+    M.failbackIn = null;
+    if (M.multi) {
+      var tb = 0;
+      M.present.forEach(function (k) { if (L[k].tier > tb) { tb = L[k].tier; M.best = k; } });
+      if (M.best !== first) M.bootSwitch = { from: first, to: M.best, reason: switchReason(M, first, M.best), at_s: L[M.best].linkAt };
+      var pin = lc(rt.pin), hold = lc(rt.hold), fb = Number(c.wan.failback_s) || 0, b = L[M.best];
+      if (pin && L[pin] && L[pin].tier >= 2) M.active = M.pin = pin;
+      else if (hold && L[hold] && L[hold].tier >= 2 && L[hold].tier >= tb && (rt.holdUntilS == null || up < rt.holdUntilS)) M.active = hold;
+      else M.active = M.best;
+      // a later healthy uplink in use: the earlier one takes over once healthy for wan.failback_s
+      if (M.active !== M.best && !M.pin && b.tier === 3 && fb && up >= BOOT_FAILBACK_S && b.healthyAt + fb > up) M.failbackIn = b.healthyAt + fb - up;
+    }
+
+    // ---- WAN: the active uplink
+    var A = L[M.active];
+    var wan = { iface: M.active, up: !!(A && A.link), ip: ZERO, mask: ZERO, gw: ZERO, learned: [ZERO, ZERO], mac: ZERO_MAC, netif: false };
+    if (A && A.present) {
+      wan.netif = true; wan.mac = A.mac; wan.ip = A.ip; wan.mask = A.mask; wan.gw = A.gw; wan.learned = A.learned;
+    }
+    wan.dns = dnsFor(M, M.active);
+    wan.downS = M.active !== 'none' && !wan.up ? Math.max(0, up - WD_BOOT_S) : 0;
+    M.wan = wan;
+    // the upstream side: a HaLowRouter base (shares its network list) reachable as our gateway
+    M.upBase = null;
+    if (M.active === 'halow' && wan.up && h.net && h.net.base &&
+        inNet(wan.ip, BASE_LAN.ip, BASE_LAN.mask) && wan.gw === BASE_LAN.ip) M.upBase = h.net.base;
 
     // ---- devices on our LANs (the client registry)
     var devs = [];
@@ -526,7 +672,7 @@
 
   function caps(B) {
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
-             eth: B.eth, halow_scan: true };
+             eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 3 };
   }
 
   function memObj(M, heap) {
@@ -552,6 +698,15 @@
     return o;
   }
 
+  // netWifiStaReason(): why the Wi-Fi client is not connected (an AP + client searches the AP's channel only)
+  function wifiReason(c, w) {
+    var r = w.reason || 0;
+    if (!r) return '';
+    if (r === 201) return c.wifi.mode === 'apsta' ? 'not found on channel ' + c.wifi.ap_channel : 'not found';
+    if (r === 15 || r === 204) return 'wrong password';
+    return 'reason ' + r;
+  }
+
   HLR.status = function (cfg, board, rt) {
     var M = model(cfg, board, rt), B = M.B, c = M.c, t = M.t, rtx = M.rt;
     var w = M.wifi, h = M.halow, e = M.eth, wan = M.wan;
@@ -573,6 +728,11 @@
       cpu_mhz: 240,
       reset_reason: M.wdRebooted ? 'software' : (rtx.resetReason || 'power-on')   // WAN watchdog restart
     };
+    // why the firmware restarted itself (netRestart); without a record, the reset reason
+    var lr = rtx.lastRestart;
+    sys.last_restart = M.wdRebooted ? { cause: 'wan_wd', uptime_s: M.wdUptime }
+      : lr && lr.cause ? { cause: String(lr.cause), uptime_s: Math.floor(Number(lr.uptimeS) || 0) }
+      : { cause: sys.reset_reason, uptime_s: null };
     if (rtx.configWarning) sys.config_warning = String(rtx.configWarning);
     sys.temp_c = f32(B.temp + wob(5, t, 4) / 10);
     // NTP starts once the WAN is up (timeAndMdnsLoop)
@@ -584,8 +744,66 @@
 
     var out = { sys: sys, mem: memObj(M, heap) };
 
-    out.wan = { iface: wan.iface, up: wan.up, proto: c.wan.dhcp ? 'dhcp' : 'static', ip: wan.ip, mask: wan.mask,
-                gw: wan.gw, dns1: wan.dns[0], dns2: wan.dns[1], down_s: wan.downS };
+    // WAN: the active uplink (addUplinkStatus); default_if = where the default route is
+    var A = M.ul[M.active];
+    out.wan = { iface: wan.iface, up: wan.up, proto: (A ? A.a.dhcp : c.wan.dhcp) ? 'dhcp' : 'static', ip: wan.ip,
+                mask: wan.mask, gw: wan.gw, dns1: wan.dns[0], dns2: wan.dns[1], down_s: wan.downS, multi: M.multi,
+                default_if: wan.up ? M.active : 'none' };
+    if (M.multi) {
+      var last = lastSwitch(M, rtx);
+      out.wan.primary = M.present[0];
+      out.wan.health = { healthy: 'ok', checking: 'checking', failed: 'failed' }[A.state] || 'down';
+      out.wan.pinned = M.pin;
+      out.wan.inet_probe = M.probeOn;
+      out.wan.switches = (M.bootSwitch ? 1 : 0) + (Number(rtx.switches) || 0);
+      out.wan.last_switch = last ? { from: last.from, to: last.to, reason: last.reason, at_s: last.at_s } : null;
+      out.wan.failback_in_s = M.failbackIn;
+    }
+
+    // Uplinks in priority order. With one in use, only it (its state is its link) and any whose
+    // interface did not start; with several, the engine's view of each (uplinksStatusJson).
+    var probeS = Number(c.wan.probe_s) || 5;
+    out.uplinks = M.order.filter(function (k) { return M.multi || k === M.active || !M.ul[k].present; }).map(function (k, i) {
+      var x = M.ul[k], d = M.multi || k === M.active ? dnsFor(M, k) : [ZERO, ZERO];
+      var o = { iface: k, prio: x.prio, active: k === M.active, state: x.state, link: x.link, proto: x.a.dhcp ? 'dhcp' : 'static',
+                ip: x.ip, mask: x.mask, gw: x.gw, dns1: d[0], dns2: d[1] };
+      if (!M.multi) {   // nothing is probed
+        o.gw_ok = null; o.gw_rtt_ms = null; o.inet_ok = null; o.inet_rtt_ms = null;
+        return o;
+      }
+      var probing = x.tier > 0, rounds = probing ? Math.floor((M.up - x.linkAt) / probeS) : 0, rtt = UL_RTT[k];
+      var inet = probing && M.probeOn;
+      o.gw_ok = probing ? true : null;
+      o.gw_rtt_ms = probing ? rtt[0] + wob(61 + i, t, 1) : null;
+      o.inet_ok = inet ? true : null;
+      o.inet_rtt_ms = inet ? rtt[1] + wob(64 + i, t, 4) : null;
+      o.fails = 0;
+      o.oks = Math.min(255, rounds);
+      o.since_s = M.up - x.since;
+      o.healthy_s = x.state === 'healthy' ? M.up - x.healthyAt : null;
+      o.failback_in_s = k === M.best ? M.failbackIn : null;
+      o.probes_sent = rounds * (M.probeOn ? 2 : 1);
+      o.probes_ok = o.probes_sent;
+      o.standby = k === 'wifi' && M.coldEff ? 'cold' : 'hot';
+      o.reason = k === 'wifi' && x.state === 'down' ? wifiReason(c, w) : '';
+      o.fault = 'none'; o.fault_left_s = 0; o.fault_set_s = 0; o.fault_drops = 0;   // test faults: serial console only
+      o.overlap = x.overlap;
+      return o;
+    });
+    if (M.multi) {   // allowed, but then both uplinks claim the same on-link subnet
+      out.uplinks.forEach(function (o) {
+        o.same_subnet = out.uplinks.some(function (p) {
+          return p !== o && nz(o.ip) && nz(p.ip) && o.mask === p.mask && inNet(o.ip, p.ip, p.mask);
+        });
+      });
+    }
+
+    // Routing (all builds link the uplink wraps): the configured uplinks that started, the DNS
+    // servers lwIP uses, what the wraps kept from leases (several uplinks)
+    out.routing = { multi: M.multi, wraps: true, present: M.present.slice(), default_blocked: 0, default_foreign: 0,
+                    dns_global: wan.dns.slice(), dns_foreign: 0,
+                    dns_recorded: M.multi ? M.present.filter(function (k) { return M.ul[k].a.dhcp && M.ul[k].link; }).length : 0,
+                    dns_blocked: 0, cb_fail: 0, eth_parked: false, eth_reparks: 0 };
 
     // Ethernet
     var eo = { mode: c.eth.mode, present: e.present, chip: e.present ? e.chip : '', link_detect: true, link: e.present };
@@ -593,7 +811,7 @@
       eo.speed = 100;
       eo.full_duplex = true;
       eo.mac = B.mac.eth;
-      eo.ip = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : wan.ip;
+      eo.ip = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : M.ul.eth.ip;
     }
     out.eth = eo;
 
@@ -618,7 +836,7 @@
           wo.sta_rssi = w.net.rssi + wob(21, t, 3);
           wo.sta_bssid = w.net.bssid;
           wo.sta_channel = w.net.channel;
-          wo.sta_ip = wan.ip;
+          wo.sta_ip = M.ul.wifi.ip;
         }
       }
     }
@@ -632,9 +850,9 @@
     }
     if (h.started) {
       ho.connected = !!h.connected;
-      if (M.wanIf === 'halow') ho.link_check_fails = 0;
+      if (M.ul.halow) ho.link_check_fails = 0;
       ho.mac = B.mac.halow;
-      ho.ip = h.lan ? norm(c.halow.lan.ip) : (h.connected || !c.wan.dhcp ? wan.ip : ZERO);
+      ho.ip = h.lan ? norm(c.halow.lan.ip) : M.ul.halow ? M.ul.halow.ip : ZERO;
       ho.region = c.halow.region;
       ho.morselib = MORSE.lib;
       ho.morse_fw = MORSE.fw;
@@ -686,6 +904,8 @@
         ho.peers = peers;
       }
     }
+    // the link watchdog while HaLow is an uplink (no stuck link in the simulated world)
+    if (M.ul.halow) ho.wd = { fails: 0, reassoc_tried: false, reassocs: 0, stuck_s: 0, restarts: 0, gave_up: false, reboot_in_s: null };
     out.halow = ho;
 
     // USB network adapter (usbnetGetStatus)
@@ -790,7 +1010,7 @@
                        dhcp: d.dhcp, seen: d.seen + bage, lease: null, local: false });
       });
       devices.push({ mac: M.B.mac.halow, ip: wan.ip, iface: 'halow', host: me, rssi: -58 + wob(52, t, 2), unit: b.name,
-                     dhcp: !!M.c.wan.dhcp, seen: 1 + bage, lease: null, local: false });
+                     dhcp: !!M.c.wan.ifs.halow.dhcp, seen: 1 + bage, lease: null, local: false });
       if (dd60) {
         REMOTE.devices.forEach(function (d) {
           devices.push({ mac: d.mac, ip: d.ip, iface: d.iface, host: d.host, rssi: d.rssi ? d.rssi + wob(41, t, 2) : 0,
@@ -858,8 +1078,8 @@
       (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168);
   }
 
-  HLR.ping = function (host, cfg, board, count) {
-    var M = model(cfg, board, { uptimeS: 3600 }), wan = M.wan;
+  HLR.ping = function (host, cfg, board, count, rt) {   // rt: the running unit's, for the uplink in use
+    var M = model(cfg, board, rt || { uptimeS: 3600 }), wan = M.wan;
     host = String(host == null ? '' : host);
     var n = Number(count) || 0;
     n = n <= 0 ? 4 : Math.min(n, 10);
@@ -947,15 +1167,18 @@
     if (remembered) log('dhcp: ' + remembered + ' remembered address' + (remembered === 1 ? '' : 'es'));
 
     // netBegin()
-    log('net: WAN=' + M.wanIf + ' eth=' + c.eth.mode + ' wifi=' + c.wifi.mode + ' halow=' + c.halow.mode + ' usb=' + (M.usb.on ? 'lan' : 'off'));
-    var dhcpWord = c.wan.dhcp ? 'DHCP' : 'static';
+    log('net: uplinks=' + (M.order.length ? M.order.join('>') : 'none') + ' eth=' + c.eth.mode + ' wifi=' + c.wifi.mode +
+        ' halow=' + c.halow.mode + ' usb=' + (M.usb.on ? 'lan' : 'off'));
+    function dhcpWord(k) { return c.wan.ifs[k].dhcp ? 'DHCP' : 'static'; }   // the uplink's own addressing
+    // wifiBegin parks a cold standby behind another uplink by the configuration (uplinksWifiWantedAtBoot)
+    var coldAtBoot = w.sta && c.wan.wifi_standby === 'cold' && M.order.length >= 2 && M.order[0] !== 'wifi';
     var txp = Number(c.halow.tx_power_dbm) || 0;
     if (B.morse) {
       log('rng: SAR-ADC entropy source on (' + (!B.wifi || c.wifi.mode === 'off' ? '2.4 GHz radio off' : 'until Wi-Fi starts') + ')');
       if (h.on) {
         log('halow: morse ' + MORSE.lib + ' fw ' + MORSE.fw + ' chip ' + MORSE.chip + ", BCF '" + MORSE.bcfDesc + "' " + MORSE.bcfVer + ', power save off');
         if (txp) log('halow: max TX power ' + txp + ' dBm (ok)');
-        log("halow: STA '" + c.halow.ssid + "' region " + c.halow.region + ' (' + dhcpWord + '), Morse backend running');
+        log("halow: STA '" + c.halow.ssid + "' region " + c.halow.region + ' (' + dhcpWord('halow') + '), Morse backend running');
       }
     } else if (h.on) {
       if (txp) log('halow: max TX power ' + txp + ' dBm (ok)');
@@ -963,7 +1186,7 @@
       if (h.mode === 'ap') {
         log("halow: AP '" + c.halow.ssid + "' region " + c.halow.region + ' ch ' + c.halow.channel + ' bw ' + c.halow.bw + ' MHz -> ' + ok);
       } else if (h.mode === 'sta') {
-        log("halow: STA connecting to '" + c.halow.ssid + "' region " + c.halow.region + ' (' + dhcpWord + ')');
+        log("halow: STA connecting to '" + c.halow.ssid + "' region " + c.halow.region + ' (' + dhcpWord('halow') + '), scan back-off <= 30 s');
       } else {
         var wl = (c.halow.mesh_peers || []).filter(function (x) { return /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(String(x)); }).length;
         log('halow: mesh ' + (h.mode === 'mesh_gw' ? 'gateway' : 'point') + " '" + c.halow.ssid + "' ch " + c.halow.channel + ' bw ' +
@@ -979,7 +1202,11 @@
         if (wl2.dhcp) log('wifi: AP DHCP server ' + norm(wl2.dhcp_start) + ' - ' + norm(wl2.dhcp_end) + ' (ok)');
         log("wifi: AP '" + c.wifi.ap_ssid + "' ch " + c.wifi.ap_channel + ', ' + norm(wl2.ip) + '/' + norm(wl2.mask));
       }
-      if (w.sta) log("wifi: connecting to '" + c.wifi.sta_ssid + "' (" + dhcpWord + ')');
+      if (coldAtBoot) {
+        log('wifi: cold standby, client connects only when needed');
+      } else if (w.sta) {
+        log("wifi: connecting to '" + c.wifi.sta_ssid + "' (" + dhcpWord('wifi') + ')');
+      }
     } else {
       log('wifi: 2.4 GHz radio off (XIAO build)');
     }
@@ -996,10 +1223,25 @@
       } else {
         log('eth: W5500 driver started, SPI ' + e.mhz + ' MHz');
         if (c.eth.mode === 'lan') log('eth: LAN ' + norm(c.eth.lan.ip) + '/' + norm(c.eth.lan.mask));
-        else if (!c.wan.dhcp) log('eth: WAN static ' + norm(c.wan.ip) + ' gw ' + norm(c.wan.gw));
+        else if (!c.wan.ifs.eth.dhcp) log('eth: WAN static ' + norm(c.wan.ifs.eth.ip) + ' gw ' + norm(c.wan.ifs.eth.gw));
         else log('eth: WAN DHCP client');
       }
     }
+    // uplinksDecide(): which uplinks started
+    if (M.multi) {
+      var fb = Number(c.wan.failback_s) || 0;
+      log('net: uplinks=' + M.present.join('>') + ' (' + M.present.length + ' present, internet probe ' + (M.probeOn ? 'on' : 'off') +
+          ', failback ' + (fb ? fb + ' s' : 'off') +
+          (!has(M.present, 'wifi') || M.present[0] === 'wifi' ? '' : M.coldEff ? ', Wi-Fi backup cold' : ', Wi-Fi backup hot') + ')');
+    }
+    if (coldAtBoot && !M.coldEff) log('wifi: client unparked, connecting');   // no uplink ahead of it started
+    if (M.order.length >= 2) {
+      M.order.forEach(function (k) {
+        if (!M.ul[k].present) log('uplinks: ' + UL_LABEL[k] + ' is set as an uplink but its interface did not start; ' +
+                                  (M.present.length === 1 ? 'running on ' + M.present[0] + ' only' : 'ignored'));
+      });
+    }
+    if (!M.multi) log('net: WAN=' + M.active);
     if (M.usb.paused === 'maintenance') {
       log('usb: maintenance boot: USB networking paused until the next reset; console and flashing on USB-Serial/JTAG');
     } else if (M.usb.paused) {
@@ -1044,21 +1286,41 @@
     }
     if (e.present) {
       log('eth: link up 100 Mbps full');
-      var gotIp = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : wan.ip;
-      var gotGw = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : wan.gw;
+      var gotIp = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : M.ul.eth.addr[0];
+      var gotGw = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : M.ul.eth.addr[2];
       log('eth: got IP ' + gotIp + ' gw ' + gotGw);
       if (c.eth.mode === 'lan') {
         if (c.eth.lan.dhcp) log('eth: DHCP server ' + norm(c.eth.lan.dhcp_start) + ' - ' + norm(c.eth.lan.dhcp_end));
         natLine('eth');
       }
     }
-    if (w.sta) {
-      if (w.connected) {
+    // a cold standby never connects while another uplink works; with none it does once the
+    // start-up time is over
+    if (w.sta && M.ul.wifi.parkedUntil !== Infinity) {
+      var wu = M.ul.wifi;
+      if (wu.parkedUntil) log('wifi: client unparked, connecting');
+      if (wu.net) {
         log("wifi: connected to '" + c.wifi.sta_ssid + "'");
-        log('wifi: got IP ' + wan.ip + ' gw ' + wan.gw);
+        log('wifi: got IP ' + wu.addr[0] + ' gw ' + wu.addr[2]);
       } else {
         log('wifi: disconnected (reason ' + w.reason + '), retrying with backoff');
       }
+    }
+    // the engine: leases inside a LAN's subnet are refused, and a first uplink that is not usable
+    // hands over
+    if (M.multi) {
+      M.order.forEach(function (k) {
+        var x = M.ul[k];
+        if (!x.overlap) return;
+        var m = ipToInt(x.addr[1]), bits = 0;
+        for (var b = m; b; b = (b & (b - 1)) >>> 0) bits++;
+        log('uplink: ' + k + ' refused: its subnet ' + intToIp(ipToInt(x.addr[0]) & m) + '/' + bits + ' overlaps the ' + x.overlap);
+        if (k === 'wifi') {
+          log('wifi: client parked (subnet overlaps a LAN)');
+          log('wifi: disconnected (reason 8)');   // ASSOC_LEAVE, no retry while parked
+        }
+      });
+      if (M.bootSwitch) log('wan: switched ' + M.bootSwitch.from + ' -> ' + M.bootSwitch.to + ' (' + M.bootSwitch.reason + ')');
     }
     if (wan.up) {
       log('wan: up (' + wan.ip + ')');
@@ -1068,11 +1330,62 @@
       log('halow: DHCP server ' + norm(c.halow.lan.dhcp_start) + ' - ' + norm(c.halow.lan.dhcp_end));
     }
     if (c.sys.dns_proxy === false && wan.up) {
-      var before = nz(c.sys.dns1) ? norm(c.sys.dns1) : (!c.wan.dhcp && nz(c.wan.dns1) ? norm(c.wan.dns1) : '1.1.1.1');
+      var aw = c.wan.ifs[M.active];
+      var before = nz(c.sys.dns1) ? norm(c.sys.dns1) : (!aw.dhcp && nz(aw.dns1) ? norm(aw.dns1) : '1.1.1.1');
       if (!w.ap || wan.dns[0] !== before) log('dns: LAN clients now get ' + wan.dns[0]);
     }
     if (c.sys.mdns !== false) log('mdns: http://' + c.sys.hostname + '.local/');
     return L;
+  };
+
+  // ------------------------------------------------------------------ POST /api/uplink/use
+
+  // The web route checks the name, then uplinksUse() pins the uplink until the next restart, or
+  // "auto" leaves the choice to the engine again; it acts on its next pass (selectActive). Returns
+  // {ok:false, status, error}, or {ok:true, active, pin, hold, holdUntilS, then, sw, log}: the new
+  // rt.pin / rt.hold / rt.holdUntilS, the switch made now (sw) or once the hold ends (then), and
+  // the log lines.
+  HLR.uplinkUse = function (cfg, board, rt, iface) {
+    rt = rt || {};
+    var M = model(cfg, board, rt), name = String(iface == null ? '' : iface), k = lc(name);
+    function no(status, error) { return { ok: false, status: status, error: error }; }
+    if (k !== 'auto' && !has(UL_ORDER, k)) return no(400, "unknown interface '" + name + "' (eth, halow, wifi or auto)");
+    if (M.B.morse) return no(409, 'not available on this firmware (one uplink only)');
+    if (!M.multi) return no(409, M.order.length >= 2 ? 'only one of the configured uplinks started' : 'only one uplink is configured');
+    var x = k === 'auto' ? null : M.ul[k];
+    if (k !== 'auto' && !x) return no(409, k + ' is not a configured uplink');
+    if (x && x.tier < 2) return no(409, k + ' is not usable now (state ' + x.state + ')');
+    var pin = x ? k : '', cur = M.active;
+    var r = { ok: true, active: pin || cur, pin: pin, hold: '', holdUntilS: null, then: null, sw: null, log: [] };
+    if (pin !== M.pin) r.log.push(pin ? 'uplink: manual choice ' + pin : 'uplink: back to automatic selection');
+    if (pin) {
+      if (pin !== cur) r.sw = { from: cur, to: pin, reason: 'manual', at_s: M.up };
+      return r;
+    }
+    // automatic again, from the uplink in use: at once to a better one; back to an earlier healthy
+    // one after the failback hold (none during the start, never with wan.failback_s 0); automatic
+    // switches at least ANTIFLAP_S apart
+    var b = M.best, bx = M.ul[b];
+    if (b === cur) return r;
+    var last = lastSwitch(M, rt), at = Math.max(M.up, last ? last.at_s + ANTIFLAP_S : 0), why;
+    if (M.ul[cur].tier < bx.tier) {
+      why = switchReason(M, cur, b);
+    } else if (bx.tier === 3) {
+      var fb = Number(M.c.wan.failback_s) || 0;
+      if (at >= BOOT_FAILBACK_S) at = fb ? Math.max(at, bx.healthyAt + fb) : null;
+      if (at != null) why = 'failback: ' + b + ' healthy for ' + (at - bx.healthyAt) + ' s';
+    } else {
+      why = b + ' is ahead in wan.order';
+    }
+    var sw = at == null ? null : { from: cur, to: b, reason: why, at_s: at };
+    if (sw && at <= M.up) {
+      r.sw = sw;
+    } else {
+      r.hold = cur;
+      r.holdUntilS = at;
+      r.then = sw;
+    }
+    return r;
   };
 
   // for tests / other demo files

@@ -1,0 +1,64 @@
+// Raw HaLow station control, shared by both HaLow backends. The firmware builds the
+// mmwlan_sta_enable() arguments itself (one implementation for both backends) instead of
+// Heltec's HaLow.begin(), whose private sta_args leave the reconnect scan back-off at the
+// SDK default of 512 s:
+//  - reconnect scan back-off capped at HLR_HALOW_SCAN_LIMIT_S (30 s): a remote finds a
+//    BASE that came back (or another BASE with the same SSID) within 30 s;
+//  - background scan / roaming explicitly off, so the driver never moves the station on
+//    its own (the firmware decides);
+//  - optional BSSID pin (all zero = any AP with the SSID).
+// This file uses only the Morse API (no Heltec wrapper code), so a Morse build links no
+// Heltec library objects. The Heltec glue (status, events) is in netmgr.cpp.
+//
+// Owner task: functions marked "owner" call the Morse driver and must run in the one task
+// that makes the backend's STA calls: the loop task on the Heltec backend (setup, netLoop,
+// web handlers), the "halow" task on the Morse backend. The others are safe from any task.
+#pragma once
+#include <Arduino.h>
+#include "mmwlan.h"
+
+#ifndef HLR_HALOW_SCAN_LIMIT_S
+#define HLR_HALOW_SCAN_LIMIT_S 30   // reconnect scan back-off limit (SDK default 512 s)
+#endif
+
+// Called on the Morse driver thread for every STA state change: must not block or call mmwlan.
+typedef void (*HalowStaSink)(enum mmwlan_sta_state st);
+
+// owner: store the args and enable the station. bssid nullptr / all zero = any AP.
+// On failure the enable is retried every 10 s by halowStaService().
+enum mmwlan_status halowStaStart(const char *ssid, const char *pass, const uint8_t bssid[6], HalowStaSink sink);
+// owner: abort any scan, disable, enable again with the same args (sets up a fresh association).
+enum mmwlan_status halowStaReassociate(const char *why);
+// any task: the BSSID the next halowStaApplyTarget() pins (all zero = any AP). A static
+// under a mux, because the Morse backend's queue messages are only 32 bits.
+void halowStaSetTarget(const uint8_t bssid[6]);
+// owner: apply the target set above (abort scan, disable, enable with the new BSSID).
+enum mmwlan_status halowStaApplyTarget();
+// owner, every 1-2 s and after STA events: enable retries, association-change detection.
+void halowStaService();
+// owner: hold the station off (a link test fault of the uplink engine: abort any scan,
+// disable, no retries or re-associations meanwhile), or release it (enable again).
+void halowStaHold(bool hold);
+
+void halowStaSetChannelList(const struct mmwlan_s1g_channel_list *cl);   // before halowStaStart
+bool halowStaRunning();                   // any task: halowStaStart() was called
+enum mmwlan_sta_state halowStaState();    // any task: last state the driver reported
+uint32_t halowStaConnGen();               // any task: number of MMWLAN_STA_CONNECTED events
+
+// owner getters (driver calls)
+bool halowStaBssid(uint8_t out[6]);       // false unless associated
+int16_t halowStaRssi();                   // dBm, 0 if unknown
+uint16_t halowStaChannel();               // S1G channel of the current AP, 0 if unknown
+
+// S1G channel of a frequency / bandwidth (opBw 0 = unknown) in a channel list, 0 if none.
+uint16_t halowChanOf(const struct mmwlan_s1g_channel_list *cl, uint32_t freqHz, uint8_t bw, uint8_t opBw);
+
+// The station associated again (to another BSSID, or to the same one after a disconnect or
+// a re-association). The first association after boot is not reported. Any task; the latest
+// change is kept until taken.
+struct HalowStaChange {
+  uint8_t bssid[6], was[6];
+  bool moved;       // bssid != was
+  uint16_t chan;    // 0 if not known yet
+};
+bool halowStaTakeChange(HalowStaChange &c);

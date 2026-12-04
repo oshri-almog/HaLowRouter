@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: configuration model.
  *
- * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.2.0) to browser JavaScript, so the
+ * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.3.0) to browser JavaScript, so the
  * static demo accepts and rejects settings exactly like a real unit: factory defaults
  * (configDefaults), GET /api/config (configToJson), POST /api/config (configParse + validate, with
  * the same error messages) and the boot-time repair that sets sys.config_warning (configLoad /
@@ -11,16 +11,18 @@
  * KEEP IN SYNC with config.cpp / config.h / board.h whenever a default, a limit or a message changes.
  *
  * API (window.HLR):
- *   defaults(board)              factory-default config, as GET /api/config?export=1 after a reset
+ *   defaults(board, backend)     factory-default config, as GET /api/config?export=1 after a reset
  *   sampleConfig(board)          the demo's starting config (tools/mock_server.py sample world)
  *   publicConfig(cfg)            GET /api/config            (admin password blanked)
  *   exportConfig(cfg)            GET /api/config?export=1   (everything)
- *   applyConfig(cfg, body, board) POST /api/config -> {ok:true, cfg} | {ok:false, status:400, error}
- *   configWarning(cfg, board)    sys.config_warning a unit would show booting this config ('' if valid)
- *   loadSavedConfig(text, board) configLoad(): {cfg, warning} for a saved JSON text (repairs it)
- *   wanIf(cfg)                   'eth' | 'wifi' | 'halow' | 'none' (configWanIf)
- * board is 'rc32' (Heltec backend, all features) or 'xiao' (Morse backend, HaLow off/sta, US/CA/AU,
- * no 2.4 GHz Wi-Fi, no Ethernet, USB LAN).
+ *   applyConfig(cfg, body, board, backend)  POST /api/config -> {ok:true, cfg} | {ok:false, status:400, error}
+ *   configWarning(cfg, board, backend)      sys.config_warning a unit would show booting this config ('' if valid)
+ *   loadSavedConfig(text, board, backend)   configLoad(): {cfg, warning} for a saved JSON text (repairs it)
+ *   wanIf(cfg)                   the configured primary uplink: 'eth' | 'wifi' | 'halow' | 'none' (configWanIf)
+ *   uplinks(cfg)                 the configured uplinks in wan.order (configUplinks)
+ * board is 'rc32' (all features) or 'xiao' (HaLow off/sta, US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet,
+ * USB LAN). backend is the HaLow backend: 'heltec' (default; up to 3 uplinks) or 'morse' (HaLow off/sta,
+ * one uplink); the XIAO always runs 'morse'.
  */
 (function () {
   'use strict';
@@ -49,7 +51,9 @@
   // ---- board capabilities (config.cpp: configHalowModeAllowed / configBoardRegions / ...) ----
 
   function boardOf(b) { return b === 'xiao' ? 'xiao' : 'rc32'; }
-  function halowModeAllowed(board, m) { return board === 'xiao' ? (m === 'off' || m === 'sta') : true; }
+  function backendOf(board, backend) { return board === 'xiao' || backend === 'morse' ? 'morse' : 'heltec'; }
+  function halowModeAllowed(backend, m) { return backend === 'morse' ? (m === 'off' || m === 'sta') : true; }
+  function maxUplinks(backend) { return backend === 'morse' ? 1 : 3; }   // configMaxUplinks
   var XIAO_REGIONS = ['US', 'CA', 'AU'];
   function regionAllowed(board, r) { return board !== 'xiao' || XIAO_REGIONS.indexOf(r) >= 0; }
   function boardHasWifi(board) { return board !== 'xiao'; }
@@ -248,6 +252,32 @@
   function dup(n) { return JSON.parse(JSON.stringify(n)); }
   function jstr(o, k) { var v = item(o, k, true); return v && v.t === 's' ? cstr(v.v) : null; }
 
+  // ---- uplinks (configIsUplink / configUplinks / configWanIf / configInetProbeOn) ----
+
+  var UL_ORDER = ['eth', 'halow', 'wifi'];   // the default wan.order
+  var UL_LABEL = { eth: 'Ethernet', wifi: 'Wi-Fi client', halow: 'HaLow client' };   // wanIfLabel
+  var UL_KEYS = ['dhcp', 'ip', 'mask', 'gw', 'dns1', 'dns2'];   // one uplink's addressing (UlAddr)
+  function wanIfFrom(s) { var l = asciiLower(s); return Object.prototype.hasOwnProperty.call(UL_LABEL, l) ? l : null; }
+  function isUplink(c, w) {
+    if (w === 'eth') return !!c.eth && c.eth.mode === 'wan';
+    if (w === 'wifi') return !!c.wifi && (c.wifi.mode === 'sta' || c.wifi.mode === 'apsta');
+    if (w === 'halow') return !!c.halow && (c.halow.mode === 'sta' || c.halow.mode === 'mesh_point');
+    return false;
+  }
+  function uplinksOf(c) {
+    if (!c) return [];
+    var order = c.wan && Array.isArray(c.wan.order) ? c.wan.order : UL_ORDER;
+    return order.filter(function (w) { return isUplink(c, w); });
+  }
+  function primaryOf(c) { return uplinksOf(c)[0] || 'none'; }
+  function inetProbeOn(c) {
+    var p = c.wan.inet_probe;
+    return p === 'on' ? true : p === 'off' ? false : uplinksOf(c).length >= 2;
+  }
+  function addrOf(w) { var a = {}; UL_KEYS.forEach(function (k) { a[k] = w[k]; }); return a; }
+  function sameField(k, a, b) { return k === 'dhcp' ? a === b : ipNorm(a) === ipNorm(b); }   // one UL_KEYS field
+  function sameAddr(a, b) { return UL_KEYS.every(function (k) { return sameField(k, a[k], b[k]); }); }
+
   // ---- defaults (configDefaults) ----
 
   function lanDefaults(third) {
@@ -255,14 +285,25 @@
              dhcp_end: '192.168.' + third + '.199', lease_min: 120, nat: true };
   }
 
-  function defaults(board) {
+  // WAN: the legacy mirror of the primary uplink, and the template of every uplink
+  function wanDefaults() {
+    function t() { return { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0', gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' }; }
+    var w = t();
+    w.order = UL_ORDER.slice();
+    w.ifs = { eth: t(), wifi: t(), halow: t() };
+    w.inet_probe = 'auto'; w.probe = ['1.1.1.1', '8.8.8.8']; w.probe_s = 5; w.fail_n = 3; w.ok_n = 3;
+    w.failback_s = 60; w.wifi_standby = 'hot';
+    return w;
+  }
+
+  function defaults(board, backend) {
     board = boardOf(board);
     var suffix = MAC_SUFFIX[board];
     var c = {
       sys: { hostname: ('halow-router-' + suffix).toLowerCase(), admin_user: 'admin', admin_pass: 'admin',
              ntp: 'pool.ntp.org', tz: 'UTC0', remote_admin: false, dns_proxy: true, dns1: '0.0.0.0', dns2: '0.0.0.0',
              wan_watchdog_min: 0, mdns: true, share_clients: true },
-      wan: { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0', gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' },
+      wan: wanDefaults(),
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20 },
       wifi: { mode: 'ap', ap_ssid: 'HaLowRouter-' + suffix, ap_pass: 'halowsetup', ap_channel: 6, ap_hidden: false,
@@ -272,9 +313,14 @@
       usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(170) },
       port_forwards: []
     };
+    if (backendOf(board, backend) === 'morse') {
+      // The Morse backend has no HaLow AP: a HaLow client (the "remote" role), Ethernet as a LAN.
+      c.halow.mode = 'sta';
+      c.eth.mode = 'lan';
+    }
     if (board === 'xiao') {
-      // Morse backend: HaLow client (the "remote" role). XIAO: HaLow uplink -> USB network LAN,
-      // no Ethernet, 2.4 GHz radio off (release build: not HLR_XIAO_STAGING).
+      // XIAO: HaLow uplink -> USB network LAN, no Ethernet, 2.4 GHz radio off (release build:
+      // not HLR_XIAO_STAGING).
       c.sys.hostname = ('halow-xiao-' + suffix).toLowerCase();
       c.eth.mode = 'off';
       c.eth.pins = { cs: -1, sck: -1, mosi: -1, miso: -1, rst: -1, 'int': -1 };
@@ -318,9 +364,34 @@
     }
     return c;
   }
-  function canon(cfg, board) { return fill(cfg ? dup(cfg) : null, defaults(board)); }
+  // A config from before 1.3.0 (demo storage) has only the legacy wan block. Like configParse on
+  // such a saved config, it addresses the primary uplink, or every uplink while there is none.
+  function migrateWan(c, d) {
+    if (!c || !c.wan || typeof c.wan !== 'object' || (c.wan.ifs && typeof c.wan.ifs === 'object')) return c;
+    var legacy = {}, p = primaryOf(c);
+    UL_KEYS.forEach(function (k) { legacy[k] = k in c.wan ? c.wan[k] : d.wan[k]; });
+    c.wan.ifs = dup(d.wan.ifs);
+    (p === 'none' ? UL_ORDER : [p]).forEach(function (w) { c.wan.ifs[w] = dup(legacy); });
+    return c;
+  }
+  function canon(cfg, board) { var d = defaults(board); return fill(migrateWan(cfg ? dup(cfg) : null, d), d); }
 
   // ---- serialization (configToJson) ----
+
+  function addrToJson(a) {
+    return { dhcp: !!a.dhcp, ip: ipNorm(a.ip), mask: ipNorm(a.mask), gw: ipNorm(a.gw), dns1: ipNorm(a.dns1), dns2: ipNorm(a.dns2) };
+  }
+  // the legacy keys keep addressing the primary uplink, for older tools and firmware
+  function wanToJson(c) {
+    var w = c.wan, p = primaryOf(c), o = addrToJson(p !== 'none' ? w.ifs[p] : w);
+    o.order = w.order.slice();
+    o.ifs = { eth: addrToJson(w.ifs.eth), wifi: addrToJson(w.ifs.wifi), halow: addrToJson(w.ifs.halow) };
+    o.inet_probe = w.inet_probe;
+    o.probe = [ipNorm(w.probe[0]), ipNorm(w.probe[1])];
+    o.probe_s = w.probe_s; o.fail_n = w.fail_n; o.ok_n = w.ok_n; o.failback_s = w.failback_s;
+    o.wifi_standby = w.wifi_standby;
+    return o;
+  }
 
   function lanToJson(l) {
     return { ip: ipNorm(l.ip), mask: ipNorm(l.mask), dhcp: !!l.dhcp, dhcp_start: ipNorm(l.dhcp_start),
@@ -329,14 +400,14 @@
 
   function toJson(cin, includeSecrets) {
     var c = canon(cin, looksXiao(cin) ? 'xiao' : 'rc32');
-    var s = c.sys, w = c.wan, e = c.eth, f = c.wifi, h = c.halow, u = c.usb;
+    var s = c.sys, e = c.eth, f = c.wifi, h = c.halow, u = c.usb;
     var peers = [];
     for (var i = 0; i < 4; i++) peers.push(h.mesh_peers && typeof h.mesh_peers[i] === 'string' ? h.mesh_peers[i] : '');
     return {
       sys: { hostname: s.hostname, admin_user: s.admin_user, admin_pass: includeSecrets ? s.admin_pass : '', ntp: s.ntp,
              tz: s.tz, remote_admin: !!s.remote_admin, dns_proxy: !!s.dns_proxy, dns1: ipNorm(s.dns1), dns2: ipNorm(s.dns2),
              wan_watchdog_min: s.wan_watchdog_min, mdns: !!s.mdns, share_clients: !!s.share_clients },
-      wan: { dhcp: !!w.dhcp, ip: ipNorm(w.ip), mask: ipNorm(w.mask), gw: ipNorm(w.gw), dns1: ipNorm(w.dns1), dns2: ipNorm(w.dns2) },
+      wan: wanToJson(c),
       eth: { mode: e.mode, chip: e.chip, lan: lanToJson(e.lan),
              pins: { cs: e.pins.cs, sck: e.pins.sck, mosi: e.pins.mosi, miso: e.pins.miso, rst: e.pins.rst, 'int': e.pins['int'] },
              spi_mhz: e.spi_mhz },
@@ -411,21 +482,24 @@
 
   // blen: byte lengths of strings set by this request (slen), which can differ from u8len() of the
   // stored value when scpy() cut a character in half; values not in blen came from the base config.
-  function validate(c, board, blen) {
-    var s = c.sys, f = c.wifi, h = c.halow, e = c.eth, u = c.usb, w = c.wan, i, j;
+  function validate(c, board, blen, backend) {
+    var s = c.sys, f = c.wifi, h = c.halow, e = c.eth, u = c.usb, w = c.wan, i, j, k, v;
+    backend = backendOf(board, backend);
     blen = blen || {};
     function blenOf(k, v) { return blen[k] != null ? blen[k] : u8len(v); }
-    if (!halowModeAllowed(board, h.mode)) return "This firmware's HaLow backend (Morse) supports only Disabled or Client / station";
+    if (!halowModeAllowed(backend, h.mode)) return "This firmware's HaLow backend (Morse) supports only Disabled or Client / station";
     if (h.mode !== 'off' && !regionAllowed(board, h.region))
       return 'HaLow region must be US, CA or AU on the XIAO (its module is certified for 902-928 MHz only)';
     if (!boardHasWifi(board) && f.mode !== 'off') return 'The XIAO build keeps the 2.4 GHz Wi-Fi radio off';
     if (!boardHasEth(board) && e.mode !== 'off') return 'Ethernet is not available on the XIAO build';
-    // At most one WAN
-    var wans = 0;
-    if (e.mode === 'wan') wans++;
-    if (h.mode === 'sta' || h.mode === 'mesh_point') wans++;
-    if (f.mode === 'sta' || f.mode === 'apsta') wans++;
-    if (wans > 1) return 'Only one interface can be the WAN (uplink): Ethernet WAN, Wi-Fi client, or HaLow client/mesh point';
+    var ul = uplinksOf(c), wans = ul.length, max = maxUplinks(backend);
+    if (wans > max)
+      return max === 1 ? 'Only one interface can be the WAN (uplink): Ethernet WAN, Wi-Fi client, or HaLow client/mesh point'
+                       : 'At most ' + max + ' uplinks';
+    if (wans > 1 && !s.dns_proxy)
+      return 'Several uplinks need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the upstream DNS changes with the active uplink';
+    // "WAN: ..." as before with one uplink; with several, each message names its uplink
+    function wanPrefix(x) { return wans === 1 ? 'WAN: ' : 'WAN (' + UL_LABEL[x] + '): '; }
     if (!s.hostname) return 'hostname required';
     if (!/^[A-Za-z0-9-]*$/.test(s.hostname)) return "hostname may only contain letters, digits and '-'";
     if (!s.admin_user || blenOf('admin_pass', s.admin_pass) < 4) return 'admin user and a password of at least 4 characters are required';
@@ -441,17 +515,41 @@
       for (j = 0; j < i; j++)
         if (overlaps(ipU32(lans[i].ip), ipU32(lans[i].mask), ipU32(lans[j].ip), ipU32(lans[j].mask)))
           return names[i] + ' overlaps ' + names[j];
-      if (!w.dhcp && wans && overlaps(ipU32(lans[i].ip), ipU32(lans[i].mask), ipU32(w.ip), ipU32(w.mask)))
-        return names[i] + ' overlaps the WAN subnet';
+      for (k = 0; k < wans; k++) {
+        var la = w.ifs[ul[k]];
+        if (!la.dhcp && overlaps(ipU32(lans[i].ip), ipU32(lans[i].mask), ipU32(la.ip), ipU32(la.mask)))
+          return names[i] + (wans === 1 ? ' overlaps the WAN subnet' : ' overlaps the ' + UL_LABEL[ul[k]] + ' uplink subnet');
+      }
     }
     // Keep the web UI reachable: a LAN, or a WAN with remote admin on
     if (n === 0 && !(wans && s.remote_admin))
       return 'No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable';
-    if (wans && !w.dhcp) {
-      var wip = ipU32(w.ip), wm = ipU32(w.mask), gw = ipU32(w.gw);
-      if (!validMask(wm)) return 'WAN: invalid netmask';
-      if (!wip || ((wip & ~wm) >>> 0) === 0 || ((wip | wm) >>> 0) === 0xFFFFFFFF) return 'WAN: a valid static IP is required';
-      if (!gw || gw === wip || ((gw & wm) >>> 0) !== ((wip & wm) >>> 0)) return 'WAN: gateway must be another host in the WAN subnet';
+    for (k = 0; k < wans; k++) {
+      var a = w.ifs[ul[k]];
+      if (a.dhcp) continue;
+      var wip = ipU32(a.ip), wm = ipU32(a.mask), gw = ipU32(a.gw);
+      if (!validMask(wm)) return wanPrefix(ul[k]) + 'invalid netmask';
+      if (!wip || ((wip & ~wm) >>> 0) === 0 || ((wip | wm) >>> 0) === 0xFFFFFFFF) return wanPrefix(ul[k]) + 'a valid static IP is required';
+      if (!gw || gw === wip || ((gw & wm) >>> 0) !== ((wip & wm) >>> 0)) return wanPrefix(ul[k]) + 'gateway must be another host in the WAN subnet';
+      for (v = 0; v < k; v++) {   // the same subnet is fine (warned at runtime), the same address is not
+        var b = w.ifs[ul[v]];
+        if (!b.dhcp && ipU32(b.ip) === wip)
+          return 'WAN (' + UL_LABEL[ul[v]] + ') and WAN (' + UL_LABEL[ul[k]] + ') use the same static IP ' + u32Ip(wip);
+      }
+    }
+    if (inetProbeOn(c)) {
+      var pr = [ipU32(w.probe[0]), ipU32(w.probe[1])];
+      if (!pr[0] && !pr[1]) return 'Internet probe needs at least one address (or set wan.inet_probe to off)';
+      for (v = 0; v < 2; v++) {
+        var d0 = pr[v];
+        if (!d0) continue;
+        var badp = (d0 >>> 24) === 0 || (d0 >>> 24) === 127 || (d0 >>> 28) >= 0xE;   // 0/8, loopback, multicast/reserved, broadcast
+        for (k = 0; k < n && !badp; k++) {
+          var pm = ipU32(lans[k].mask);
+          badp = ((d0 & pm) >>> 0) === ((ipU32(lans[k].ip) & pm) >>> 0);
+        }
+        if (badp) return 'wan.probe: ' + u32Ip(d0) + ' is not a public host outside the LANs';
+      }
     }
 
     if (f.mode !== 'off') {
@@ -506,13 +604,14 @@
       var d = ipU32(p.ip);
       var bad = !d || d === 0xFFFFFFFF || (d >>> 24) === 127 || (d >>> 28) === 0xE;
       var inLan = false;
-      for (var k = 0; k < n; k++) {
+      for (k = 0; k < n; k++) {
         var lip = ipU32(lans[k].ip), lm = ipU32(lans[k].mask), lnm = (~lm) >>> 0;
         var sameNet = ((d & lm) >>> 0) === ((lip & lm) >>> 0);
         if (d === lip || (sameNet && (((d & lnm) >>> 0) === 0 || ((d | lm) >>> 0) === 0xFFFFFFFF))) bad = true;
         if (sameNet) inLan = true;
       }
-      if (!w.dhcp && d === ipU32(w.ip)) bad = true;
+      for (k = 0; k < wans; k++)
+        if (!w.ifs[ul[k]].dhcp && d === ipU32(w.ifs[ul[k]].ip)) bad = true;
       if (bad) return 'port forward: destination ' + u32Ip(d) + ' is not a valid host (it is the router itself, a network/broadcast or reserved address)';
       if (!inLan) return 'port forward: destination ' + u32Ip(d) + ' is not inside any LAN subnet';
       for (j = 0; j < i; j++)
@@ -533,10 +632,11 @@
   var ETH_CHIPS = ['auto', 'w5500', 'w5100'];
   function modeFrom(list, s) { var l = asciiLower(s); return list.indexOf(l) >= 0 ? l : null; }
 
-  function parseTree(root, base, board) {
-    if (!root) return { err: 'malformed JSON' };
-    if (root.t !== 'o') return { err: 'config must be a JSON object' };
+  // Every section of root on top of base: type and range checks only (parseInto), then -> {cfg, blen} | {err}.
+  // posted: a user's change on top of the running config (POST /api/config), not a saved config.
+  function parseInto(root, base, posted) {
     var c = dup(base), err = '', ok = true, o, s, v, blen = {};
+    var legacyGiven = false, ifsGiven = {};
 
     function getStr(o, k, dst, key, size, lenKey) {
       var x = jstr(o, k);
@@ -592,10 +692,67 @@
       ok = getIp(o, 'dns1', c.sys, 'dns1') && getIp(o, 'dns2', c.sys, 'dns2') &&
            getNum(o, 'wan_watchdog_min', c.sys, 'wan_watchdog_min', 0, 1440);
     }
+    // the uplink part of the "wan" object (uplinksFromJson)
+    function uplinksFromJson(o, u) {
+      var ifs = item(o, 'ifs', true), i, j, x, w;
+      if (ifs && ifs.t !== 'o') { err = 'wan.ifs must be an object'; return false; }
+      for (i = 0; ifs && i < ifs.k.length; i++) {
+        var m = ifs.v[i];
+        if (!(w = wanIfFrom(ifs.k[i]))) { err = "wan.ifs: unknown interface '" + ifs.k[i] + "'"; return false; }
+        if (m.t !== 'o') { err = 'wan.ifs.' + ifs.k[i] + ' must be an object'; return false; }
+        var t = dup(u.ifs[w]);   // partial members merge into what is there
+        getBool(m, 'dhcp', t, 'dhcp');
+        if (!getIp(m, 'ip', t, 'ip') || !getIp(m, 'mask', t, 'mask') || !getIp(m, 'gw', t, 'gw') ||
+            !getIp(m, 'dns1', t, 'dns1') || !getIp(m, 'dns2', t, 'dns2'))
+          return false;
+        u.ifs[w] = t;
+        ifsGiven[w] = true;
+      }
+      var ord = item(o, 'order', true);
+      if (ord) {
+        var listErr = 'wan.order must be a list of interface names (eth, halow, wifi)', seq = [];
+        if (ord.t !== 'a') { err = listErr; return false; }
+        for (i = 0; i < ord.v.length; i++) {
+          x = ord.v[i];
+          if (x.t !== 's') { err = listErr; return false; }
+          if (!(w = wanIfFrom(cstr(x.v)))) { err = "wan.order: unknown interface '" + cstr(x.v) + "'"; return false; }
+          if (seq.indexOf(w) >= 0) { err = "wan.order: '" + cstr(x.v) + "' listed twice"; return false; }
+          seq.push(w);
+        }
+        UL_ORDER.forEach(function (n) { if (seq.indexOf(n) < 0) seq.push(n); });   // the ones left out, in the default order
+        u.order = seq;
+      }
+      if ((x = item(o, 'inet_probe', true))) {
+        s = x.t === 's' ? cstr(x.v) : '';
+        if ((v = modeFrom(['auto', 'on', 'off'], s)) === null) { err = "wan.inet_probe: unknown value '" + s + "' (auto, on or off)"; return false; }
+        u.inet_probe = v;
+      }
+      if ((x = item(o, 'probe', true))) {
+        var good = x.t === 'a' && x.v.length <= 2, pr = ['0.0.0.0', '0.0.0.0'];
+        for (j = 0; good && j < x.v.length; j++) {
+          var ps = x.v[j].t === 's' ? cstr(x.v[j].v) : null, pb = ps ? ipParse(ps) : null;
+          if (ps === null || (ps !== '' && !pb)) good = false;
+          else if (pb) pr[j] = pb.join('.');   // "" = unused
+        }
+        if (!good) { err = 'wan.probe must be a list of up to 2 IPv4 addresses'; return false; }
+        u.probe = pr;
+      }
+      if (!getNum(o, 'probe_s', u, 'probe_s', 2, 10) || !getNum(o, 'fail_n', u, 'fail_n', 1, 10) ||
+          !getNum(o, 'ok_n', u, 'ok_n', 1, 10) || !getNum(o, 'failback_s', u, 'failback_s', 0, 3600))
+        return false;
+      if ((x = item(o, 'wifi_standby', true))) {
+        s = x.t === 's' ? cstr(x.v) : '';
+        if ((v = modeFrom(['hot', 'cold'], s)) === null) { err = "wan.wifi_standby: unknown value '" + s + "' (hot or cold)"; return false; }
+        u.wifi_standby = v;
+      }
+      return true;
+    }
+
     if (ok && (o = item(root, 'wan'))) {
+      UL_KEYS.forEach(function (k) { if (item(o, k, true)) legacyGiven = true; });
       getBool(o, 'dhcp', c.wan, 'dhcp');
       ok = getIp(o, 'ip', c.wan, 'ip') && getIp(o, 'mask', c.wan, 'mask') && getIp(o, 'gw', c.wan, 'gw') &&
-           getIp(o, 'dns1', c.wan, 'dns1') && getIp(o, 'dns2', c.wan, 'dns2');
+           getIp(o, 'dns1', c.wan, 'dns1') && getIp(o, 'dns2', c.wan, 'dns2') && uplinksFromJson(o, c.wan);
     }
     if (ok && (o = item(root, 'eth'))) {
       if ((s = jstr(o, 'mode')) !== null) {
@@ -681,11 +838,56 @@
         c.port_forwards.push(pf);
       }
     }
-    if (ok) { err = validate(c, board, blen); ok = !err; }
-    return ok ? { cfg: c } : { err: err };
+
+    // Which uplink block the legacy wan keys address, now that the modes and order are final.
+    // Old tools send only the legacy keys, meaning the primary.
+    var p = primaryOf(c);
+    if (ok && p !== 'none' && !ifsGiven[p]) {
+      if (legacyGiven) c.wan.ifs[p] = addrOf(c.wan);
+      // a single-WAN config moved to another interface: its one address block moves along (not
+      // when the old WAN stays on as a second uplink: it keeps that block)
+      else if (p !== primaryOf(base) && uplinksOf(base).length <= 1 && uplinksOf(c).length === 1) c.wan.ifs[p] = addrOf(base.wan);
+    } else if (ok && p !== 'none' && legacyGiven && posted) {
+      // Both given (a whole document): the legacy keys copy wan.ifs.<primary>. Compared with the
+      // running config: a changed copy beside an unchanged wan.ifs.<primary> is the primary's new
+      // block; a single WAN moved with neither copy changed takes the old WAN's block along (the
+      // 1.2.0 page, a read-modify-write script); with both changed, each field is taken from where
+      // it changed, and one changed differently in both is refused. (A saved config: wan.ifs wins.)
+      var u = c.wan.ifs[p], uw = base.wan.ifs[p];
+      if (p !== primaryOf(base) && uplinksOf(base).length <= 1 && uplinksOf(c).length === 1 &&
+          sameAddr(c.wan, base.wan) && sameAddr(u, uw)) {
+        c.wan.ifs[p] = addrOf(base.wan);   // the one WAN moved, neither copy changed
+      } else if (!sameAddr(c.wan, base.wan) && sameAddr(u, uw)) {
+        c.wan.ifs[p] = addrOf(c.wan);   // only the copy changed
+      } else if (!sameAddr(c.wan, base.wan)) {   // both changed
+        for (var f = 0; ok && f < UL_KEYS.length; f++) {
+          var k = UL_KEYS[f];
+          if (sameField(k, c.wan[k], base.wan[k]) || sameField(k, c.wan[k], u[k])) continue;   // the copy is unchanged, or agrees
+          if (!sameField(k, u[k], uw[k])) {
+            err = 'wan.' + k + ' and wan.ifs.' + p + '.' + k +
+                  " disagree (the top-level wan keys are a copy of the primary uplink's): change only one of them";
+            ok = false;
+          } else u[k] = c.wan[k];
+        }
+      }
+    }
+    if (ok && p === 'none' && legacyGiven && !ifsGiven.eth && !ifsGiven.wifi && !ifsGiven.halow)
+      UL_ORDER.forEach(function (w) { c.wan.ifs[w] = addrOf(c.wan); });   // no uplink yet: keep the block for later
+    if (ok && p !== 'none') UL_KEYS.forEach(function (k) { c.wan[k] = c.wan.ifs[p][k]; });
+    return ok ? { cfg: c, blen: blen } : { err: err };
   }
 
-  function configParse(text, base, board) { return parseTree(cjsonParse(text), base, board); }
+  function parseTree(root, base, board, backend, posted) {
+    if (!root) return { err: 'malformed JSON' };
+    if (root.t !== 'o') return { err: 'config must be a JSON object' };
+    var r = parseInto(root, base, posted), err;
+    if (r.err) return r;
+    return (err = validate(r.cfg, board, r.blen, backend)) ? { err: err } : { cfg: r.cfg };
+  }
+
+  function configParse(text, base, board, backend, posted) {
+    return parseTree(cjsonParse(text), base, board, backend, posted);
+  }
 
   // ---- boot-time repair (configRepair / configLoad) ----
 
@@ -699,7 +901,15 @@
     });
   }
 
-  function configRepair(text, def, board) {
+  // section `name` of a config tree (case-insensitive), created or replaced when missing or not an object
+  function jsonSection(root, name) {
+    var o = item(root, name);
+    if (!isObj(o)) { delItem(root, name); o = addItem(root, name, { t: 'o', k: [], v: [] }); }
+    return o;
+  }
+  function jsonSet(o, key, v) { delItem(o, key, true); addItem(o, key, v); }
+
+  function configRepair(text, def, board, backend) {
     var root = cjsonParse(text);
     if (!root) return { err: 'malformed JSON' };
     var fixed = '', res = null, err = '';
@@ -708,10 +918,7 @@
     for (var step = 0; step <= 4 && !res; step++) {
       if (step === 0) {
         if (hasSharePortForward(root)) {
-          var sy = item(root, 'sys');
-          if (!isObj(sy)) { delItem(root, 'sys'); sy = addItem(root, 'sys', { t: 'o', k: [], v: [] }); }
-          delItem(sy, 'share_clients', true);
-          addItem(sy, 'share_clients', { t: 'b', v: false });
+          jsonSet(jsonSection(root, 'sys'), 'share_clients', { t: 'b', v: false });
           fixed = 'client-list sharing turned off (UDP 5356 is port-forwarded)';
         }
         // channels 12-13 were accepted before, but the AP never started on them
@@ -721,6 +928,27 @@
           if (fixed) fixed += ', ';
           fixed += 'Wi-Fi AP channel ' + Math.trunc(ch.v) + ' changed to ' + WIFI_MAX_CHANNEL;
           replaceItem(w0, 'ap_channel', { t: 'n', v: WIFI_MAX_CHANNEL }, true);
+        }
+        // uplink rules, judged on the parsed modes (a missing key means the default one)
+        var t = parseInto(root, def).cfg;
+        if (t) {
+          var ul = uplinksOf(t), wans = ul.length;
+          // More uplinks than this firmware runs (only one-uplink Morse firmware gets here): keep
+          // HaLow, else the first in wan.order.
+          if (wans > maxUplinks(backend)) {
+            var keep = isUplink(t, 'halow') ? 'halow' : ul[0];
+            ul.forEach(function (x) {
+              if (x !== keep) jsonSet(jsonSection(root, x), 'mode', { t: 's', v: x === 'wifi' ? 'ap' : 'off' });
+            });
+            wans = 1;
+            if (fixed) fixed += ', ';
+            fixed += 'kept only the ' + UL_LABEL[keep] + ' uplink (this firmware supports one)';
+          }
+          if (wans > 1 && !t.sys.dns_proxy) {
+            jsonSet(jsonSection(root, 'sys'), 'dns_proxy', { t: 'b', v: true });
+            if (fixed) fixed += ', ';
+            fixed += 'DNS proxy turned on (needed with several uplinks)';
+          }
         }
         if (!fixed) continue;
       }
@@ -753,7 +981,7 @@
         var ek = addItem(keep, 'eth', { t: 'o', k: [], v: [] });
         var hmItem = h ? item(h, 'mode') : null;
         var hm = hmItem && hmItem.t === 's' ? cstr(hmItem.v) : '';
-        if (board === 'xiao') {   // Morse backend: an AP / mesh role becomes a client of the same network
+        if (backend === 'morse') {   // the Morse backend: an AP / mesh role becomes a client of the same network
           if (hm !== 'off') {
             var hk2 = item(keep, 'halow');
             if (!hk2) hk2 = addItem(keep, 'halow', { t: 'o', k: [], v: [] });
@@ -773,7 +1001,7 @@
         }
         root = keep;
       }
-      var r = parseTree(dup(root), def, board);
+      var r = parseTree(dup(root), def, board, backend);
       if (r.cfg) {
         var done = step === 0 ? fixed : what[step];
         if (step >= 1 && step <= 3 && fixed) done += ', ' + fixed;
@@ -784,32 +1012,33 @@
   }
 
   // configLoad() for a saved config text: {cfg, warning}
-  function loadSavedConfig(text, board) {
+  function loadSavedConfig(text, board, backend) {
     board = boardOf(board);
-    var def = defaults(board);
+    backend = backendOf(board, backend);
+    var def = defaults(board, backend);
     if (text == null || text === '') return { cfg: def, warning: '' };
     if (typeof text !== 'string') text = JSON.stringify(text);
-    var r = configParse(text, def, board);
+    var r = configParse(text, def, board, backend);
     if (r.cfg) return { cfg: r.cfg, warning: '' };
     var warning = 'Saved settings failed validation (' + r.err + ')';
-    var rep = configRepair(text, def, board);
+    var rep = configRepair(text, def, board, backend);
     if (rep.cfg) return { cfg: rep.cfg, warning: warning + rep.warning };
-    return { cfg: defaults(board), warning: warning + '; could not be repaired, factory defaults are in use' };
+    return { cfg: defaults(board, backend), warning: warning + '; could not be repaired, factory defaults are in use' };
   }
 
   // ---- public API ----
 
-  HLR.defaults = function (board) { return defaults(board); };
+  HLR.defaults = function (board, backend) { return defaults(board, backend); };
   HLR.sampleConfig = function (board) { return sampleConfig(board); };
   HLR.publicConfig = function (cfg) { return toJson(cfg, false); };
   HLR.exportConfig = function (cfg) { return toJson(cfg, true); };
 
   // POST /api/config: parsed and validated on top of the running config (configSaveJson)
-  HLR.applyConfig = function (cfg, bodyText, board) {
+  HLR.applyConfig = function (cfg, bodyText, board, backend) {
     board = boardOf(board);
     var base = toJson(canon(cfg, board), true);
     var text = typeof bodyText === 'string' ? bodyText : bodyText == null ? '' : JSON.stringify(bodyText);
-    var r = configParse(text, base, board);
+    var r = configParse(text, base, board, backend, true);
     if (!r.cfg) return { ok: false, status: 400, error: r.err };
     return { ok: true, cfg: toJson(r.cfg, true) };
   };
@@ -817,19 +1046,14 @@
   // sys.config_warning: non-empty only when this config would fail validation at boot. Pass the
   // board; without it the board is not guessed (a guess can mistake an RC32 config for a XIAO one)
   // and the permissive rc32 rules are used, so a config any board accepted gives ''.
-  HLR.configWarning = function (cfg, board) {
+  HLR.configWarning = function (cfg, board, backend) {
     if (!cfg) return '';
     board = boardOf(board);
-    return loadSavedConfig(JSON.stringify(toJson(cfg, true)), board).warning;
+    return loadSavedConfig(JSON.stringify(toJson(cfg, true)), board, backend).warning;
   };
 
   HLR.loadSavedConfig = loadSavedConfig;
 
-  HLR.wanIf = function (c) {
-    if (!c) return 'none';
-    if (c.eth && c.eth.mode === 'wan') return 'eth';
-    if (c.halow && (c.halow.mode === 'sta' || c.halow.mode === 'mesh_point')) return 'halow';
-    if (c.wifi && (c.wifi.mode === 'sta' || c.wifi.mode === 'apsta')) return 'wifi';
-    return 'none';
-  };
+  HLR.wanIf = function (c) { return primaryOf(c); };
+  HLR.uplinks = function (c) { return uplinksOf(c); };
 })();

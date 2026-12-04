@@ -190,7 +190,8 @@ after they were last seen.
 Sharing (`sys.share_clients`, on by default) runs over UDP port 5356 along the uplink tree:
 
 - **REPORT** (unit → its WAN gateway, every 10 s and at most every 2 s on a change): the unit, its
-  devices and the subtrees its own downstream units reported.
+  devices and the subtrees its own downstream units reported. With several uplinks it goes to the
+  active uplink's gateway only, sent out of that uplink, and again at once after a switch.
 - **NETWORK** (gateway → the reporting unit, at most once a second per unit): the gateway's merged view
   of the whole network, minus what the receiver reported.
 - REPORTs are accepted only on LAN interfaces from LAN hosts; NETWORK only from the WAN gateway on the
@@ -247,11 +248,16 @@ guard's wraps below); to build there, put this line in a `platform.local.txt` ne
 `platform.txt`:
 
 ```
-build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500 -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx
+build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500 -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx -Wl,--wrap=netif_set_default -Wl,--wrap=dns_setserver -Wl,--wrap=tcpip_input
 ```
 
-Without the W5500 wraps the log says the W5100 driver is missing; without the `mm...` wraps the link
-fails with undefined `__real_mm...` references.
+Without the W5500 wraps the log says the W5100 driver is missing; without the `mm...` wraps, or the
+`netif_set_default` / `dns_setserver` wraps (uplink arbitration, `HaLowRouter/uplink_wrap.h`), the link
+fails with undefined `__real_...` references. Without `tcpip_input` (the uplink engine's test-fault
+filter, `HaLowRouter/uplinks.cpp`) the link still succeeds, but a `uplink fault <if> gw|inet` then
+only fails the health checks and lets the data through. That line is for the default build (RC32,
+Heltec HaLow library); a Morse-backend build (`-DHLR_HALOW_MORSE=1`, which `build.ps1 -HalowBackend morse`
+and `-Board xiao` set) has no uplink engine and must leave `-Wl,--wrap=tcpip_input` out.
 
 ### HaLow RAM guard
 
@@ -437,7 +443,9 @@ is allowed.
 - **Port forwarding** is a relay, because the Heltec core's lwIP has no NAT port mapping. The LAN host
   sees the router's LAN address as the source. The relay holds at most 16 TCP connections and 16 UDP
   sessions. Idle UDP sessions expire after 60 s, and TCP connections are dropped after 30 min idle or
-  when TCP keepalive fails. Destinations must be hosts inside a LAN subnet.
+  when TCP keepalive fails. Destinations must be hosts inside a LAN subnet. With several uplinks a
+  forward answers on every connected uplink, not only the active one: replies leave through the uplink
+  the client came in on, from the address it used.
 - **mDNS** (`hostname.local`) answers on the Wi-Fi and Ethernet interfaces only. Espressif's mDNS
   component doesn't run on the HaLow interface. `router.lan` / `<hostname>.lan` through the DNS proxy
   works on every LAN.
@@ -458,9 +466,14 @@ is allowed.
   Ethernet, then resets LAN addressing. As a last resort it keeps only the HaLow, Wi-Fi AP and admin
   settings. The overview page shows a warning when this happens.
 - **HaLow link watchdog**: after the AP restarts, the Morse/Heltec stack sometimes leaves a station
-  "connected" with no data flowing. While HaLow is the uplink, the unit pings its gateway every 10 s
-  and restarts after ~40 s of silence, which clears it. It gives up after 3 restarts in a row (for
-  example with a wrong static gateway) until the gateway answers again.
+  "connected" with no data flowing. While HaLow is an uplink, the unit pings its gateway every 10 s.
+  After ~40 s of silence a HaLow client re-associates, and if the gateway still does not answer ~40 s
+  later the unit restarts, which clears it (a mesh point restarts straight away). It gives up after 3
+  restarts in a row (for example with a wrong static gateway) until the gateway answers again.
+  With several uplinks the health probes replace the ping, and while another uplink is healthy the
+  unit restarts only for a HaLow it should be using (no usable uplink ahead of it in the order), once
+  HaLow has been stuck for 10 minutes. A stuck backup HaLow is only re-associated every 10 minutes.
+  Time HaLow spends disassociated does not count toward the 10 minutes.
 - **HaLow DTIM** is limited to 1: DTIM 3 caused 85-100% loss for traffic forwarded to stations in
   testing (Morse AP power-save buffering).
 - **Applying a config** writes it to flash and reboots. With the API's `?apply=0` it is only saved, and
@@ -479,7 +492,9 @@ is allowed.
     reports link down when the chip stops answering on SPI.
   - When the W5100 is the WAN, the firmware watches for incoming frames instead. After 10 s of silence
     it pings the gateway, and after 30 s without any frame it counts the uplink as down. The status page
-    and the uplink watchdog then see it.
+    and the uplink watchdog then see it. With several uplinks the health probes replace the ping, and
+    a W5100 uplink without frames is also parked (its link held down, so no route uses it) until frames
+    arrive again.
   - If the chip stops answering (for example after a power glitch), the driver resets it through /RESET
     and sets it up again.
   - Each data byte costs a 4-byte SPI frame. On the bench (13 MHz SPI) HTTP from the router ran at

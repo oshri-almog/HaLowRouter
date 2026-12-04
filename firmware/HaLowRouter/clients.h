@@ -18,9 +18,10 @@ static const size_t CLIENT_HOST_MAX = 32;   // sanitised hostname length
 void clientsBegin();   // after netBegin(): installs the DHCP hooks, opens port 5356 if sharing is on
 void clientsLoop();    // from loop(): protocol, association refresh, DNS table
 
-// A DHCP server was (re)started (any task): hook it now instead of at the next 5 s scan,
-// so its first requests already get the addresses kept across restarts (dhcpkeep.h).
+// A DHCP server was (re)started (any task but the tcpip thread): hook it now instead of at the
+// next 5 s scan, so its first requests already get the addresses kept across restarts (dhcpkeep.h).
 void clientsDhcpServerStarted();
+void clientsDhcpServerStartedT();   // the same, from the tcpip thread: hooks inline
 
 // A DHCP server handed out `ip` to `mac` (any task).
 void clientsNoteLease(uint8_t iface, const uint8_t mac[6], uint32_t ip);
@@ -32,6 +33,10 @@ bool clientsHostname(uint8_t iface, const uint8_t mac[6], char *out, size_t n);
 bool clientsDnsLookup(const char *qname, uint32_t *ip);
 
 String clientsJson();   // GET /api/clients
+
+// Any task: the WAN now reaches another parent (e.g. the HaLow STA moved to another BASE).
+// The view learned from the old parent is dropped and a REPORT goes to the new one at once.
+void clientsUplinkChanged();
 
 // Keep [A-Za-z0-9-], map '_' and ' ' to '-', drop everything else, stop at the
 // first '.', trim '-' at both ends, at most CLIENT_HOST_MAX characters.

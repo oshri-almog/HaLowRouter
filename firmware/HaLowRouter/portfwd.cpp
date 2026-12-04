@@ -2,12 +2,16 @@
 #include <lwip/tcpip.h>
 #include <lwip/tcp.h>
 #include <lwip/udp.h>
+#include <lwip/ip.h>
+#include <lwip/netif.h>
 #include <lwip/pbuf.h>
 #include <lwip/timeouts.h>
 
 #include "portfwd.h"
 #include "config.h"
 #include "logbuf.h"
+#include "netmgr.h"
+#include "uplinks.h"
 
 // Everything below runs in the lwIP tcpip thread (lwIP callbacks, startCb,
 // the sweep timer). The only cross-thread access is portFwdStatusJson(),
@@ -276,8 +280,9 @@ static err_t onAccept(void *arg, struct tcp_pcb *newpcb, err_t err) {
 
 // ---------------------------------------------------------------------------
 // UDP relay: one session (with its own ephemeral socket toward the LAN host)
-// per client address/port. The session socket is connected to the rule's
-// destination, so only that host can send replies back through it.
+// per client address/port and the interface it came in on. The session socket
+// is connected to the rule's destination, so only that host can send replies
+// back through it.
 // ---------------------------------------------------------------------------
 
 struct UdpSess {
@@ -285,8 +290,10 @@ struct UdpSess {
   int rule;
   ip_addr_t client;
   u16_t clientPort;
+  uint8_t inIdx;    // netif_get_index() of the interface the client's datagrams come in on
   struct udp_pcb *in;
   uint32_t last;
+  uint32_t local;   // our address they are sent to (network order)
 };
 static UdpSess s_udp[MAX_UDP_SESSIONS];
 
@@ -300,7 +307,22 @@ static void udpFromInside(void *arg, struct udp_pcb *, struct pbuf *p, const ip_
   UdpSess *s = (UdpSess *)arg;
   if (s && s->used) {
     s->last = sys_now();
-    if (udp_sendto(s_udpListen[s->rule], p, &s->client, s->clientPort) == ERR_OK) s_stats[s->rule].back++;
+    // With several uplinks the client may have come in over a standby uplink. Routing would send
+    // the reply out of the active one, from an address the client never talked to (its NAT drops
+    // that), so it goes back the way the client came, from the address the client used. TCP needs
+    // nothing of the kind: a connection's pcb keeps that address and lwIP routes by it
+    // (ip4_route_src_hook).
+    struct netif *n = uplinksMulti() ? netif_get_by_index(s->inIdx) : nullptr;
+    err_t err;
+    if (n && s->local && netIsUplinkNetifT(n) && netif_is_up(n) && netif_is_link_up(n)) {
+      ip_addr_t src;
+      ip_addr_set_ip4_u32(&src, s->local);
+      IP_SET_TYPE(&src, IPADDR_TYPE_V4);
+      err = udp_sendto_if_src(s_udpListen[s->rule], p, &s->client, s->clientPort, n, &src);
+    } else {
+      err = udp_sendto(s_udpListen[s->rule], p, &s->client, s->clientPort);
+    }
+    if (err == ERR_OK) s_stats[s->rule].back++;
     else s_stats[s->rule].errs++;
   }
   pbuf_free(p);
@@ -310,10 +332,12 @@ static void udpFromOutside(void *arg, struct udp_pcb *, struct pbuf *p, const ip
   int rule = (int)(intptr_t)arg;
   uint32_t now = sys_now();
   s_stats[rule].in++;
+  struct netif *inp = ip_current_input_netif();   // set: lwIP calls this inside IP input
+  uint8_t inIdx = netif_get_index(inp);
   UdpSess *s = nullptr, *freeS = nullptr, *oldest = nullptr;
   for (auto &x : s_udp) {
     if (x.used && now - x.last > UDP_IDLE_MS) udpEnd(x);
-    if (x.used && x.rule == rule && x.clientPort == port && ip_addr_cmp(&x.client, addr)) s = &x;
+    if (x.used && x.rule == rule && x.clientPort == port && x.inIdx == inIdx && ip_addr_cmp(&x.client, addr)) s = &x;
     if (!x.used && !freeS) freeS = &x;
     if (x.used && (!oldest || x.last < oldest->last)) oldest = &x;
   }
@@ -337,6 +361,12 @@ static void udpFromOutside(void *arg, struct udp_pcb *, struct pbuf *p, const ip
     s->rule = rule;
     ip_addr_copy(s->client, *addr);
     s->clientPort = port;
+    s->inIdx = inIdx;
+    // a broadcast or multicast was sent to no address of ours: replies come from the receiving
+    // interface's own (a broadcast is judged by the accepting interface, as udp_input does)
+    const ip4_addr_t *d = ip4_current_dest_addr();
+    bool bcast = ip4_addr_ismulticast(d) || ip4_addr_isbroadcast(d, ip_current_netif());
+    s->local = ip4_addr_get_u32(bcast ? netif_ip4_addr(inp) : d);
   }
   s->last = now;
   if (udp_send(s->in, p) == ERR_OK) s_stats[rule].out++;
