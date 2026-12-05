@@ -13,7 +13,7 @@ Topology:
   With more than one adb device, set ANDROID_SERIAL to the phone joined to BASE's AP.
 
   python tests/hil.py [group ...]
-  groups: api validate validate_morse net dns clients fwd halow wifi sys ota stress usb multiwan
+  groups: api validate validate_morse net dns clients fwd halow wifi sys ota stress usb multiwan multibase
 
 Bench settings (environment):
   ANDROID_SERIAL    the phone, when more than one adb device is connected
@@ -39,6 +39,34 @@ USB network adapter (group "usb", skipped unless HIL_USB=1): the unit under test
 usb.mode=lan and its USB-C port is plugged into the machine running this script.
   HIL_USB_IP   router address on the USB LAN (default 192.168.170.1)
   HIL_USB_COM  optional: the composite device's CDC-ACM serial port (console checks)
+
+Several BASEs for one HaLow client (group "multibase", the F1 BASE selector). Phoneless: a run of
+only this group never calls adb or starts a phone relay. Units are driven over their consoles, plus
+HTTP on a local LAN only (the XIAO's USB LAN; REMOTE's W5100 LAN with HIL_ETH=w5100), and BASEs are
+changed over their consoles only. Without HIL_MB_TIER the group only reports whether COM5's
+firmware has the selector.
+  HIL_MB_TIER       the tiers to run, comma-separated, in order:
+                      baseline    RAM baseline into tests/ram_baseline.json (git-ignored) on the
+                                  image before the selector (F2, 1.3.0): COM5, and the XIAO with
+                                  HIL_XIAO_COM. Run it before flashing F1.
+                      e0, f       COM5 on the F1 rc32-heltec / rc32-morse build, A = COM18
+                      e0c         COM5 on F1 rc32-heltec with multiwan's Wi-Fi backup joined to A's
+                                  AP (password HIL_BASE_AP_PASS)
+                      two         R = the XIAO (HIL_XIAO_COM, default COM22; USB LAN at HIL_USB_IP)
+                                  between A = COM18 and B = COM5, both on F1 rc32-heltec
+                      h           R = a third RC32 (HIL_MB_HELTEC_COM); SKIP without one
+                      xiao_flash  a manual step: a SKIP that lists the procedure
+  HIL_MB_ONLY=E11,M6  tiers e0, f, two, h: only these cases (after the setup; M10 needs M1 and M5)
+  HIL_MB_SLOW=1     also the slow cases (F14, e0c d, S1-S5): about two more hours
+  HIL_MB_GHOST      the listed BSSID that no BASE has (default 02:11:22:33:44:55)
+  HIL_MB_ONLINE=1   e0c: A's uplink reaches the internet (internet probe "auto"; otherwise "off")
+  HIL_UPLINK_PASS   tier two: the password of A's upstream Wi-Fi, which B joins (default: read from
+                    A's console config, kept in memory)
+  HIL_MB_B_IP       tier two: B's static address on that network (default 192.168.8.251)
+  HIL_MB_HELTEC_COM, HIL_MB_H_URL  tier h: the third RC32's console and its LAN web address
+  HIL_ETH_SRC       with HIL_ETH=w5100: the PC's address on REMOTE's W5100 LAN (default: found from
+                    the local 169.254 addresses)
+  Passwords read from consoles stay in memory; record() scrubs them from all output.
 """
 import socket
 import base64
@@ -65,7 +93,42 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # infrastructure
 # ---------------------------------------------------------------------------
 
+# passwords: the value of a SECRET_KEYS key in any dict, and every value given to secret(), never
+# reach the console or results.jsonl (record() runs everything through redact()); they live in this
+# process only
+SECRET_KEYS = ("sta_pass", "ap_pass", "pass", "admin_pass")
+_SECRETS = set()
+
+
+def secret(v):
+    """Remember a password (8+ characters, the firmware's minimum) so that redact() scrubs it from any
+    text; returns it unchanged."""
+    if isinstance(v, str) and len(v) >= 8:
+        _SECRETS.add(v)
+    return v
+
+
+def redact(x):
+    """x with every password replaced by "***": the value of a SECRET_KEYS key at any depth of a dict,
+    and every value given to secret() inside any string."""
+    if isinstance(x, dict):
+        return {k: ("***" if k in SECRET_KEYS and isinstance(v, str) and v else redact(v)) for k, v in x.items()}
+    if isinstance(x, list):
+        return [redact(v) for v in x]
+    if isinstance(x, tuple):
+        return tuple(redact(v) for v in x)
+    if isinstance(x, str):
+        for s in sorted(_SECRETS, key=len, reverse=True):
+            x = x.replace(s, "***")
+    return x
+
+
+for _k in ("HIL_BASE_AP_PASS", "HIL_UPLINK_PASS"):
+    secret(os.environ.get(_k))
+
+
 def record(name, ok, detail=""):
+    name, detail = redact(name), redact(detail)
     RESULTS.append((name, "PASS" if ok is True else ("FAIL" if ok is False else ok), detail))
     tag = {True: "PASS", False: "FAIL"}.get(ok, ok)
     print(f"[{tag:7}] {name}" + (f"  -- {detail}" if detail != "" else ""), flush=True)
@@ -158,7 +221,17 @@ class Router:
         s = serial.Serial()
         s.port, s.baudrate, s.timeout = self.com, 115200, 0.2
         s.dtr = s.rts = False
-        s.open()
+        # A native-USB console (the XIAO's TinyUSB CDC) leaves while the unit restarts and comes back
+        # under the same name: wait for it to be there again instead of failing at once.
+        t_open = time.time() + 20
+        while True:
+            try:
+                s.open()
+                break
+            except serial.SerialException:
+                if time.time() >= t_open:
+                    raise
+                time.sleep(1)
         s.reset_input_buffer()
         data = (cmd + "\n").encode()
         for i in range(0, len(data), 64):     # paced: small USB-CDC receive buffer
@@ -167,10 +240,16 @@ class Router:
             time.sleep(0.01)
         out, end = b"", time.time() + wait
         while time.time() < end:
-            out += s.read(4096)
+            try:
+                out += s.read(4096)
+            except serial.SerialException:   # the port left (the unit restarts): keep what came
+                break
             if until and until(out):
                 break
-        s.close()
+        try:
+            s.close()
+        except serial.SerialException:
+            pass
         return out.decode("utf-8", "replace")
 
     def serial_json(self, cmd, tries=3, fast=False):
@@ -540,18 +619,46 @@ def g_api():
           lambda: REMOTE.wait_up(60) is not None and REMOTE.get("/api/status").status_code == 200)
 
 
-def validate_cases(board, backend):
-    """The configs validation must reject, from validate_cases.json (shared with
-    tools/check_validate_parity.js): [name, patch, needle, {"board": .., "backend": ..}?].
-    A case is for the unit whose board and HaLow backend match; the defaults (rc32, heltec)
-    stand for the bench BASE, whose running config the untagged cases are patched onto."""
+# the board / backend pairs that a "*" tag stands for (validate_cases.json, check_validate_parity.js)
+VALIDATE_VARIANTS = (("rc32", "heltec"), ("rc32", "morse"), ("xiao", "morse"))
+# the tag keys of a case and their values; the first value is the default (an untagged case is for
+# the bench BASE, over HTTP)
+VALIDATE_TAGS = {"board": ("rc32", "xiao", "*"), "backend": ("heltec", "morse", "*"), "unit": ("base", "remote"),
+                 "via": ("http", "check")}
+
+
+def validate_cases(board, backend, unit="base", via="http"):
+    """Configs the validation must reject (or, needle null, accept), from validate_cases.json (shared
+    with tools/check_validate_parity.js): [name, patch, needle, {"board", "backend", "unit", "via"}?].
+    A case is for the unit whose board and HaLow backend match ("*" matches each of VALIDATE_VARIANTS)
+    and whose role is `unit` ("base", or "remote": a HaLow client). The defaults (rc32, heltec, base,
+    http) stand for the bench BASE, whose running config the untagged cases are patched onto.
+    via "http" (POST ?apply=0, or `config set` on a unit reached over its console) or "check" (serial
+    `config check`, never saved): those cases as (name, patch, needle). via None: every case of the
+    unit as (name, patch, needle, via). A null needle is only valid with via "check"; a case that does
+    not follow this format raises ValueError, so that no case is skipped or sent the wrong way."""
     with open(os.path.join(HERE, "validate_cases.json"), encoding="utf-8") as f:
         cases = json.load(f)
+    board, backend = str(board or "").lower(), str(backend or "").lower()
     out = []
     for c in cases:
-        want = {"board": "rc32", "backend": "heltec", **(c[3] if len(c) > 3 else {})}
-        if (want["board"], want["backend"]) == (board, backend):
-            out.append(tuple(c[:3]))
+        if not (isinstance(c, list) and len(c) in (3, 4) and isinstance(c[0], str) and isinstance(c[1], dict)
+                and (c[2] is None or isinstance(c[2], str)) and (len(c) == 3 or isinstance(c[3], dict))):
+            raise ValueError(f"validate_cases.json: {json.dumps(c)[:80]} is not [name, patch, needle, tag?]")
+        want = {k: v[0] for k, v in VALIDATE_TAGS.items()}
+        for k, v in (c[3] if len(c) > 3 else {}).items():
+            if k not in VALIDATE_TAGS or str(v).lower() not in VALIDATE_TAGS[k]:
+                raise ValueError(f"validate_cases.json: {c[0]!r} has the tag {k}: {v!r}")
+            want[k] = str(v).lower()
+        if c[2] is None and want["via"] != "check":
+            raise ValueError(f"validate_cases.json: {c[0]!r} has a null needle (must accept) without via \"check\"")
+        if want["unit"] != unit or (via is not None and want["via"] != via):
+            continue
+        if want["board"] not in ("*", board) or want["backend"] not in ("*", backend):
+            continue
+        if "*" in (want["board"], want["backend"]) and (board, backend) not in VALIDATE_VARIANTS:
+            continue
+        out.append(tuple(c[:3]) if via is not None else (*c[:3], want["via"]))
     return out
 
 
@@ -566,6 +673,17 @@ def g_validate():
             msg = r.json().get("error", "")
             return (r.status_code == 400 and needle.lower() in msg.lower(), f"{r.status_code}: {msg}")
         check(f"validate rejects: {name}", t)
+    # via "check" cases: serial `config check` (validated exactly as `config set`, never saved)
+    chk = validate_cases(sy.get("board", "rc32"), sy.get("halow_backend", "heltec"), via="check")
+    if chk:
+        probe = R.serial_reply("config check {}") or R.serial_reply("config check {}")   # the console can drop a reply
+        if not probe.startswith("OK"):
+            record(f"validate: {len(chk)} config check cases", "SKIP" if probe.startswith("ERR unknown command") else False,
+                   f"BASE `config check {{}}`: {probe or 'no reply'}")
+        else:
+            for name, patch, needle in chk:
+                check(f"validate {'accepts' if needle is None else 'rejects'} (config check): {name}",
+                      lambda patch=patch, needle=needle: check_case(R, patch, needle))
     check("validate rejects malformed JSON",
           lambda: R.post("/api/config?apply=0", "{not json").json().get("error") == "malformed JSON")
     check("rejected configs leave saved config untouched",
@@ -686,7 +804,21 @@ def g_validate_morse():
     for U in units:
         st = U.serial_json("status")
         sy = st["sys"]
-        for name, patch, needle in validate_cases(sy.get("board"), sy.get("halow_backend")):
+        # `config check` (F1) parses and validates exactly as `config set` and never saves: every case
+        # goes through it when the firmware has it. Without it the must-reject cases go through
+        # `config set` as before, and the via "check" ones are skipped (an accepted one would be saved).
+        has_check = (U.serial_reply("config check {}") or U.serial_reply("config check {}")).startswith("OK")
+        cases = validate_cases(sy.get("board"), sy.get("halow_backend"), via=None)
+        if not has_check and any(c[3] == "check" for c in cases):
+            record(f"{U.name} validate: the config check cases", "SKIP", "no `config check` on this firmware")
+        for name, patch, needle, via in cases:
+            if has_check:
+                check(f"{U.name} validate {'accepts' if needle is None else 'rejects'} (config check): {name}",
+                      lambda patch=patch, needle=needle, U=U: check_case(U, patch, needle))
+                continue
+            if via == "check":
+                continue
+
             def t(patch=patch, needle=needle, U=U):
                 r = U.serial_reply("config set " + json.dumps(patch))
                 return (r.startswith("ERR") and needle.lower() in r.lower(), r)
@@ -964,6 +1096,12 @@ def g_halow():
     check("HaLow AP beacon/DTIM/max-stations settings", knobs)
     BASE.apply({"halow": {"beacon_tu": 0, "dtim": 0, "max_stas": 8}})
     remote_link(180)
+
+    # the Morse backend has client (STA) mode only: it refuses mesh point
+    if REMOTE.serial_json("status")["sys"].get("halow_backend") == "morse":
+        record("HaLow 802.11s mesh gateway + mesh point / mesh peer whitelist", "SKIP",
+               "REMOTE runs the Morse backend (client mode only)")
+        return
 
     def mesh():
         REMOTE.serial_apply({"halow": {"mode": "mesh_point"}}, wait=2)
@@ -1329,8 +1467,23 @@ def g_usb():
           lambda: (u.get("mode") == "lan" and u.get("started") and u.get("mounted") and u.get("link"), u))
     check("USB LAN listed as up in lans[]",
           lambda: any(l["iface"] == "usb" and l["up"] for l in st["lans"]))
-    check("USB lease recorded for this host",
-          lambda: (any(l["iface"] == "usb" and l["ip"] == me for l in st["leases"]), [l for l in st["leases"] if l["iface"] == "usb"]))
+    def host_static():
+        # Windows: a manually set address on the USB adapter means the host never asks for a lease
+        if not sys.platform.startswith("win"):
+            return False
+        try:
+            o = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                f"(Get-NetIPAddress -AddressFamily IPv4 -IPAddress '{me}' -ErrorAction Stop).PrefixOrigin"],
+                               capture_output=True, text=True, timeout=30).stdout.strip()
+            return o == "Manual"
+        except Exception:
+            return False
+    usb_leases = [l for l in st["leases"] if l["iface"] == "usb"]
+    if not any(l["ip"] == me for l in usb_leases) and host_static():
+        record("USB lease recorded for this host", "BLOCKED",
+               f"this host's USB adapter has a static address {me} (DHCP off), so it never asks for a lease: {usb_leases}")
+    else:
+        check("USB lease recorded for this host", lambda: (any(l["ip"] == me for l in usb_leases), usb_leases))
     flag = "-n" if sys.platform.startswith("win") else "-c"
     out = subprocess.run(["ping", flag, "10", rip], capture_output=True, text=True, timeout=60).stdout
     check("ping router over USB x10", lambda: (("(0% loss)" in out) or (" 0% packet loss" in out), out.strip().splitlines()[-1] if out.strip() else out))
@@ -1397,13 +1550,14 @@ def rs():
     return REMOTE.serial_json("status", fast=True)
 
 
-def _poll(cond, timeout, inv=None, bad=None, period=0.5):
-    """Sample REMOTE until cond(status) holds or timeout s pass; inv(status) returns "" or what was
-    wrong with that sample (appended to bad). Returns (last status, seconds, cond met)."""
+def _poll(cond, timeout, inv=None, bad=None, period=0.5, src=rs):
+    """Sample REMOTE (or src(), another unit's status) until cond(status) holds or timeout s pass;
+    inv(status) returns "" or what was wrong with that sample (appended to bad). Returns (last status,
+    seconds, cond met)."""
     t0, st = time.time(), None
     while True:
         try:
-            s = rs()
+            s = src()
         except Exception:  # noqa: BLE001 (rebooting, or a damaged reply: sample again)
             s = None
         if s is not None:
@@ -1422,9 +1576,9 @@ def _poll(cond, timeout, inv=None, bad=None, period=0.5):
         time.sleep(period)
 
 
-def wait_rs(cond, timeout, what, inv=None, bad=None):
-    """Poll REMOTE until cond(status) holds; returns (status, seconds taken)."""
-    st, el, ok = _poll(cond, timeout, inv, bad)
+def wait_rs(cond, timeout, what, inv=None, bad=None, src=rs):
+    """Poll REMOTE (or src()) until cond(status) holds; returns (status, seconds taken)."""
+    st, el, ok = _poll(cond, timeout, inv, bad, src=src)
     if not ok:
         last = "no status" if st is None else (
             f"active {st.get('wan', {}).get('iface')}; "
@@ -1436,20 +1590,20 @@ def wait_rs(cond, timeout, what, inv=None, bad=None):
     return st, el
 
 
-def watch(secs, inv=None, bad=None, period=0.5):
-    """Sample REMOTE for secs s (inv/bad as in wait_rs); returns the last status."""
-    return _poll(None, secs, inv, bad, period)[0]
+def watch(secs, inv=None, bad=None, period=0.5, src=rs):
+    """Sample REMOTE (or src()) for secs s (inv/bad as in wait_rs); returns the last status."""
+    return _poll(None, secs, inv, bad, period, src)[0]
 
 
-def delta(st=None):
-    """Snapshot the event counters (from st, or a fresh status); the returned function gives
-    {counter: change since} for a later status."""
-    s0 = st or rs()
-    c0 = {k: f(s0) for k, f in COUNTERS.items()}
+def delta(st=None, src=rs, counters=COUNTERS):
+    """Snapshot the event counters (COUNTERS, or counters) from st, or from a fresh status of REMOTE
+    (or of src()); the returned function gives {counter: change since} for a later status."""
+    s0 = st or src()
+    c0 = {k: f(s0) for k, f in counters.items()}
 
     def since(s=None):
-        s = s or rs()
-        return {k: f(s) - c0[k] for k, f in COUNTERS.items()}
+        s = s or src()
+        return {k: f(s) - c0[k] for k, f in counters.items()}
     return since
 
 
@@ -1582,6 +1736,31 @@ def base_lists_remote(rname, ip, timeout=45):
         time.sleep(3)
 
 
+def mw_remote_setup(base_ch, base_ssid, online):
+    """REMOTE's two-uplink config (group "multiwan"; "multibase" e0c adds its BASE list on top): its
+    HaLow client to BASE first, then a Wi-Fi client backup joined to BASE's AP (channel base_ch, SSID
+    base_ssid, password HIL_BASE_AP_PASS), the internet probe on only when BASE's uplink reaches the
+    internet (online)."""
+    return {"eth": REMOTE_ETH, "halow": {"mode": "sta"},
+            "wifi": {"mode": "apsta", "ap_channel": base_ch, "sta_ssid": base_ssid,
+                     "sta_pass": os.environ.get("HIL_BASE_AP_PASS", "halowsetup"), "lan": REMOTE_AP_LAN},
+            "wan": {"order": ["eth", "halow", "wifi"], "ifs": {"halow": {"dhcp": True}, "wifi": {"dhcp": True}},
+                    "inet_probe": "auto" if online else "off", "probe_s": 5, "fail_n": 3, "ok_n": 3,
+                    "failback_s": 60, "wifi_standby": "hot"},
+            # off, so the LAN-side admin requests (T7, T12, T13) also test what counts as the LAN
+            "sys": {"dns_proxy": True, "remote_admin": False, "wan_watchdog_min": 0}}
+
+
+def mw_remote_restore():
+    """REMOTE back to one uplink as the bench keeps it (the teardown of "multiwan", and of "multibase"
+    e0c with its BASE list cleared on top)."""
+    return {"eth": REMOTE_ETH, "halow": {"mode": "sta"},
+            "wifi": {"mode": "ap", "ap_channel": 6, "lan": REMOTE_AP_LAN},
+            "wan": {"order": ["eth", "halow", "wifi"], "failback_s": 60, "wifi_standby": "hot",
+                    "inet_probe": "auto", "ifs": {"halow": {"dhcp": True}}},
+            "sys": {"remote_admin": True, "wan_watchdog_min": 0}, "port_forwards": []}
+
+
 def g_multiwan():
     """REMOTE with two uplinks: HaLow client to BASE (first) and a Wi-Fi client backup joined to
     BASE's AP. BASE stays single-uplink and is only changed over its console here, because a web
@@ -1628,14 +1807,7 @@ def g_multiwan():
     check("multiwan T12 BASE (one uplink): POST /api/uplink/use -> 409",
           lambda: (lambda r: (r.status_code == 409, f"{r.status_code} {r.text[:100]}"))(BASE.post("/api/uplink/use?iface=wifi")))
 
-    setup = {"eth": REMOTE_ETH, "halow": {"mode": "sta"},
-             "wifi": {"mode": "apsta", "ap_channel": base_ch, "sta_ssid": base_ssid,
-                      "sta_pass": os.environ.get("HIL_BASE_AP_PASS", "halowsetup"), "lan": REMOTE_AP_LAN},
-             "wan": {"order": ["eth", "halow", "wifi"], "ifs": {"halow": {"dhcp": True}, "wifi": {"dhcp": True}},
-                     "inet_probe": "auto" if online else "off", "probe_s": 5, "fail_n": 3, "ok_n": 3,
-                     "failback_s": 60, "wifi_standby": "hot"},
-             # off, so the LAN-side admin requests (T7, T12, T13) also test what counts as the LAN
-             "sys": {"dns_proxy": True, "remote_admin": False, "wan_watchdog_min": 0}}
+    setup = mw_remote_setup(base_ch, base_ssid, online)
 
     def settle(timeout=180):
         """Clear faults and the pin, then wait for the resting state."""
@@ -2259,11 +2431,7 @@ def g_multiwan():
             run(name, fn, needs_inet)
     finally:
         try:
-            REMOTE.serial_apply({"eth": REMOTE_ETH, "halow": {"mode": "sta"},
-                                 "wifi": {"mode": "ap", "ap_channel": 6, "lan": REMOTE_AP_LAN},
-                                 "wan": {"order": ["eth", "halow", "wifi"], "failback_s": 60, "wifi_standby": "hot",
-                                         "inet_probe": "auto", "ifs": {"halow": {"dhcp": True}}},
-                                 "sys": {"remote_admin": True, "wan_watchdog_min": 0}, "port_forwards": []}, wait=25)
+            REMOTE.serial_apply(mw_remote_restore(), wait=25)
         except Exception as e:  # noqa: BLE001
             record("multiwan teardown: REMOTE back to one uplink", False, f"{type(e).__name__}: {e}")
         adb(f"cmd wifi forget-network $(cmd wifi list-networks | grep {REMOTE_AP} | head -1 | awk '{{print $1}}')")
@@ -2271,31 +2439,2832 @@ def g_multiwan():
         remote_link(180)
 
 
+# ---------------------------------------------------------------------------
+# several BASEs for one HaLow client (group "multibase": the BASE selector)
+# ---------------------------------------------------------------------------
+# Phoneless. Units are reached over their consoles, plus HTTP on a local LAN only: the XIAO's USB
+# LAN, and REMOTE's W5100 LAN (HIL_ETH=w5100) with the source address bound. BASE units are changed
+# over serial only. Cases assert counters, deltas and status fields, never log text, and every
+# timing goes into results.jsonl through record(). Passwords from `config` snapshots stay in memory:
+# redact() scrubs them, and record() applies it to everything it prints or stores.
+
+MB_GHOST = os.environ.get("HIL_MB_GHOST", "02:11:22:33:44:55").strip().upper()
+MB_BLACKHOLE = "02:48:4C:52:42:48"   # BS_BLACKHOLE: where a `link` test fault pins the driver
+MB_ZERO = "00:00:00:00:00:00"
+MB_EMPTY4 = ["", "", "", ""]
+MB_FW_MIN = (1, 3, 0)
+MB_SLACK = 3         # s: one console status sample takes ~1 s, plus the poll period
+MB_DRV_GRACE = 4     # s: the driver pin follows within 3 s; uptime and pin_at_s are whole seconds
+MB_RAM_FILE = os.path.join(HERE, "ram_baseline.json")
+MB_KEYS_FILE = os.path.join(HERE, "halow_base_keys.json")
+MB_TIERS = ("baseline", "e0", "e0c", "f", "two", "h", "xiao_flash")
+# the selector's default timings (BS_* in basesel.h); a status `k` block overrides them (MbCtx.take_k)
+MB_K = {"pin_s": 50, "pin_boot_s": 60, "bl_short_s": 120, "bl_gw_s": 300, "bl_max_s": 1800, "fresh_s": 120,
+        "scan_s": 25, "scan_tries": 2, "scan_dwell_ms": 60, "fb_hold_s": 60, "fb_confirm_s": 60,
+        "fb_period_s": 300, "reassoc_every_s": 600, "flap_n": 6, "flap_win_s": 600, "flap_pause_s": 300,
+        "stuck_reboot_s": 600, "arm_max_s": 70, "guard_clear_s": 600, "rtc_good_s": 60, "dwell_max_s": 300}
+SCAN_DONE = ("ok", "terminated", "failed")
+MB_SEL_COUNTERS = ("moves", "failovers", "failbacks", "manual_moves", "pin_fails", "retarget_fails", "repins",
+                   "reassocs", "no_cand", "cycles", "cycle_pins", "scans", "scan_fails", "scan_busy", "recovered",
+                   "paused", "queue_drops")
+
+
+def _mb_counter(k):
+    return lambda s: bs(s).get(k) or 0
+
+
+# the selector's counters (halow.base) plus the watchdog's, the uplink switches and the DNS flushes,
+# compared as deltas
+MB_COUNTERS = {k: _mb_counter(k) for k in MB_SEL_COUNTERS}
+MB_COUNTERS.update({
+    "wd_reassocs": lambda s: ((s.get("halow") or {}).get("wd") or {}).get("reassocs") or 0,
+    "switches": lambda s: (s.get("wan") or {}).get("switches") or 0,
+    "dns_flushes": lambda s: (s.get("routing") or {}).get("dns_flushes") or 0,
+})
+
+
+class MbSkip(Exception):
+    """The case or tier cannot run on this bench or firmware (recorded SKIP)."""
+
+
+class MbBlocked(Exception):
+    """The case needs something this bench run lacks (recorded BLOCKED)."""
+
+
+def mb_config(U):
+    """U's running config over its console. The console prints the Wi-Fi and HaLow passwords in
+    clear; they are registered with secret() and this copy is never recorded unredacted."""
+    c = U.serial_json("config")
+    for blk, k in (("wifi", "sta_pass"), ("wifi", "ap_pass"), ("halow", "pass")):
+        secret((c.get(blk) or {}).get(k))
+    return c
+
+
+def mb_factory_halow_creds():
+    """The factory HaLow SSID and password (HALOW_DEFAULT_SSID / HALOW_DEFAULT_PASS in config.h), read
+    from the firmware source so that no password is written in this file; (None, None) when not found."""
+    try:
+        with open(os.path.join(HERE, "..", "HaLowRouter", "config.h"), encoding="utf-8") as f:
+            t = f.read()
+    except OSError:
+        return None, None
+    m1 = re.search(r'#define\s+HALOW_DEFAULT_SSID\s+"([^"]*)"', t)
+    m2 = re.search(r'#define\s+HALOW_DEFAULT_PASS\s+"([^"]*)"', t)
+    if not (m1 and m2):
+        return None, None
+    return m1.group(1), secret(m2.group(1))
+
+
+# --- units: console always, HTTP only on a local LAN
+class _SrcAdapter(requests.adapters.HTTPAdapter):
+    """Bind outgoing connections to one local address: several PC adapters can sit on 169.254/16,
+    and the OS may pick the wrong one for REMOTE's W5100 LAN."""
+
+    def __init__(self, src, **kw):
+        self._src = src
+        super().__init__(**kw)
+
+    def init_poolmanager(self, *a, **kw):
+        kw["source_address"] = (self._src, 0)
+        return super().init_poolmanager(*a, **kw)
+
+
+def eth_src(ip="169.254.1.1"):
+    """The PC's address on the adapter cabled to REMOTE's W5100: HIL_ETH_SRC, else the only local
+    169.254 address, else the first local 169.254 address that gets an answer from ip, else the
+    OS's choice."""
+    if os.environ.get("HIL_ETH_SRC"):
+        return os.environ["HIL_ETH_SRC"]
+    cands = []
+    try:
+        for *_, sa in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if sa[0].startswith("169.254.") and sa[0] not in cands:
+                cands.append(sa[0])
+    except OSError:
+        pass
+    if len(cands) == 1:
+        return cands[0]
+    for c in cands:
+        try:
+            s = requests.Session()
+            s.mount("http://", _SrcAdapter(c))
+            s.get(f"http://{ip}/api/status", auth=AUTH, headers=XRW, timeout=4)
+            return c
+        except requests.RequestException:
+            pass
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        u.connect((ip, 9))
+        return u.getsockname()[0]
+    finally:
+        u.close()
+
+
+class MbUnit(Router):
+    """A unit of the multibase group: its console always; HTTP only on a local LAN (url), never
+    through the phone relays. http_status: read status over HTTP instead of the console."""
+
+    def __init__(self, name, com, url=None, src=None, http_status=False):
+        super().__init__(name, com, 0, "")
+        self.http, self.http_status = None, False
+        if url:
+            self.url = url.rstrip("/")
+            self.http = requests.Session()
+            if src:
+                self.http.mount("http://", _SrcAdapter(src))
+            self.http_status = http_status
+
+    def get(self, path, auth=True, timeout=20, csrf=True, **kw):
+        if self.http is None:
+            raise MbBlocked(f"{self.name}: no HTTP path to this unit on this bench run")
+        h = dict(XRW) if csrf else {}
+        h.update(kw.pop("headers", {}))
+        return self.http.get(self.url + path, auth=self.auth if auth else None, timeout=timeout, headers=h, **kw)
+
+    def post(self, path, data=b"", csrf=True, auth=True, timeout=30, **kw):
+        if self.http is None:
+            raise MbBlocked(f"{self.name}: no HTTP path to this unit on this bench run")
+        h = dict(XRW) if csrf else {}
+        h.update(kw.pop("headers", {}))
+        return self.http.post(self.url + path, data=data, headers=h, auth=self.auth if auth else None,
+                              timeout=timeout, **kw)
+
+    def apply(self, *a, **kw):
+        raise RuntimeError("multibase is phoneless: change units with mb_apply (console)")
+
+    def wait_up(self, timeout=90, cond=None):
+        return wait_u(self, cond or (lambda s: True), timeout, "status")[0]
+
+    def st(self):
+        """One status sample: HTTP when that is this unit's status path, else the console."""
+        if self.http_status:
+            return self.get("/api/status", timeout=10).json()
+        return self.serial_json("status", fast=True)
+
+
+# --- status fields
+def bs(st):
+    """The status `halow.base` block ({} when there is none)."""
+    return ((st or {}).get("halow") or {}).get("base") or {}
+
+
+def mac(v):
+    return (v or "").strip().upper()
+
+
+def probe_of(st):
+    return bs(st).get("probe") or {}
+
+
+def wd_of(st):
+    return ((st or {}).get("halow") or {}).get("wd") or {}
+
+
+def crash_guard(st):
+    return bs(st).get("crash_guard") or {}
+
+
+def lr_cause(st):
+    return (((st or {}).get("sys") or {}).get("last_restart") or {}).get("cause")
+
+
+def on_base(st, bssid=None, healthy=False):
+    """state on_base (on bssid; with health ok)."""
+    b = bs(st)
+    return b.get("state") == "on_base" and (bssid is None or mac(b.get("bssid")) == mac(bssid)) \
+        and (not healthy or b.get("health") == "ok")
+
+
+def cand(st, bssid):
+    """The cands[] entry of bssid ({} when it is not a candidate)."""
+    return next((c for c in bs(st).get("cands") or [] if mac(c.get("bssid")) == mac(bssid)), {})
+
+
+def _wild(b):
+    return mac(b) in ("ALL", "*", "FF:FF:FF:FF:FF:FF")
+
+
+def fault_on(st, bssid, mode=None):
+    """The active faults[] entry that applies to bssid (its own or the `all` one), {} if none."""
+    for f in bs(st).get("faults") or []:
+        if (mac(f.get("bssid")) == mac(bssid) or _wild(f.get("bssid"))) and (mode is None or f.get("mode") == mode):
+            return f
+    return {}
+
+
+def physical(st, pin):
+    """Where the driver must be pinned for pin: BLACKHOLE while pin has a `link` test fault (its own or
+    `all`), else pin itself."""
+    return MB_BLACKHOLE if fault_on(st, pin, "link") else mac(pin)
+
+
+def last_fail_new(st, lf0, kind):
+    """A last_fail of this kind newer than lf0 (the one read before the injection)."""
+    lf = bs(st).get("last_fail") or {}
+    return lf.get("kind") == kind and lf.get("at_s") != (lf0 or {}).get("at_s")
+
+
+def scan_gen(st):
+    return (bs(st).get("last_scan") or {}).get("gen") or 0
+
+
+def scan_done(st, g0):
+    """A selector-visible scan newer than gen g0 has ended (Morse assigns the gen in its task)."""
+    ls = bs(st).get("last_scan") or {}
+    return (ls.get("gen") or 0) > g0 and ls.get("state") in SCAN_DONE
+
+
+def fwv(s):
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", str(s or ""))
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def mb_brief(st):
+    """A one-line summary of a status for failure details."""
+    if not st:
+        return "no status"
+    b, up = bs(st), (st.get("sys") or {}).get("uptime")
+    if not b:
+        return f"uptime {up} s, no halow.base, connected {(st.get('halow') or {}).get('connected')}"
+    return (f"uptime {up} s, {b.get('state')}" + (f" ({b.get('paused_by')})" if b.get("paused_by") else "")
+            + f", bssid {b.get('bssid')}, pin {b.get('pin')}, drv_pin {b.get('drv_pin')}, health {b.get('health')},"
+            f" bad_s {b.get('bad_s')}, manual {b.get('manual')}")
+
+
+def mb_nz(d):
+    """The non-zero entries of a counter delta."""
+    return {k: v for k, v in d.items() if v}
+
+
+def mb_merge(a, b):
+    """a deep-merged with b (b wins); neither is changed."""
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = mb_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+# --- polling: F2's _poll / watch / delta with a status source per unit
+def poll_u(U, cond, timeout, inv=None, bad=None, period=0.5):
+    """Sample U until cond(status) holds; returns (last status, seconds, cond met)."""
+    if bad is None:
+        bad = getattr(inv, "bad", None)
+    return _poll(cond, timeout, inv, bad, period, src=U.st)
+
+
+def wait_u(U, cond, timeout, what, inv=None, bad=None, period=0.5):
+    """poll_u that must succeed; returns (status, seconds)."""
+    st, el, ok = poll_u(U, cond, timeout, inv, bad, period)
+    if not ok:
+        raise TimeoutError(f"{U.name}: {what} not seen within {timeout:.0f} s; last: {mb_brief(st)}")
+    return st, el
+
+
+def watch_u(U, secs, inv=None, bad=None, period=0.5):
+    """Sample U for secs s; returns the last status."""
+    if bad is None:
+        bad = getattr(inv, "bad", None)
+    return watch(secs, inv, bad, period, src=U.st)
+
+
+def delta_u(U, st=None):
+    """MB_COUNTERS deltas from st (or a fresh sample of U)."""
+    return delta(st, src=U.st, counters=MB_COUNTERS)
+
+
+def mb_wait_uptime(U, target, inv=None, bad=None):
+    """Sample U until its uptime reaches target s (a fault's expiry, on the unit's clock); returns the
+    last status (after a restart the target is never reached: inv records the restart)."""
+    try:
+        st = U.st()
+    except Exception:  # noqa: BLE001 (one lost sample: poll below)
+        st = None
+    left = target - st["sys"]["uptime"] if st else 30
+    if left > 0:
+        st = poll_u(U, lambda s: s["sys"]["uptime"] >= target, left + 15, inv, bad)[0] or st
+    return st
+
+
+def inv_mb(reboot_ok=False):
+    """The selector's invariant, one per episode: uptime never goes back (unless reboot_ok); outside
+    off and crash-guard paused, pin and drv_pin are never all-zero, and drv_pin == physical(pin) once
+    MB_DRV_GRACE s have passed since the later of pin_at_s and the last change of faults[] (held
+    exempt, and the release counts as a fault change: a fault set while held applies then); the HaLow
+    memory guard drops no frame."""
+    m = {"up": -1, "faults": None, "f_up": 0, "state": None, "mg": None}
+
+    def inv(s):
+        why = []
+        up = s["sys"]["uptime"]
+        if up < m["up"]:
+            if not reboot_ok:
+                why.append(f"rebooted (uptime {m['up']} -> {up} s)")
+            m["faults"], m["state"], m["mg"] = None, None, None
+        m["up"] = up
+        # mem.halow_guard_active only says the guard's wraps are linked and have run (true on every
+        # working unit); the guard steps in when its low-memory drop counters move
+        mem = s.get("mem") or {}
+        mg = tuple(mem.get(k) or 0 for k in ("halow_tx_dropped_lowmem", "halow_rx_dropped_lowmem"))
+        if m["mg"] is not None and mg != m["mg"]:
+            why.append(f"memory guard dropped HaLow frames (tx/rx {m['mg']} -> {mg})")
+        m["mg"] = mg
+        b = bs(s)
+        if not b:
+            return ", ".join(why)
+        state = b.get("state")
+        flist = b.get("faults") or []
+        f = sorted((mac(x.get("bssid")), str(x.get("mode"))) for x in flist)
+        if m["faults"] is None:      # first sample of the episode (or of a boot): the latest fault set
+            m["f_up"] = max([x.get("set_s") or 0 for x in flist] or [0])
+        elif f != m["faults"]:       # a set, expiry or removal seen now (removals carry no time)
+            m["f_up"] = up
+        m["faults"] = f
+        if m["state"] == "held" and state != "held":   # a fault set while held applies at the release
+            m["f_up"] = up
+        m["state"] = state
+        if state == "off" or (state == "paused" and b.get("paused_by") == "crash_guard"):
+            return ", ".join(why)
+        pin, drv = mac(b.get("pin")), mac(b.get("drv_pin"))
+        if pin in ("", MB_ZERO):
+            why.append("pin all-zero")
+        if drv in ("", MB_ZERO):
+            why.append("drv_pin all-zero")
+        since = up - max(b.get("pin_at_s") or 0, m["f_up"])
+        if state != "held" and since >= MB_DRV_GRACE and pin not in ("", MB_ZERO) and drv != physical(s, pin):
+            why.append(f"drv_pin {drv} != physical(pin {pin}) = {physical(s, pin)}, {since} s after the last pin/fault change")
+        return ", ".join(why)
+    return inv
+
+
+class Track:
+    """An inv for poll_u / watch_u that also collects what one episode showed: the states and pins
+    in order, every scan by gen, and inv_mb's violations (in .bad)."""
+
+    def __init__(self, inv=None, extra=None):
+        self.inv = inv_mb() if inv is None else inv
+        self.extra = extra
+        self.bad, self.states, self.pins, self.scans = [], [], [], {}
+        self.first, self.last, self.disassoc = {}, None, False
+
+    def __call__(self, s):
+        try:
+            b = bs(s)
+            state, pin = b.get("state"), mac(b.get("pin"))
+            if not self.states or self.states[-1] != state:
+                self.states.append(state)
+            self.first.setdefault(state, s["sys"]["uptime"])
+            if pin and (not self.pins or self.pins[-1] != pin):
+                self.pins.append(pin)
+            ls = b.get("last_scan") or {}
+            if ls.get("gen") is not None:
+                self.scans[ls["gen"]] = dict(ls)
+            if not (s.get("halow") or {}).get("connected"):
+                self.disassoc = True
+            self.last = s
+            why = [w for w in (self.inv(s) if self.inv else "", self.extra(s) if self.extra else "") if w]
+            return ", ".join(why)
+        except Exception as e:  # noqa: BLE001 (an unexpected status shape is a finding, not a crash)
+            return f"bad status sample ({type(e).__name__}: {e})"
+
+
+# --- console commands
+def bcmd(U, args):
+    """`halow base <args>` that must answer OK; returns the reply line."""
+    r = U.serial_reply("halow base " + args)
+    if not r.startswith("OK"):
+        raise RuntimeError(f"{U.name} `halow base {args}`: {r or 'no reply'}")
+    return r
+
+
+def bswitch(U, to):
+    """`halow base switch <to>`: the reply line (OK {json} or ERR <text>)."""
+    return U.serial_reply(f"halow base switch {to}")
+
+
+def bfault(U, target, mode, secs=None):
+    """A BASE-scoped test fault (RAM only). Not fault(): that one is per uplink and follows the station
+    to every BASE."""
+    return bcmd(U, f"fault {target} {mode}" + (f" {secs}" if secs else ""))
+
+
+def bclear(U, everything=True):
+    """`halow base clear all` (blacklist, strikes, faults, flap ring, seen memory, RTC last-good,
+    crash count) or `clear` (blacklist and strikes)."""
+    return bcmd(U, "clear all" if everything else "clear")
+
+
+def bscan(U):
+    """`halow base scan`: the reply line (OK {"started":true} or ERR busy: ...)."""
+    return U.serial_reply("halow base scan")
+
+
+def ok_json(r):
+    """The JSON object in a console reply line ({} when there is none)."""
+    try:
+        j = json.loads(r[r.index("{"):])
+    except ValueError:
+        return {}
+    return j if isinstance(j, dict) else {}
+
+
+def jerr(r):
+    """The `error` of an HTTP error reply (sendErr sends {"ok":false,"error":..}), else its text."""
+    try:
+        return r.json().get("error", "") or ""
+    except ValueError:
+        return r.text[:200]
+
+
+def base_probe(U):
+    """What `halow base` says on U: "none" (ERR unknown command: no BASE selector in this firmware),
+    "unlisted" (built in, no BASEs listed), "ok" (a {"base": ..} line) or "?" (no usable answer)."""
+    def done(b):
+        return _has_json_line(b) or re.search(rb"(?m)^(OK|ERR)\b.*\n", b) is not None
+    for _ in range(2):   # the console can drop a reply; this command is read-only
+        try:
+            out = U.serial("halow base", wait=2.5, until=done)
+        except Exception:  # noqa: BLE001
+            continue
+        if re.search(r"(?m)^ERR unknown command", out):
+            return "none"
+        if re.search(r"(?m)^ERR no BASEs are listed", out):
+            return "unlisted"
+        if any(ln.strip().startswith("{") and ln.strip().endswith("}") and '"base"' in ln for ln in out.splitlines()):
+            return "ok"
+    return "?"
+
+
+def mb_selector(U, st):
+    """Whether U's firmware has the BASE selector: caps.halow_bases 4 in its status st and a known
+    `halow base` command (a build part way there has the caps key alone). Returns (True / False, or
+    None when only a console that gave no usable reply stands in the way; what U said)."""
+    n = ((st.get("sys") or {}).get("caps") or {}).get("halow_bases")
+    p = base_probe(U)
+    said = {"none": "ERR unknown command", "unlisted": "ERR no BASEs are listed", "ok": "a status line",
+            "?": "no usable reply"}[p]
+    said = f"caps.halow_bases {'absent' if n is None else n}, `halow base`: {said}"
+    if n != 4:
+        return False, said
+    return (None if p == "?" else p != "none"), said
+
+
+def mb_scan(U, timeout=45, inv=None, bad=None):
+    """An informational selector scan (`halow base scan`) waited to its end. Returns (last_scan of the
+    new gen, or None when it did not start or end, the reply line)."""
+    g0 = scan_gen(U.st())
+    r = bscan(U)
+    if not r.startswith("OK"):
+        return None, r
+    st, _, ok = poll_u(U, lambda s: scan_done(s, g0), timeout, inv, bad)
+    return (bs(st).get("last_scan") if ok else None), r
+
+
+def config_check(U, patch):
+    """`config check {json}`: parsed and validated exactly as `config set`, never saved. The reply line
+    ("OK valid", "ERR <msg>", or "ERR unknown command ..." on older firmware).
+    A reply later than the read window would be taken as the NEXT case's reply (the console keeps
+    it until the port opens again): read longer, and after no reply drain the late line and ask
+    again (safe: config check never saves)."""
+    cmd = "config check " + json.dumps(patch)
+    r = U.serial_reply(cmd, wait=6)
+    if not r:
+        U.serial("", wait=3)   # collect (and drop) the late reply
+        r = U.serial_reply(cmd, wait=8)
+    return r
+
+
+def check_case(U, patch, needle):
+    """One validate case through `config check`; needle None means it must be accepted."""
+    r = config_check(U, patch)
+    if needle is None:
+        return r.startswith("OK"), r
+    return r.startswith("ERR") and needle.lower() in r.lower(), r
+
+
+# --- restarts
+def mb_after_reboot(U, st0, t0, timeout=150, cond=None, what="back after its restart"):
+    """Wait for U's status from a boot that started after host time t0 (st0: a status read before the
+    restart was triggered, or None), then until cond(status) holds. Returns (status, seconds).
+    Counts the restart in U.expected_restarts first and records the new boot in U.expected_boot
+    ((uptime, host time after the read)): MbCtx.run's restart guard re-baselines on it."""
+    U.expected_restarts = getattr(U, "expected_restarts", 0) + 1
+    U.expected_boot = None
+    u0 = ((st0 or {}).get("sys") or {}).get("uptime")
+    seen = [u0 is None]
+
+    def newboot(s):
+        up, el = s["sys"]["uptime"], time.time() - t0
+        if up < u0 or up + 8 < u0 + el:   # it went back, or fell behind the wall clock: it restarted
+            return True
+        lr = s["sys"].get("last_restart") or {}
+        return lr.get("uptime_s") is not None and u0 <= lr["uptime_s"] <= u0 + el + 2 and up <= el + 2
+
+    def c(s):
+        if not seen[0]:
+            seen[0] = newboot(s)
+        return seen[0] and (cond is None or cond(s))
+    st, el = wait_u(U, c, timeout, what)
+    U.expected_boot = (st["sys"]["uptime"], time.time())
+    return st, el
+
+
+def mb_pre_restart(U, need=20):
+    """U's status right before a restart, once its uptime is at least need s: a restart is then seen as
+    the uptime falling behind the wall clock even when the firmware leaves no last_restart record (a
+    PANIC, `selcrash sw`). None when U does not answer."""
+    try:
+        st = U.st()
+    except Exception:  # noqa: BLE001
+        return None
+    if st["sys"]["uptime"] < need:
+        st = poll_u(U, lambda s: s["sys"]["uptime"] >= need, need + 15)[0] or st
+    return st
+
+
+def mb_apply(U, patch, timeout=150, cond=None, what=None):
+    """`config set` over U's console (it saves and reboots), then wait for the new boot (and cond)."""
+    st0 = mb_pre_restart(U)
+    t0 = time.time()
+    what = what or f"back after `config set` ({', '.join(patch)})"
+    try:
+        U.serial_apply(patch, wait=1)
+    except RuntimeError as e:
+        if not str(e).rstrip().endswith("failed:"):
+            raise   # an ERR reply: the patch was refused
+        # No reply at all. On a native-USB console (the XIAO) the "OK saved" line can be lost when
+        # the unit restarts at once, or the command itself was lost: a restart within 30 s says the
+        # patch was taken; without one, send it once more.
+        try:
+            mb_after_reboot(U, st0, t0, 30, None, what)
+            print(f"  [{U.name}] `config set`: no reply, but the unit restarted (reply lost)")
+        except TimeoutError:
+            print(f"  [{U.name}] `config set`: no reply and no restart in 30 s: sent again")
+            st0, t0 = mb_pre_restart(U), time.time()
+            U.serial_apply(patch, wait=1)
+    return mb_after_reboot(U, st0, t0, timeout, cond, what)
+
+
+def mb_reboot(U, timeout=150, cond=None, what="back after `reboot`"):
+    """Console `reboot` (no reply line; a USB console vanishes), then wait for the new boot."""
+    st0 = mb_pre_restart(U)
+    t0 = time.time()
+    try:
+        U.serial("reboot", wait=0.5)
+    except Exception:  # noqa: BLE001
+        pass
+    return mb_after_reboot(U, st0, t0, timeout, cond, what)
+
+
+def mb_crash(U, sw=False, timeout=150, cond=None):
+    """`halowtest selcrash [sw]`: abort() (PANIC) or a record-less esp_restart() with a selector action
+    armed, as the crash guard counts them. Returns (reply line, status after the restart)."""
+    st0 = mb_pre_restart(U)
+    t0 = time.time()
+    cmd = "halowtest selcrash" + (" sw" if sw else "")
+    try:
+        r = U.serial_reply(cmd, wait=3)
+    except Exception:  # noqa: BLE001
+        r = ""
+    if r.startswith("ERR"):
+        raise RuntimeError(f"`{cmd}`: {r}")
+    return r, mb_after_reboot(U, st0, t0, timeout, cond, f"back after `{cmd}`")[0]
+
+
+def wait_on_base_for(U, bssid, secs, timeout=300, inv=None, bad=None):
+    """Wait until U has been on_base on bssid with health ok for secs s in a row (host-observed)."""
+    since = [None]
+
+    def c(s):
+        if on_base(s, bssid, healthy=True):
+            if since[0] is None:
+                since[0] = s["sys"]["uptime"]
+            return s["sys"]["uptime"] - since[0] >= secs
+        since[0] = None
+        return False
+    return wait_u(U, c, timeout, f"{secs} s on_base on {bssid or 'a BASE'}", inv, bad)
+
+
+# --- preflights: before any config change, so a unit on the wrong image is left as it is
+def mb_preflight(U, board, backend, image, http=False, selector=True):
+    """Board and backend, then (selector) the BASE selector (caps.halow_bases 4 and `halow base`) and
+    fw >= 1.3.0, then (http) /api/status over the unit's LAN. Raises MbSkip naming the image to flash.
+    Returns the console status."""
+    try:
+        st = U.serial_json("status")
+    except Exception as e:  # noqa: BLE001
+        raise MbSkip(f"{U.name} ({U.com}) console: {type(e).__name__}: {e}")
+    sy = st.get("sys") or {}
+    want = f"{U.com} must run the F1 {image} build" if selector else f"{U.com} must be an {image} unit"
+    if (sy.get("board"), sy.get("halow_backend")) != (board, backend):
+        raise MbSkip(f"{want} (it runs {sy.get('board')}/{sy.get('halow_backend')} {sy.get('fw')})")
+    if selector:
+        has, said = mb_selector(U, st)
+        if has is None:
+            raise MbSkip(f"{U.com}: no usable reply to `halow base` ({said})")
+        if not has:
+            raise MbSkip(f"{want}: no BASE selector in this firmware ({said})")
+        if fwv(sy.get("fw")) < MB_FW_MIN:
+            raise MbSkip(f"{want} (fw {sy.get('fw')})")
+    if http:
+        try:
+            U.get("/api/status", timeout=8).json()
+        except Exception as e:  # noqa: BLE001
+            raise MbSkip(f"{U.name}: {U.url}/api/status does not answer ({type(e).__name__})")
+    return st
+
+
+def mb_base_ap(U):
+    """U must be a HaLow AP (a BASE) with a BSSID: (that BSSID, U's console status)."""
+    st = U.serial_json("status")
+    h = st.get("halow") or {}
+    b = mac(h.get("bssid"))
+    if h.get("mode") != "ap" or b in ("", MB_ZERO):
+        raise MbSkip(f"{U.name} ({U.com}) must be a HaLow AP (BASE) with a BSSID (mode {h.get('mode')}, bssid {h.get('bssid')})")
+    return b, st
+
+
+# --- the status key fixture: every halow.base path the web UI reads (also checked by the mock and the
+# parity script)
+def mb_key_paths():
+    """The paths of halow_base_keys.json: a JSON list of "state", "crash_guard.tripped",
+    "cands[].seen" style strings (or {"paths": [...]}); None while the file does not exist."""
+    try:
+        with open(MB_KEYS_FILE, encoding="utf-8") as f:
+            j = json.load(f)
+    except FileNotFoundError:
+        return None
+    return list(j.get("paths", []) if isinstance(j, dict) else j)
+
+
+def _mb_path(b, path):
+    """True / False: the path exists in b; None: an empty array on the way hides it."""
+    objs = [b]
+    for part in path.split("."):
+        arr = part.endswith("[]")
+        key = part[:-2] if arr else part
+        nxt = []
+        for o in objs:
+            if not isinstance(o, dict) or key not in o:
+                return False
+            v = o[key]
+            if arr:
+                if not isinstance(v, list):
+                    return False
+                nxt.extend(v)
+            else:
+                nxt.append(v)
+        if arr and not nxt:
+            return None
+        objs = nxt
+    return True
+
+
+def mb_keys_check(ctx, cid, st):
+    paths = mb_key_paths()
+    if paths is None:
+        ctx.rec(cid, "status has every halow_base_keys.json path", "SKIP", "tests/halow_base_keys.json does not exist yet")
+        return
+    res = {p: _mb_path(bs(st), p) for p in paths}
+    miss = [p for p, v in res.items() if v is False]
+    ctx.rec(cid, "status has every halow_base_keys.json path", not miss,
+            {"paths": len(paths), "missing": miss, "unverified (empty arrays)": [p for p, v in res.items() if v is None]})
+
+
+def mb_default_creds_check(ctx, cid, st, bases_only=False):
+    """default_creds == ((the HaLow SSID or password of the network, as A's console config has them,
+    is the factory one) and not bases_only)."""
+    ssid, pw = ctx.halow_creds
+    dss, dpw = ctx.def_creds
+    got = bs(st).get("default_creds")
+    if dss is None:
+        ctx.rec(cid, "default_creds", "INFO", f"{got} (HALOW_DEFAULT_SSID / _PASS not found in config.h: expectation not computed)")
+        return
+    want = (ssid == dss or pw == dpw) and not bases_only
+    ctx.rec(cid, "default_creds = (factory HaLow SSID or password) and not bases_only", got is want,
+            {"default_creds": got, "factory ssid": ssid == dss, "factory password": pw == dpw, "bases_only": bases_only})
+
+
+# --- RAM baseline and gate
+def mb_ram_load():
+    try:
+        with open(MB_RAM_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def mb_ram_save(key, entry):
+    j = mb_ram_load()
+    j[key] = entry
+    tmp = MB_RAM_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(j, f, indent=1, sort_keys=True)
+    os.replace(tmp, MB_RAM_FILE)
+
+
+def mb_ram_read(U, ready, at=120, tol=10):
+    """Restart U unless its uptime is still below at - tol, then read the first status with uptime
+    >= at - tol and ready(status). Returns (status, "") or (None, why) when that took past at + tol."""
+    st = U.st()
+    if st["sys"]["uptime"] > at - tol - 5:
+        st = mb_reboot(U, 150)[0]
+    time.sleep(max(0, at - tol - 8 - st["sys"]["uptime"]))
+    st, _, ok = poll_u(U, lambda s: s["sys"]["uptime"] >= at - tol and ready(s), 2 * tol + 30, period=1)
+    if not ok or st["sys"]["uptime"] > at + tol:
+        return None, f"not ready at uptime {at} +/- {tol} s (last: {mb_brief(st)})"
+    return st, ""
+
+
+def ram_gate(ctx, cid, U, key, ready):
+    """int_free >= base - 1024, int_min >= base - 1536, int_largest >= base - 2048 at uptime 120 +/- 10 s;
+    a missing baseline is SKIP, never PASS."""
+    what = f"RAM gate vs {key}"
+    base = mb_ram_load().get(key)
+    if not base:
+        ctx.rec(cid, what, "SKIP", f"no {key} entry in tests/ram_baseline.json (HIL_MB_TIER=baseline records it on the "
+                                   "image before the BASE selector)")
+        return
+    st, why = mb_ram_read(U, ready)
+    if st is None:
+        ctx.rec(cid, what, False, why)
+        return
+    m = st.get("mem") or {}
+    lim = {"int_free": 1024, "int_min": 1536, "int_largest": 2048}
+    got = {k: m.get(k) for k in lim}
+    low = {k: {"now": got[k], "floor": base[k] - lim[k]} for k in lim if got[k] is None or got[k] < base[k] - lim[k]}
+    if fwv(base.get("fw") or "0") < MB_FW_MIN:
+        # recorded on an image older than the Gate 0 (F2, 1.3.0) one: that baseline also holds F2's own
+        # cost, so it gates nothing about the selector (spec: the baseline is the Gate 0 image)
+        ctx.rec(cid, what + f" (baseline fw {base.get('fw')} predates the Gate 0 image: reading only)", "SKIP",
+                {"now": got, "baseline": {k: base.get(k) for k in lim}, "would be below": low,
+                 "uptime": st["sys"]["uptime"]})
+        return
+    ctx.rec(cid, what + " (int_free -1024, int_min -1536, int_largest -2048)", not low,
+            {"now": got, "baseline": {k: base.get(k) for k in lim}, "baseline fw": base.get("fw"),
+             "uptime": st["sys"]["uptime"], "below": low})
+
+
+class mb_no_phone:
+    """Within it the phone helpers raise instead of driving adb, so a shared function that a tier
+    calls (g_usb's Router.wait_up retry, say) never touches a phone during this phoneless group. The
+    names are every helper that runs adb itself; the others go through them."""
+    NAMES = ("phone_join_base", "relay", "adb", "adb_push_bytes", "bg_ping", "remote_link", "phone_on_remote")
+
+    def __enter__(self):
+        g = globals()
+        self.saved = {n: g[n] for n in self.NAMES if n in g}
+
+        def refuse(*a, **kw):
+            raise RuntimeError("the multibase group is phoneless: no adb / phone relay")
+        for n in self.saved:
+            g[n] = refuse
+        return self
+
+    def __exit__(self, *exc):
+        globals().update(self.saved)
+        return False
+
+
+# --- one tier run
+MB_RESTART_GUARD = {"e0", "f", "two", "h"}   # tiers whose cases MbCtx.run checks for an unexpected R restart
+
+
+class MbCtx:
+    """One tier run: its units, in-memory config snapshots (never recorded raw), and what the cases
+    gather for the P0 INFO lines."""
+
+    def __init__(self, tier, pfx=""):
+        self.tier, self.pfx = tier, pfx
+        self.slow = os.environ.get("HIL_MB_SLOW") == "1"
+        self.snap, self.info, self.changed = {}, {}, set()
+        self.k = dict(MB_K)
+        self.fail_s, self.probe_s = 20, 5
+        self.morse = False
+        self.R = self.A = self.B = None
+        self.a_bssid = self.b_bssid = ""
+        self.halow_creds, self.def_creds = (None, None), (None, None)
+        self.unit_of, self.online, self.b_up = {}, {"A": False, "B": False}, False
+        self.r_name, self.r_mac, self.ram0 = "", "", {}
+
+    def name(self, cid, what):
+        return f"multibase {self.tier} {cid} {what}"
+
+    def rec(self, cid, what, ok, detail=""):
+        record(self.name(cid, what), ok, detail)
+
+    def run(self, cid, what, fn):
+        """One case: fn() records its own checks; an exception ends the case and is recorded.
+        Restart guard (tiers in MB_RESTART_GUARD): R's uptime is read before and after the case, and a
+        restart in between (uptime went back, or fell behind the wall clock) is a FAIL 'R restarted
+        during the case'. A case that restarts R itself does so through mb_after_reboot (mb_apply,
+        mb_reboot, mb_crash, E7's reboot, S1's stuck reboot), which counts it in R.expected_restarts and
+        records the new boot in R.expected_boot: when that count moved during the case the guard
+        re-baselines on R.expected_boot and keeps checking (it says nothing only when that is missing).
+        Timing is conservative: the elapsed time is the second read's start minus the baseline read's
+        end, so a slow read never shows up as missing uptime."""
+        print(f"--- multibase {self.tier} {cid} {what}", flush=True)
+        g0 = self._guard_sample()
+        try:
+            fn()
+        except MbBlocked as e:
+            self.rec(cid, what, "BLOCKED", str(e))
+        except MbSkip as e:
+            self.rec(cid, what, "SKIP", str(e))
+        except Exception as e:  # noqa: BLE001
+            self.rec(cid, what, False, f"{type(e).__name__}: {e}")
+        self._restart_guard(cid, g0)
+
+    def _guard_sample(self):
+        """(R's status, host time before the read, host time after the read, R.expected_restarts), or
+        None (no guard / no answer)."""
+        if self.tier not in MB_RESTART_GUARD or self.R is None:
+            return None
+        t = time.time()
+        try:
+            s = self.R.st()
+        except Exception:  # noqa: BLE001 (R not answering: the case's own checks say so)
+            return None
+        return s, t, time.time(), getattr(self.R, "expected_restarts", 0)
+
+    def _restart_guard(self, cid, g0):
+        if g0 is None:
+            return
+        g1 = self._guard_sample()
+        if g1 is None:
+            return
+        try:
+            u0, t0, rebased = g0[0]["sys"]["uptime"], g0[2], False
+            if g1[3] != g0[3]:   # the case restarted R itself: check from that boot on
+                eb = getattr(self.R, "expected_boot", None)
+                if eb is None:
+                    return
+                (u0, t0), rebased = eb, True
+            u1 = g1[0]["sys"]["uptime"]
+        except (KeyError, TypeError, ValueError):
+            return
+        el = g1[1] - t0
+        if u1 < u0 or u1 + max(15, 0.01 * el) < u0 + el:
+            s1 = g1[0]
+            self.rec(cid, "R restarted during the case", False,
+                     {"uptime before/after": [u0, u1], "case s": round(g1[1] - g0[1], 1),
+                      "baseline": "the case's own restart" if rebased else "case start",
+                      "reset_reason": s1["sys"].get("reset_reason"), "last_restart": lr_cause(s1),
+                      "crash_guard": crash_guard(s1)})
+
+    def take_k(self, st):
+        self.k.update({k: v for k, v in (bs(st).get("k") or {}).items() if isinstance(v, (int, float))})
+
+
+def mb_remote_cases(ctx, cid, U, board, backend):
+    """The unit:"remote" validate cases of R's variant, every one through `config check` whatever its
+    via (nothing can be saved, and the check validates exactly as `config set`); R's config must read
+    the same before and after."""
+    what = f"remote validate cases ({board}/{backend}, config check)"
+    cases = validate_cases(board, backend, unit="remote", via=None)
+    if not cases:
+        ctx.rec(cid, what, "SKIP", "no unit:remote cases for this variant in validate_cases.json")
+        return
+    r = config_check(U, {})
+    if not r.startswith("OK"):
+        ctx.rec(cid, what, "SKIP" if r.startswith("ERR unknown command") else False, f"`config check {{}}`: {r or 'no reply'}")
+        return
+    before = mb_config(U)
+    for name, patch, needle, _via in cases:
+        ok, rep = check_case(U, patch, needle)
+        ctx.rec(cid, f"remote {'accepts' if needle is None else 'rejects'} (config check): {name}", ok, rep)
+    after = mb_config(U)
+    ctx.rec(cid, "config check never saves (R's config unchanged)", before == after,
+            {"changed blocks": [k for k in before if before.get(k) != after.get(k)]})
+
+
+# --- tier baseline: RAM on the image before the BASE selector, for the later tiers' RAM gates
+def mb_tier_baseline():
+    """RAM baseline on the image before the BASE selector: COM5 always, the XIAO too when HIL_XIAO_COM
+    is set. The unit must be a one-uplink HaLow client (the REMOTE config); the settings the later
+    tiers run with (DNS proxy on, WAN watchdog off, internet probe off, the XIAO's USB gateway offer
+    off) are applied for the reading and restored after it. Restarts the unit."""
+    ctx = MbCtx("baseline")
+    units = [MbUnit("COM5", REMOTE.com)]
+    if os.environ.get("HIL_XIAO_COM"):
+        units.append(MbUnit("XIAO", os.environ["HIL_XIAO_COM"], url=f"http://{os.environ.get('HIL_USB_IP', '192.168.170.1')}"))
+    for U in units:
+        ctx.run(U.name, "RAM baseline", lambda U=U: mb_baseline_unit(ctx, U))
+
+
+def mb_baseline_unit(ctx, U):
+    try:
+        st = U.serial_json("status")
+    except Exception as e:  # noqa: BLE001
+        raise MbSkip(f"{U.com} console: {type(e).__name__}: {e}")
+    sy = st.get("sys") or {}
+    # the caps key comes with the first BASE changes (config), before the selector itself: an image
+    # with it already carries some of their RAM
+    n = (sy.get("caps") or {}).get("halow_bases")
+    p = "not asked" if n is not None else base_probe(U)
+    if n is not None or p in ("ok", "unlisted"):
+        raise MbSkip(f"{U.com} runs a build with BASE support (caps.halow_bases {n}, `halow base`: {p}); "
+                     "the baseline comes from the image before it")
+    if U.http is not None:   # a USB console re-enumerates on every restart: prefer the USB LAN when it answers
+        try:
+            U.get("/api/status", timeout=8).json()
+            U.http_status = True
+        except Exception:  # noqa: BLE001
+            U.http_status = False
+    c = mb_config(U)
+    multi = bool((st.get("routing") or {}).get("multi")) or len(st.get("uplinks") or []) > 1
+    if (c.get("halow") or {}).get("mode") != "sta" or multi:
+        raise MbSkip(f"{U.com} must be a one-uplink HaLow client (the REMOTE config) for its baseline")
+    role = "remote-usb" if (c.get("usb") or {}).get("mode") == "lan" else "remote-single"
+    key = f"{sy.get('board')}/{sy.get('halow_backend')}/{role}"
+    # what e0 / f / two set on R (minus the BASE list, which this image does not know); only the keys
+    # this firmware has, so an image without (say) the internet probe is not sent one
+    want = {"sys": {"dns_proxy": True, "wan_watchdog_min": 0}, "wan": {"inet_probe": "off"}}
+    if role == "remote-usb":
+        want["usb"] = {"offer_gateway": False}
+    diff = {b: {k: v for k, v in kv.items() if k in (c.get(b) or {}) and c[b][k] != v} for b, kv in want.items()}
+    diff = {b: kv for b, kv in diff.items() if kv}
+    restore = {b: {k: c[b][k] for k in kv} for b, kv in diff.items()}
+    try:
+        if diff:
+            mb_apply(U, diff, 150, halow_up, "HaLow up with the tier settings")
+        st, why = mb_ram_read(U, halow_up)
+    finally:
+        if diff:
+            try:
+                mb_apply(U, restore, 150, halow_up, "HaLow up with the settings restored")
+            except Exception as e:  # noqa: BLE001
+                ctx.rec(U.name, "settings restored after the baseline", False, f"{type(e).__name__}: {e}")
+    if st is None:
+        ctx.rec(U.name, f"RAM baseline {key}", False, f"nothing written: {why}")
+        return
+    m = st.get("mem") or {}
+    entry = {"int_free": m.get("int_free"), "int_min": m.get("int_min"), "int_largest": m.get("int_largest"),
+             "heap_free": st["sys"].get("heap_free"), "fw": st["sys"].get("fw"), "image_tag": st["sys"].get("image_tag"),
+             "uptime": st["sys"]["uptime"], "applied": diff, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if None in (entry["int_free"], entry["int_min"], entry["int_largest"]):
+        ctx.rec(U.name, f"RAM baseline {key}", False, "nothing written: the status has no mem.int_free / int_min / int_largest")
+        return
+    mb_ram_save(key, entry)
+    ctx.rec(U.name, f"RAM baseline {key} written to tests/ram_baseline.json", True, entry)
+    if fwv(entry["fw"]) < MB_FW_MIN:
+        ctx.rec(U.name, f"RAM baseline {key}: image", "INFO",
+                f"fw {entry['fw']}: older than the 1.3.0 image (several uplinks, no BASE selector) the RAM gates compare with")
+
+
+# --- tiers e0 (rc32-heltec) and f (rc32-morse): R = COM5, one real BASE (A = COM18) plus the ghost
+def mb_tier_single(tier):
+    morse = tier == "f"
+    ctx = MbCtx(tier, "F" if morse else "E")
+    ctx.morse = morse
+    backend, image = ("morse", "rc32-morse") if morse else ("heltec", "rc32-heltec")
+    eth = os.environ.get("HIL_ETH") == "w5100"
+    R = MbUnit("R", REMOTE.com, url="http://169.254.1.1" if eth else None, src=eth_src() if eth else None)
+    A = MbUnit("A", BASE.com)
+    ctx.R, ctx.A = R, A
+    mb_preflight(R, "rc32", backend, image)
+    mb_preflight(A, "rc32", "heltec", "rc32-heltec", selector=False)
+    ctx.a_bssid = mb_base_ap(A)[0]
+    c = mb_config(R)
+    ctx.snap["R"] = c
+    ctx.probe_s = (c.get("wan") or {}).get("probe_s") or 5
+    ca = (mb_config(A).get("halow") or {})   # the network's SSID and password, in memory only
+    ctx.halow_creds = (ca.get("ssid"), ca.get("pass"))
+    ctx.def_creds = mb_factory_halow_creds()
+    setup = {"halow": {"mode": "sta", "bases": [ctx.a_bssid, MB_GHOST, "", ""], "base_names": ["A", "ghost", "", ""],
+                       "fail_s": ctx.fail_s, "bases_only": False, "failback": False},
+             "sys": {"dns_proxy": True, "wan_watchdog_min": 0}, "wan": {"inet_probe": "off"}}
+    try:
+        ctx.changed.add("R")
+        try:
+            st = mb_apply(R, setup, 180, lambda s: on_base(s, ctx.a_bssid, healthy=True), "on_base on A after the setup")[0]
+        except Exception as e:  # noqa: BLE001
+            ctx.rec("setup", "R lists A and the ghost and settles on A", False, f"{type(e).__name__}: {e}")
+            return
+        ctx.take_k(st)
+        P = ctx.pfx
+        cases = [("1", "steady state", mb_e1), ("1b", "scan while healthy", mb_e1b), ("2", "ghost pin timeout", mb_e2),
+                 ("3", "gateway fault on A", lambda c, i: mb_gw_episode(c, i, "gw", 90)), ("4", "link fault on A", mb_e4),
+                 ("5", "internet fault", mb_e5), ("6", "switch texts", mb_e6), ("7", "RTC last-good and boot pin", mb_e7),
+                 ("8", "P0 timings", mb_e8),
+                 ("9", "RAM gate", lambda c, i: ram_gate(c, i, c.R, f"rc32/{backend}/remote-single", lambda s: on_base(s, healthy=True))),
+                 ("10", "HTTP API over the W5100 LAN", mb_e10), ("11", "crash guard", mb_e11)]
+        if morse:
+            cases += [("12", "validate (g_validate_morse and remote cases)", mb_f12), ("13", "halow queue drops", mb_f13)]
+            if ctx.slow:
+                cases.append(("14", "crash count cleared by 600 s of active uptime", mb_f14))
+            else:
+                ctx.rec(f"{P}14", "crash count cleared by 600 s of active uptime", "SKIP", "set HIL_MB_SLOW=1")
+        else:
+            cases.append(("12", "remote validate cases", lambda c, i: mb_remote_cases(c, i, c.R, "rc32", "heltec")))
+        only = {x.strip().upper() for x in os.environ.get("HIL_MB_ONLY", "").split(",") if x.strip()}
+        for n, what, fn in cases:
+            if only and (P + n).upper() not in only:
+                continue
+            ctx.run(P + n, what, lambda fn=fn, cid=P + n: fn(ctx, cid))
+    finally:
+        mb_single_teardown(ctx)
+
+
+def mb_single_teardown(ctx):
+    """Bases cleared, fail_s 40, inet_probe / DNS proxy / WAN watchdog as before the tier, faults cleared."""
+    R, c = ctx.R, ctx.snap.get("R")
+    if "R" not in ctx.changed or not c:
+        return
+    try:
+        R.serial_reply("halow base clear all")
+    except Exception:  # noqa: BLE001
+        pass
+    sc = c.get("sys") or {}
+    patch = {"halow": {"bases": MB_EMPTY4, "base_names": MB_EMPTY4, "fail_s": 40, "bases_only": False, "failback": False},
+             "sys": {k: sc[k] for k in ("dns_proxy", "wan_watchdog_min") if k in sc},
+             "wan": {"inet_probe": (c.get("wan") or {}).get("inet_probe", "auto")}}
+    try:
+        mb_apply(R, patch, 180, halow_up, "HaLow up after the teardown")
+        ctx.rec("teardown", "R back to one BASE (bases cleared, fail_s 40, inet_probe restored)", True)
+    except Exception as e:  # noqa: BLE001
+        ctx.rec("teardown", "R back to one BASE", False, f"{type(e).__name__}: {e}")
+
+
+def mb_healthy_a(ctx, timeout=120):
+    """Wait for on_base on A with health ok; returns that status."""
+    return wait_u(ctx.R, lambda s: on_base(s, ctx.a_bssid, healthy=True), timeout, "on_base on A, health ok")[0]
+
+
+def mb_e1(ctx, cid):
+    R, A = ctx.R, ctx.a_bssid
+    st = mb_healthy_a(ctx)
+    b = bs(st)
+    ctx.rec(cid, "on_base on A: bssid = pin = drv_pin = A, idx 1, boot first or last_good, health ok",
+            mac(b.get("bssid")) == mac(b.get("pin")) == mac(b.get("drv_pin")) == A and b.get("idx") == 1
+            and b.get("boot") in ("first", "last_good") and b.get("health") == "ok",
+            {k: b.get(k) for k in ("state", "bssid", "pin", "drv_pin", "idx", "boot", "health", "signal")})
+    r0 = probe_of(st).get("rounds") or 0
+    st2, _, ok = poll_u(R, lambda s: (probe_of(s).get("rounds") or 0) >= r0 + 2, 3 * ctx.probe_s + 10)
+    p = probe_of(st2)
+    ctx.rec(cid, "probe engine ok, rounds growing", ok and p.get("engine") == "ok",
+            {"engine": p.get("engine"), "rounds": [r0, p.get("rounds")], "signal": p.get("signal")})
+    g, cg = cand(st2, MB_GHOST), crash_guard(st2)
+    nz = {k: MB_COUNTERS[k](st2) for k in MB_SEL_COUNTERS if MB_COUNTERS[k](st2)}
+    ctx.rec(cid, "ghost seen unknown, selector counters 0, crash_guard {0, false}",
+            g.get("seen") == "unknown" and not nz and cg.get("count") == 0 and cg.get("tripped") is False,
+            {"ghost": g.get("seen"), "non-zero counters": nz, "crash_guard": cg})
+    mb_default_creds_check(ctx, cid, st2)
+    mb_keys_check(ctx, cid, st2)
+    others = [(c.get("bssid"), c.get("seen"), c.get("rssi")) for c in bs(st2).get("cands") or []
+              if mac(c.get("bssid")) not in (A, MB_GHOST)]
+    ctx.rec(cid, "P0: passive same-SSID sightings (scan_rx_cb)", "INFO", {"ghost seen": g.get("seen"), "unlisted cands": others})
+
+
+def mb_e1b(ctx, cid):
+    R = ctx.R
+    st0 = mb_healthy_a(ctx)
+    d, lf0, g0 = delta_u(R, st0), bs(st0).get("last_fail"), scan_gen(st0)
+    pr0 = probe_of(st0).get("paused_rounds") or 0
+    tr = Track()
+    during, after = [], []
+
+    def extra(s):    # 1 Hz-ish: bad_s while the scan runs must stay 0 (the signal is latched)
+        if (bs(s).get("bad_s") or 0) > 0:
+            (after if scan_done(s, g0) else during).append((s["sys"]["uptime"], bs(s).get("bad_s")))
+        return ""
+    tr.extra = extra
+    r = bscan(R)
+    if not r.startswith("OK"):
+        ctx.rec(cid, "`halow base scan` while healthy starts", False, r)
+        return
+    st, _, ok = poll_u(R, lambda s: scan_done(s, g0), ctx.k["scan_s"] + 15, tr)
+    ls = bs(st).get("last_scan") or {}
+    ctx.info.setdefault("scan_ms", []).append(ls.get("ms"))
+    st2, _, ok2 = poll_u(R, lambda s: bs(s).get("health") == "ok", 15, tr)
+    dd = d(st2)
+    ctx.rec(cid, "scan while healthy: ends ok, bad_s 0 while it runs, no failure, no move, health ok within 15 s",
+            ok and ls.get("state") == "ok" and not during and ok2 and bs(st2).get("last_fail") == lf0
+            and dd["moves"] == 0 and not tr.bad,
+            {"last_scan": ls, "bad_s while scanning": during[:5], "deltas": mb_nz(dd), "violations": tr.bad[:5]})
+    prd = (probe_of(st2).get("paused_rounds") or 0) - pr0
+    ctx.rec(cid, "probe rounds paused during the scan", True if prd > 0 else "INFO",
+            {"paused_rounds delta": prd} if prd > 0 else "paused_rounds delta 0: the scan fell between rounds")
+    if after:
+        ctx.rec(cid, "bad_s right after the scan (a lost first reply)", "INFO", after[:5])
+
+
+def mb_e2(ctx, cid):
+    R, A, G = ctx.R, ctx.a_bssid, MB_GHOST
+    st0 = mb_healthy_a(ctx)
+    d, tr = delta_u(R, st0), Track()
+    tr(st0)   # seed inv_mb's uptime with st0: a restart during the switch becomes a violation
+    t_sw = time.time()
+    r = bswitch(R, "2")
+    if not r:
+        # no reply line: a lost console line, or R hung / restarted in the synchronous manual retarget
+        st, el, ok = poll_u(R, lambda s: True, 40, tr)
+        up0, up = st0["sys"]["uptime"], ((st or {}).get("sys") or {}).get("uptime")
+        if st is None or up < up0 or up + 10 < up0 + (time.time() - t_sw):
+            ctx.rec(cid, "switch 2: R hung/restarted at the manual retarget", False,
+                    {"uptime0": up0, "uptime": up, "first status after s": round(el, 1) if ok else None,
+                     "reset_reason": (st or {}).get("sys", {}).get("reset_reason"), "last_restart": lr_cause(st),
+                     "crash_guard": crash_guard(st), "boot": bs(st).get("boot"), "log": mb_log_tail(R)})
+            if st is not None and up is not None and up < up0:   # recorded above: the guard re-baselines
+                R.expected_restarts = getattr(R, "expected_restarts", 0) + 1
+                R.expected_boot = (up, time.time())
+            return
+    j = ok_json(r)
+    st, el, ok = poll_u(R, lambda s: bs(s).get("state") == "pinned_wait" and mac(bs(s).get("drv_pin")) == G, 3 + MB_SLACK, tr)
+    b = bs(st)
+    lag = (b.get("drv_pin_at_s") or 0) - (b.get("pin_at_s") or 0)
+    ctx.rec(cid, "switch 2 -> OK pinned_wait to the ghost; drv_pin = ghost within 3 s",
+            r.startswith("OK") and j.get("state") == "pinned_wait" and mac(j.get("pin")) == G and j.get("manual") is True
+            and ok and 0 <= lag <= 3, {"reply": r, "drv_pin_at_s - pin_at_s": lag, "seen after s": round(el, 1) if ok else None})
+    lm1 = b.get("last_move") or {}
+    lim = ctx.k["pin_s"] + 15
+    st, el, ok = poll_u(R, lambda s: d(s)["pin_fails"] >= 1 and on_base(s, A), lim + MB_SLACK, tr)
+    dd, b = d(st), bs(st)
+    gc = cand(st, G)
+    ctx.rec(cid, f"pin timeout: pin_fails +1, ghost blacklisted (pin), back on A, manual false, failovers +1 within {lim} s",
+            ok and dd["pin_fails"] == 1 and gc.get("bl_why") == "pin" and b.get("manual") is False
+            and dd["failovers"] == 1 and not tr.bad,
+            {"took s": round(el, 1), "deltas": mb_nz(dd), "ghost": {k: gc.get(k) for k in ("bl_s", "bl_why", "seen")},
+             "last_move": b.get("last_move"), "violations": tr.bad[:5]})
+    for m in (lm1, b.get("last_move") or {}):
+        if m.get("apply_ms") is not None:
+            ctx.info.setdefault("apply_ms", []).append(m["apply_ms"])
+
+
+def mb_gw_episode(ctx, cid, kind, secs):
+    """E3 / F3 (and the E5 on-leg): a `kind` (gw or inet) fault on A, the ghost the only other BASE.
+    (a) Two failover scans end ok without the ghost -> no_candidate on A; (b) otherwise the ghost pin."""
+    R, A, G = ctx.R, ctx.a_bssid, MB_GHOST
+    bclear(R)
+    st0 = mb_healthy_a(ctx)
+    d, lf0, tr = delta_u(R, st0), bs(st0).get("last_fail"), Track()
+    t_inj = R.st()["sys"]["uptime"]
+    bfault(R, "current", kind, secs)
+    lim = ctx.fail_s + ctx.probe_s + 4
+    st, _, ok = poll_u(R, lambda s: last_fail_new(s, lf0, kind), lim + 2 * MB_SLACK, tr)
+    lf = bs(st).get("last_fail") or {}
+    ctx.rec(cid, f"{kind} fault: last_fail {kind} within fail_s + probe_s + 4 = {lim} s",
+            ok and (lf.get("at_s") or 0) - t_inj <= lim,
+            {"at_s - t_inject": (lf.get("at_s") or 0) - t_inj if ok else None, "last_fail": lf, "last": mb_brief(st)})
+    if not ok:
+        return
+    scan_lim = ctx.k["scan_tries"] * (ctx.k["scan_s"] + ctx.probe_s + 2) + 10
+    st, _, ok = poll_u(R, lambda s: bs(s).get("state") == "no_candidate" or mac(bs(s).get("pin")) == G, scan_lim + MB_SLACK, tr)
+    fo = [x for _, x in sorted(tr.scans.items()) if x.get("purpose") == "failover"]
+    if not ok:
+        ctx.rec(cid, "after the failure: no_candidate or the ghost pin", False, {"last": mb_brief(st), "failover scans": fo})
+        return
+    if bs(st).get("state") == "no_candidate":
+        # the reassocs counter ticks when the re-association starts (the station is briefly
+        # unassociated, bssid zero): wait for it to land back on A, not just for the counters
+        st, el_r, ok_r = poll_u(R, lambda s: d(s)["reassocs"] >= 1 and d(s)["wd_reassocs"] >= 1
+                                and mac(bs(s).get("bssid")) == A, 30, tr)
+        dd = d(st)
+        ctx.rec(cid, "(a) two failover scans end ok without the ghost -> no_candidate, stays on A, re-associated",
+                len(fo) >= 2 and all(x.get("state") == "ok" and (x.get("ms") or 0) <= ctx.k["scan_s"] * 1000 for x in fo[-2:])
+                and cand(st, G).get("seen") == "absent" and dd["no_cand"] == 1 and mac(bs(st).get("bssid")) == A
+                and mac(bs(st).get("pin")) == A and ok_r and not tr.bad,
+                {"failover scans": fo, "ghost": cand(st, G).get("seen"), "deltas": mb_nz(dd),
+                 "bssid": bs(st).get("bssid"), "pin": bs(st).get("pin"), "reassoc seen after s": round(el_r, 1),
+                 "violations": tr.bad[:5]})
+        mb_wait_uptime(R, t_inj + secs, tr)
+        st, el, ok = poll_u(R, lambda s: on_base(s, A, healthy=True), 60 + MB_SLACK, tr)
+        ctx.rec(cid, "(a) after the fault expires: on_base on A within 60 s, no move, no reboot",
+                ok and d(st)["moves"] == 0 and not tr.bad,
+                {"took s": round(el, 1), "deltas": mb_nz(d(st)), "violations": tr.bad[:5]})
+    else:
+        ctx.rec(cid, "branch (b): the ghost pin instead of no_candidate", "INFO",
+                {"failover scans": fo, "last_scan": bs(st).get("last_scan")})
+        st, el, ok = poll_u(R, lambda s: d(s)["pin_fails"] >= 1 and on_base(s, A), ctx.k["pin_s"] + 60 + secs + MB_SLACK, tr)
+        ctx.rec(cid, "(b) ghost pin path: pin_fails +1, back on A, no reboot", ok and not tr.bad,
+                {"took s": round(el, 1), "deltas": mb_nz(d(st)), "last": mb_brief(st), "violations": tr.bad[:5]})
+
+
+def mb_e4(ctx, cid):
+    R, A, G = ctx.R, ctx.a_bssid, MB_GHOST
+    secs = 150
+    bclear(R)
+    st0 = mb_healthy_a(ctx)
+    d, lf0, tr = delta_u(R, st0), bs(st0).get("last_fail"), Track()
+    t_inj = R.st()["sys"]["uptime"]
+    bfault(R, "current", "link", secs)
+    st, el, ok = poll_u(R, lambda s: mac(bs(s).get("drv_pin")) == MB_BLACKHOLE, 3 + MB_SLACK, tr)
+    ctx.rec(cid, "link fault: drv_pin = BLACKHOLE within 3 s, the state unchanged",
+            ok and bs(st).get("state") == bs(st0).get("state") and (bs(st).get("drv_pin_at_s") or 0) - t_inj <= 3,
+            {"seen after s": round(el, 1), "drv_pin_at_s - t_inject": (bs(st).get("drv_pin_at_s") or 0) - t_inj, "last": mb_brief(st)})
+    st, _, ok = poll_u(R, lambda s: (bs(s).get("unassoc_at_s") or -1) >= t_inj, 10 + MB_SLACK, tr)
+    ua = bs(st).get("unassoc_at_s")
+    ctx.rec(cid, "the black-hole pin drops the station at once (unassoc_at_s - t_inject <= 5)",
+            ok and ua - t_inj <= 5, {"unassoc_at_s - t_inject": (ua - t_inj) if ok else None})
+    if not ok:
+        ua = t_inj
+    st, _, ok = poll_u(R, lambda s: last_fail_new(s, lf0, "link") and cand(s, A).get("bl_why") == "link",
+                       ctx.fail_s + 2 + 5 + MB_SLACK, tr)
+    lf = bs(st).get("last_fail") or {}
+    ctx.rec(cid, "LINK failure within fail_s + 2 of the drop; A blacklisted for link",
+            ok and (lf.get("at_s") or 0) - ua <= ctx.fail_s + 2,
+            {"at_s - unassoc_at_s": (lf.get("at_s") or 0) - ua, "A": {k: cand(st, A).get(k) for k in ("bl_s", "bl_why")}})
+    rem = t_inj + secs - R.st()["sys"]["uptime"]
+    st, _, ok = poll_u(R, lambda s: bs(s).get("state") == "no_candidate" and not (s.get("halow") or {}).get("connected"),
+                       max(5, rem), tr)
+    if ok:   # P0: is an engine scan accepted while the station runs its connection scans?
+        ls, r = mb_scan(R, 40, tr)
+        ctx.rec(cid, "P0: a selector scan while unassociated", "INFO", {"reply": r, "last_scan": ls})
+    mb_wait_uptime(R, t_inj + secs, tr)
+    st = R.st()
+    left = bs(st).get("pin_left_s") or 0
+    st, el, ok = poll_u(R, lambda s: on_base(s, A), left + 60 + MB_SLACK, tr)
+    dd = d(st)
+    cyc_ok = dd["cycles"] > 0 if dd["cycle_pins"] > 2 else True   # 2 listed (A, ghost): cycles counts at the 3rd cycle pin
+    ctx.rec(cid, "ghost pin, then no_candidate cycling; pin/drv_pin never zero, BLACKHOLE while pinned to A; "
+                 "on_base on A within the dwell + 60 s after expiry; no reboot",
+            ok and G in tr.pins and "no_candidate" in tr.states and cyc_ok and not tr.bad,
+            {"pins": tr.pins, "states": tr.states, "pin_left_s at expiry": left, "took s": round(el, 1),
+             "deltas": mb_nz(dd), "violations": tr.bad[:5]})
+
+
+def mb_e5(ctx, cid):
+    R = ctx.R
+    bclear(R)
+    st0 = mb_healthy_a(ctx)
+    lf0 = bs(st0).get("last_fail") or {}
+    tr = Track()
+    flat = []
+
+    def extra(s):
+        if (bs(s).get("bad_s") or 0) or bs(s).get("health") != "ok":
+            flat.append((s["sys"]["uptime"], bs(s).get("bad_s"), bs(s).get("health")))
+        return ""
+    tr.extra = extra
+    bfault(R, "current", "inet", 60)
+    st = watch_u(R, 60, tr) or R.st()
+    lf1 = bs(st).get("last_fail") or {}
+    new_lf = (lf1.get("kind"), lf1.get("at_s")) != (lf0.get("kind"), lf0.get("at_s"))
+    max_bad = max([x[1] or 0 for x in flat] or [0])
+    bad_h = [x for x in flat if x[2] == "bad"]
+    down = [x for x in flat if x[2] == "down"]
+    chk = [x for x in flat if x[2] == "checking" or (x[2] == "ok" and (x[1] or 0) > 0)]
+    # the property: the fault swallows nothing the selector judges by. A short gateway-reply gap
+    # (bad_s below fail_s, health 'checking') is radio noise on the bench, not the inet fault: INFO
+    ctx.rec(cid, "inet_probe off: an inet fault for 60 s -> no new last_fail, bad_s < fail_s, health never bad or down",
+            not new_lf and max_bad < ctx.fail_s and not bad_h and not down and not tr.bad,
+            {"last_fail before/after": [lf0 or None, lf1 or None], "max bad_s": max_bad, "fail_s": ctx.fail_s,
+             "health bad samples": bad_h[:5], "health down samples": down[:5], "violations": tr.bad[:5]})
+    if chk and not bad_h:
+        ctx.rec(cid, "inet_probe off: sub-threshold gateway gap during the inet fault (health checking)", "INFO",
+                {"samples": len(chk), "first/last uptime": [chk[0][0], chk[-1][0]],
+                 "max bad_s": max([x[1] or 0 for x in chk])})
+    try:
+        mb_apply(R, {"wan": {"inet_probe": "on"}}, 180, lambda s: on_base(s, ctx.a_bssid, healthy=True), "on_base with inet_probe on")
+        st, _, ok = poll_u(R, lambda s: probe_of(s).get("inet_ok") == 1, 30)
+        if not ok:
+            ctx.rec(cid, "inet_probe on: the internet leg", "BLOCKED", f"A has no internet (probe.inet_ok {probe_of(st).get('inet_ok')})")
+            return
+        mb_gw_episode(ctx, cid, "inet", 90)
+    finally:
+        mb_apply(R, {"wan": {"inet_probe": "off"}}, 180, lambda s: on_base(s, healthy=True), "on_base with inet_probe off again")
+
+
+def mb_e6(ctx, cid):
+    R, A, G = ctx.R, ctx.a_bssid, MB_GHOST
+    for to, needle in (("9", "to must be"), ("zz", "to must be"), ("4", "BASE 4 is empty")):
+        r = bswitch(R, to)
+        ctx.rec(cid, f"switch {to} -> ERR {needle!r}", r.startswith("ERR") and needle in r, r)
+    bclear(R)
+    mb_healthy_a(ctx)
+    scans = [mb_scan(R, 45) for _ in range(2)]
+    st = R.st()
+    if any((ls or {}).get("state") != "ok" for ls, _ in scans):
+        ctx.rec(cid, "switch next with the ghost absent", "INFO", {"skipped: a scan did not end ok": [x for x in scans]})
+    elif cand(st, G).get("seen") != "absent":
+        ctx.rec(cid, "switch next with the ghost absent", "INFO", f"skipped: after two ok scans the ghost is {cand(st, G).get('seen')}")
+    else:
+        d = delta_u(R, st)
+        r = bswitch(R, "next")
+        st2 = R.st()
+        ctx.rec(cid, "switch next with the ghost absent -> ERR no other BASE is available; nothing moves, A not blacklisted",
+                r.startswith("ERR") and "no other BASE is available" in r and d(st2)["moves"] == 0 and not cand(st2, A).get("bl_s"),
+                {"reply": r, "deltas": mb_nz(d(st2)), "A": {k: cand(st2, A).get(k) for k in ("bl_s", "bl_why")}})
+    bclear(R)     # the ghost is unknown again
+    st0 = mb_healthy_a(ctx)
+    d, tr = delta_u(R, st0), Track()
+    r = bswitch(R, "next")
+    j = ok_json(r)
+    st, el, ok = poll_u(R, lambda s: d(s)["pin_fails"] >= 1 and on_base(s, A), ctx.k["pin_s"] + 60 + MB_SLACK, tr)
+    ctx.rec(cid, "switch next (ghost unknown) -> OK pinned_wait to the ghost, pin_fails +1, back on A, manual false",
+            r.startswith("OK") and j.get("state") == "pinned_wait" and mac(j.get("pin")) == G and ok
+            and bs(st).get("manual") is False and not tr.bad,
+            {"reply": r, "took s": round(el, 1), "deltas": mb_nz(d(st)), "violations": tr.bad[:5]})
+    lm = bs(st).get("last_move") or {}
+    if lm.get("apply_ms") is not None:
+        ctx.info.setdefault("apply_ms", []).append(lm["apply_ms"])
+    r = bswitch(R, "auto")
+    ctx.rec(cid, "switch auto -> OK, manual false", r.startswith("OK") and ok_json(r).get("manual") is False, r)
+
+
+def mb_e7(ctx, cid):
+    R, A, G = ctx.R, ctx.a_bssid, MB_GHOST
+    wait_on_base_for(R, A, 65, 300)      # last-good A written again since E6's `clear all`
+    try:
+        st = mb_apply(R, {"halow": {"bases": [G, A, "", ""], "base_names": ["ghost", "A", "", ""]}}, 180,
+                      lambda s: on_base(s, A), "on_base on A with the ghost listed first")[0]
+        b = bs(st)
+        ctx.rec(cid, "bases [ghost, A]: boots straight to A (boot last_good, pin_fails 0)",
+                b.get("boot") == "last_good" and (b.get("pin_fails") or 0) == 0 and b.get("idx") == 2,
+                {k: b.get(k) for k in ("boot", "pin_fails", "idx", "bssid")})
+        bclear(R)
+        st0 = mb_pre_restart(R)
+        t0 = time.time()
+        try:
+            R.serial("reboot", wait=0.5)
+        except Exception:  # noqa: BLE001
+            pass
+        st, _ = mb_after_reboot(R, st0, t0, 150, lambda s: bool(bs(s)) and bs(s).get("state") != "off", "the selector after `reboot`")
+        b = bs(st)
+        first = b.get("boot") == "first" and mac(b.get("pin")) == G
+        st, el, ok = poll_u(R, lambda s: on_base(s, A), ctx.k["pin_boot_s"] + 40 + MB_SLACK, Track())
+        ctx.rec(cid, "clear all + reboot: boot first (the ghost), then A after the boot pin wait, pin_fails 1",
+                first and ok and (bs(st).get("pin_fails") or 0) == 1,
+                {"boot": b.get("boot"), "boot pin": b.get("pin"), "took s": round(el, 1), "pin_fails": bs(st).get("pin_fails")})
+    finally:
+        mb_apply(R, {"halow": {"bases": [A, G, "", ""], "base_names": ["A", "ghost", "", ""]}}, 180,
+                 lambda s: on_base(s, A), "on_base on A with [A, ghost] again")
+
+
+def mb_e8(ctx, cid):
+    R = ctx.R
+    am = ctx.info.get("apply_ms") or []
+    if ctx.morse:
+        ctx.rec(cid, "apply_ms ~ 0 on the halow task (Morse)", (max(am) <= 50) if am else "INFO", am or "no move recorded one")
+    else:
+        ctx.rec(cid, "P0: last_move.apply_ms (synchronous ApplyTarget)", "INFO", am)
+    ctx.rec(cid, "P0: selector scan time while associated (E1b)", "INFO", ctx.info.get("scan_ms"))
+    st0 = mb_healthy_a(ctx)
+    p0 = probe_of(st0)
+    st = watch_u(R, 60, Track())
+    p1 = probe_of(st)
+    sent, okn = (p1.get("sent") or 0) - (p0.get("sent") or 0), (p1.get("ok") or 0) - (p0.get("ok") or 0)
+    ctx.rec(cid, "P0: probe loss over 60 s", "INFO",
+            {"sent": sent, "ok": okn, "loss %": round(100 * (sent - okn) / sent, 1) if sent else None})
+    if ctx.morse:
+        ctx.rec(cid, "queue_drops", "INFO", bs(st).get("queue_drops"))
+
+
+def mb_e10(ctx, cid):
+    R, A = ctx.R, ctx.a_bssid
+    if R.http is None:
+        raise MbBlocked("needs HIL_ETH=w5100: REMOTE's W5100 LAN at http://169.254.1.1 is the only phoneless HTTP path to COM5")
+    try:
+        R.get("/api/status", timeout=8).json()
+    except Exception as e:  # noqa: BLE001
+        raise MbBlocked(f"http://169.254.1.1 does not answer ({type(e).__name__}): cable, PC adapter or HIL_ETH_SRC")
+    st0 = mb_healthy_a(ctx)
+    g0 = scan_gen(st0)
+    r = bscan(R)
+    t = time.time()
+    j = R.get("/api/scan/halow", timeout=75).json()
+    el = time.time() - t
+    st1 = R.st()
+    ctx.rec(cid, "legacy GET /api/scan/halow during a selector scan -> busy error JSON, no reset",
+            r.startswith("OK") and bool(j.get("error")) and j.get("results") == [] and st1["sys"]["uptime"] >= st0["sys"]["uptime"],
+            {"scan": r, "reply": j, "s": round(el, 1)})
+    if scan_done(st1, g0):        # that scan already ended: start another one for the async check
+        g0 = scan_gen(st1)
+        bscan(R)
+    r2 = R.get("/api/scan/halow?async=1&start=1", timeout=15)
+    ctx.rec(cid, "async start during a selector scan -> 409", r2.status_code == 409 and "BASE selector" in jerr(r2),
+            f"{r2.status_code} {jerr(r2)}")
+    poll_u(R, lambda s: scan_done(s, g0), 45)
+    t = time.time()
+    j = R.get("/api/scan/halow", timeout=75).json()
+    el2 = time.time() - t
+    try:   # diagnostics: did the engine web scan end at once (a driver reject) or after a full scan?
+        ls2 = bs(R.st()).get("last_scan")
+    except Exception as e:  # noqa: BLE001
+        ls2 = f"{type(e).__name__}: {e}"
+    res = j.get("results") or []
+    a = next((x for x in res if mac(x.get("bssid")) == A), {})
+    keys = {"ssid", "bssid", "rssi", "noise", "channel", "security", "bw", "freq_khz"}
+    ctx.rec(cid, "legacy GET, selector idle: today's keys plus bw / freq_khz, A with a non-zero channel",
+            bool(res) and all(keys <= set(x) for x in res) and a.get("channel") not in (None, 0),
+            {"n": len(res), "A": a, "missing keys": sorted(keys - set(res[0])) if res else None, "error": j.get("error"),
+             "s": round(el2, 1), "last_scan after": ls2})
+    try:
+        r3 = R.get("/api/scan/halow?async=1&start=1", timeout=15)
+        r4 = R.get("/api/scan/halow?async=1&start=1", timeout=15)
+        t, last = time.time(), {}
+        while time.time() - t < 70:
+            last = R.get("/api/scan/halow?async=1", timeout=15).json()
+            if last.get("state") in SCAN_DONE:
+                break
+            time.sleep(2)
+        j3, j4 = (r3.json() if r3.status_code == 200 else {}), (r4.json() if r4.status_code == 200 else {})
+        ctx.rec(cid, "async start -> running, a second start -> 200 running, ok within 70 s",
+                j3.get("state") == "running" and r4.status_code == 200 and j4.get("state") == "running" and last.get("state") == "ok",
+                {"start": [r3.status_code, j3], "again": [r4.status_code, j4],
+                 "end": {k: last.get(k) for k in ("state", "owner", "gen", "directed", "age_s")}, "results": len(last.get("results") or []),
+                 "s": round(time.time() - t, 1)})
+        for to, code, needle in (("9", 400, "to must be"), ("zz", 400, "to must be"), ("4", 409, "BASE 4 is empty")):
+            rr = R.post(f"/api/halow/switch?to={to}")
+            ctx.rec(cid, f"POST /api/halow/switch?to={to} -> {code} {needle!r}", rr.status_code == code and needle in jerr(rr),
+                    f"{rr.status_code} {jerr(rr)}")
+        rr = R.post("/api/halow/switch?to=auto", csrf=False)
+        ctx.rec(cid, "switch without X-Requested-With -> 400", rr.status_code == 400, f"{rr.status_code} {rr.text[:80]}")
+        rr = R.post("/api/halow/switch?to=auto")
+        jj = rr.json() if rr.status_code == 200 else {}
+        ctx.rec(cid, "switch to=auto -> 200 {ok, manual false}", rr.status_code == 200 and jj.get("ok") is True and jj.get("manual") is False,
+                f"{rr.status_code} {rr.text[:120]}")
+    except (requests.ConnectionError, requests.Timeout):
+        ctx.rec(cid, "HTTP over the W5100 LAN lost: R over the console", "INFO", mb_e10_diag(R))
+        raise
+
+
+def mb_e10_diag(R):
+    """After a lost HTTP connection to R: a reboot (uptime, last_restart) or a LAN-only drop (the
+    W5100 status, its recovery lines), read over the console."""
+    out = {}
+    try:
+        st = R.serial_json("status")
+        out = {"uptime": st["sys"]["uptime"], "reset_reason": st["sys"].get("reset_reason"),
+               "last_restart": st["sys"].get("last_restart")}
+        eth = st.get("eth") or {}
+        out["eth"] = {k: eth.get(k) for k in ("present", "chip", "link", "w5100") if k in eth}
+    except Exception as e:  # noqa: BLE001
+        out["status"] = f"{type(e).__name__}: {e}"
+    try:
+        lines = R.serial("log", wait=5).splitlines()
+        out["log"] = [x for x in lines if "eth:" in x or "halow: web scan" in x][-12:]
+    except Exception as e:  # noqa: BLE001
+        out["log"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def mb_ready_crash(ctx):
+    """on_base with uptime > 45 s: the HaLow bring-up guard (HLW1) is disarmed before a crash."""
+    wait_u(ctx.R, lambda s: on_base(s, healthy=True) and s["sys"]["uptime"] > 45, 150, "on_base with uptime > 45 s")
+
+
+def mb_e11(ctx, cid):
+    R = ctx.R
+    up = lambda s: bool(bs(s)) and bs(s).get("state") != "off"   # noqa: E731
+    mb_ready_crash(ctx)
+    r, st = mb_crash(R, False, 150, up)
+    cg, lr = crash_guard(st), lr_cause(st)
+    st, _, ok = poll_u(R, lambda s: on_base(s, ctx.a_bssid), 90)
+    ctx.rec(cid, "selcrash -> crash_guard.count 1, selector active, on_base",
+            cg.get("count") == 1 and cg.get("tripped") is False and ok,
+            {"reply": r, "crash_guard": cg, "last": mb_brief(st), "last_restart": lr})
+    mb_ready_crash(ctx)
+    pre = R.st()   # the boot the second crash comes from: a reset in between would zero the count
+    pre_info = {"uptime": pre["sys"]["uptime"], "reset_reason": pre["sys"].get("reset_reason"),
+                "crash_guard": crash_guard(pre), "last_restart": lr_cause(pre)}
+    r, st = mb_crash(R, False, 150, lambda s: bool(bs(s)))
+    st, _, ok = poll_u(R, lambda s: mac((s.get("halow") or {}).get("bssid")) not in ("", MB_ZERO)
+                       and (s.get("halow") or {}).get("connected"), 90)
+    b, cg = bs(st), crash_guard(st)
+    if cg.get("count") != 2:
+        ctx.rec(cid, "second selcrash: the boot before it, and the reply", "INFO",
+                {"before": pre_info, "reply": r, "after": {"uptime": st["sys"]["uptime"],
+                 "reset_reason": st["sys"].get("reset_reason"), "last_restart": lr_cause(st)}})
+    ctx.rec(cid, "second selcrash -> tripped: paused (crash_guard) for the boot, unpinned, HaLow associated",
+            cg.get("tripped") is True and b.get("state") == "paused" and b.get("paused_by") == "crash_guard"
+            and b.get("boot") == "unpinned" and ok,
+            {"crash_guard": cg, "state": b.get("state"), "paused_by": b.get("paused_by"), "boot": b.get("boot"),
+             "halow.bssid": (st.get("halow") or {}).get("bssid"), "drv_pin": b.get("drv_pin")})
+    st = mb_reboot(R, 150, lambda s: on_base(s, healthy=True))[0]
+    ctx.rec(cid, "reboot -> crash count 0, on_base", crash_guard(st).get("count") == 0 and crash_guard(st).get("tripped") is False,
+            crash_guard(st))
+    mb_ready_crash(ctx)
+    r, st = mb_crash(R, True, 150, up)
+    c1 = crash_guard(st)
+    mb_ready_crash(ctx)
+    r, st = mb_crash(R, True, 150, lambda s: bool(bs(s)))
+    c2 = crash_guard(st)
+    ctx.rec(cid, "selcrash sw twice -> count 1, then tripped", c1.get("count") == 1 and c1.get("tripped") is False
+            and c2.get("tripped") is True, {"first": c1, "second": c2, "last_restart": lr_cause(st)})
+    st = mb_reboot(R, 150, lambda s: on_base(s, healthy=True))[0]
+    ctx.rec(cid, "reboot -> clean (count 0, on_base)", crash_guard(st).get("count") == 0 and crash_guard(st).get("tripped") is False,
+            crash_guard(st))
+
+
+def mb_f12(ctx, cid):
+    n0 = len(RESULTS)
+    x = os.environ.pop("HIL_XIAO_COM", None)     # COM5 only here: the XIAO belongs to tier two
+    try:
+        g_validate_morse()
+    except Exception as e:  # noqa: BLE001 (the remote cases below still run)
+        record(f"multibase {ctx.tier} {cid} g_validate_morse aborted", False, f"{type(e).__name__}: {e}")
+    finally:
+        if x is not None:
+            os.environ["HIL_XIAO_COM"] = x
+    fails = [r[0] for r in RESULTS[n0:] if r[1] == "FAIL"]
+    ctx.rec(cid, "g_validate_morse on COM5 (config check when the firmware has it)", not fails,
+            {"results": len(RESULTS) - n0, "failed": fails})
+    mb_remote_cases(ctx, cid, ctx.R, "rc32", "morse")
+
+
+def mb_f13(ctx, cid):
+    R, A = ctx.R, ctx.a_bssid
+    st0 = mb_healthy_a(ctx)
+    d, tr, down = delta_u(R, st0), Track(), []
+
+    def extra(s):
+        if not (s.get("halow") or {}).get("connected") or not (s.get("wan") or {}).get("up"):
+            down.append(s["sys"]["uptime"])
+        return ""
+    tr.extra = extra
+    r = R.serial_reply("halowtest qdrop")
+    st, _, ok = poll_u(R, lambda s: d(s)["queue_drops"] >= 1, 10, tr)
+    st = watch_u(R, 10, tr)
+    ctx.rec(cid, "halowtest qdrop -> queue_drops +1, halow.connected stays true, WAN up",
+            r.startswith("OK") and ok and not down and not tr.bad,
+            {"reply": r, "queue_drops delta": d(st)["queue_drops"], "down at": down[:5], "violations": tr.bad[:5]})
+    bclear(R)
+    st0 = mb_healthy_a(ctx)
+    lf0, tr = bs(st0).get("last_fail"), Track()
+    t_inj = R.st()["sys"]["uptime"]
+    r = R.serial_reply("halowtest qdrop 2")
+    bfault(R, "current", "link", 60)
+    st, el, ok = poll_u(R, lambda s: not (s.get("halow") or {}).get("connected"), 3 + MB_SLACK, tr)
+    ctx.rec(cid, "qdrop 2 + link fault -> halow.connected false within 3 s (the link reconcile)", r.startswith("OK") and ok,
+            {"reply": r, "seen after s": round(el, 1)})
+    st, _, ok = poll_u(R, lambda s: last_fail_new(s, lf0, "link"), ctx.fail_s + 10 + MB_SLACK, tr)
+    ctx.rec(cid, "the selector sees LINK", ok, bs(st).get("last_fail"))
+    mb_wait_uptime(R, t_inj + 60, tr)
+    left = bs(R.st()).get("pin_left_s") or 0
+    st, el, ok = poll_u(R, lambda s: on_base(s, A), left + 60 + MB_SLACK, tr)
+    ctx.rec(cid, "after the fault expires: on_base on A", ok and not tr.bad, {"took s": round(el, 1), "violations": tr.bad[:5]})
+
+
+def mb_f14(ctx, cid):
+    R = ctx.R
+    up = lambda s: bool(bs(s)) and bs(s).get("state") != "off"   # noqa: E731
+    mb_ready_crash(ctx)
+    st = mb_crash(R, False, 150, up)[1]
+    c1 = crash_guard(st)
+    st, el, ok = poll_u(R, lambda s: crash_guard(s).get("count") == 0, ctx.k["guard_clear_s"] + 150, Track(), period=5)
+    mb_ready_crash(ctx)
+    st = mb_crash(R, False, 150, up)[1]
+    c3 = crash_guard(st)
+    ctx.rec(cid, "selcrash -> count 1; 600 s of active uptime -> 0; selcrash -> count 1, not tripped",
+            c1.get("count") == 1 and ok and c3.get("count") == 1 and c3.get("tripped") is False,
+            {"after crash 1": c1, "cleared after s": round(el, 1) if ok else None, "after crash 2": c3})
+    st = mb_reboot(R, 150, lambda s: on_base(s, healthy=True))[0]
+    ctx.rec(cid, "reboot -> clean", crash_guard(st).get("count") == 0, crash_guard(st))
+
+
+# --- tier e0c: the BASE selector and F2's uplinks together on COM5 rc32-heltec, the Wi-Fi backup
+# joined to A's AP
+def mb_tier_e0c():
+    ctx = MbCtx("e0c", "")
+    R, A = MbUnit("R", REMOTE.com), MbUnit("A", BASE.com)
+    ctx.R, ctx.A = R, A
+    st = mb_preflight(R, "rc32", "heltec", "rc32-heltec")
+    if ((st.get("sys") or {}).get("caps") or {}).get("max_uplinks", 1) < 2:
+        raise MbSkip("COM5's firmware runs one uplink (caps.max_uplinks): e0c needs F2's engine (rc32-heltec)")
+    mb_preflight(A, "rc32", "heltec", "rc32-heltec", selector=False)
+    ctx.a_bssid, sa = mb_base_ap(A)
+    base_ch, base_ssid = (sa.get("wifi") or {}).get("ap_channel", 6), (sa.get("wifi") or {}).get("ap_ssid", "")
+    if not base_ssid:
+        raise MbSkip("A reports no Wi-Fi AP SSID (wifi.ap_ssid): the Wi-Fi backup has nothing to join")
+    c = mb_config(R)
+    ctx.snap["R"] = c
+    # without the phone there is no internet check before the setup: inet_probe "off" unless
+    # HIL_MB_ONLINE=1 says A's uplink reaches the internet (with "auto", two uplinks probe the
+    # internet and healthy_pair never holds without it). The Wi-Fi backup's password is
+    # HIL_BASE_AP_PASS, as in g_multiwan.
+    online = os.environ.get("HIL_MB_ONLINE") == "1"
+    setup = mw_remote_setup(base_ch, base_ssid, online)
+    setup = mb_merge(setup, {"halow": {"mode": "sta", "bases": [ctx.a_bssid, MB_GHOST, "", ""], "base_names": ["A", "ghost", "", ""],
+                                       "fail_s": ctx.fail_s, "bases_only": False, "failback": False}})
+    w = setup.get("wan") or {}
+    ctx.probe_s, fail_n, ok_n, failback_s = w.get("probe_s", 5), w.get("fail_n", 3), w.get("ok_n", 3), w.get("failback_s", 60)
+    rest = lambda s: healthy_pair(s) and on_base(s, ctx.a_bssid, healthy=True)   # noqa: E731
+    try:
+        ctx.changed.add("R")
+        try:
+            st = mb_apply(R, setup, 180, rest, "both uplinks healthy, HaLow active, on_base on A")[0]
+        except Exception as e:  # noqa: BLE001
+            ctx.rec("setup", "F2 REMOTE setup plus the BASE list", False, f"{type(e).__name__}: {e}")
+            return
+        ctx.take_k(st)
+        ctx.run("a", "scan while healthy", lambda: mb_e0c_a(ctx, rest))
+        ctx.run("b", "gateway fault on A", lambda: mb_e0c_b(ctx, rest, fail_n, ok_n, failback_s))
+        ctx.run("c", "F2 link hold", lambda: mb_e0c_c(ctx, rest))
+        if ctx.slow:
+            ctx.run("d", "HaLow not the top uplink: no stuck reboot", lambda: mb_e0c_d(ctx, rest))
+        else:
+            ctx.rec("d", "HaLow not the top uplink: no stuck reboot", "SKIP", "set HIL_MB_SLOW=1 (about 20 min)")
+    finally:
+        mb_e0c_teardown(ctx)
+
+
+def mb_e0c_teardown(ctx):
+    """F2's REMOTE restore (as g_multiwan's teardown) plus the BASE list cleared; no phone steps."""
+    R = ctx.R
+    if "R" not in ctx.changed:
+        return
+    for cmd in ("uplink fault halow none", "uplink fault wifi none", "uplink use auto", "halow base clear all"):
+        try:
+            R.serial_reply(cmd)
+        except Exception:  # noqa: BLE001
+            pass
+    patch = mb_merge(mw_remote_restore(), {"halow": {"bases": MB_EMPTY4, "base_names": MB_EMPTY4, "fail_s": 40,
+                                                     "bases_only": False, "failback": False}})
+    try:
+        mb_apply(R, patch, 180, halow_up, "HaLow up after the teardown")
+        ctx.rec("teardown", "R back to one uplink, bases cleared", True)
+    except Exception as e:  # noqa: BLE001
+        ctx.rec("teardown", "R back to one uplink, bases cleared", False, f"{type(e).__name__}: {e}")
+
+
+def mb_e0c_a(ctx, rest):
+    R = ctx.R
+    st0 = wait_u(R, rest, 150, "the resting state")[0]
+    d, lf0, pr0 = delta_u(R, st0), bs(st0).get("last_fail"), probe_of(st0).get("paused_rounds") or 0
+    states = set()
+
+    def extra(s):
+        states.add(ul(s, "halow").get("state"))
+        return ""
+    tr = Track(extra=extra)
+    ls, r = mb_scan(R, ctx.k["scan_s"] + 15, tr)
+    st = wait_u(R, lambda s: bs(s).get("health") == "ok", 20, "health ok after the scan", tr)[0]
+    dd = d(st)
+    ctx.rec("a", "scan while healthy: no switch, F2's HaLow stays healthy, no failure",
+            bool(ls) and ls.get("state") == "ok" and dd["switches"] == 0 and states <= {"healthy"}
+            and bs(st).get("last_fail") == lf0 and not tr.bad,
+            {"reply": r, "last_scan": ls, "F2 halow states": sorted(str(x) for x in states), "deltas": mb_nz(dd), "violations": tr.bad[:5]})
+    prd = (probe_of(st).get("paused_rounds") or 0) - pr0
+    ctx.rec("a", "shared HaLow probe rounds paused during the scan", True if prd > 0 else "INFO",
+            {"paused_rounds delta": prd} if prd > 0 else "paused_rounds delta 0: the scan fell between rounds")
+
+
+def mb_e0c_b(ctx, rest, fail_n, ok_n, failback_s):
+    R, A, G = ctx.R, ctx.a_bssid, MB_GHOST
+    bclear(R)
+    st0 = wait_u(R, rest, 150, "the resting state")[0]
+    n0, tr = switches(st0), Track()
+    t_inj = R.st()["sys"]["uptime"]
+    secs = 120
+    bfault(R, "current", "gw", secs)
+    lim = fail_n * ctx.probe_s + ctx.probe_s + 5
+    st, _, ok = poll_u(R, lambda s: switched(s, n0, "wifi"), lim + 2 * MB_SLACK, tr)
+    ctx.rec("b", f"F2 moves to Wi-Fi within fail_n*probe_s + probe_s + 5 = {lim} s (the BASE fault swallows the shared probes)",
+            ok and st["sys"]["uptime"] - t_inj <= lim + 1, {"s": (st["sys"]["uptime"] - t_inj) if st else None, "last_switch": last_switch(st or {})})
+    st, _, ok = poll_u(R, lambda s: bs(s).get("state") == "no_candidate" or mac(bs(s).get("pin")) == G,
+                       ctx.k["scan_tries"] * (ctx.k["scan_s"] + ctx.probe_s + 2) + ctx.fail_s + 20, tr)
+    branch = "no_candidate" if bs(st).get("state") == "no_candidate" else ("ghost pin" if ok else None)
+    ctx.rec("b", "the selector: no_candidate, or the ghost pin path", True if branch == "no_candidate" else ("INFO" if branch else False),
+            {"branch": branch, "last_fail": bs(st).get("last_fail"), "last": mb_brief(st)})
+    st = mb_wait_uptime(R, t_inj + secs, tr)
+    extra_s = (bs(st).get("pin_left_s") or 0) if branch == "ghost pin" else 0
+    lim2 = ok_n * ctx.probe_s + failback_s + 30 + extra_s
+    st, el, ok = poll_u(R, lambda s: (s.get("wan") or {}).get("iface") == "halow" and on_base(s, A), lim2 + MB_SLACK, tr)
+    ctx.rec("b", f"after the fault expires F2 fails back to HaLow within ok_n*probe_s + failback_s + 30 = {lim2} s",
+            ok and not tr.bad, {"took s": round(el, 1), "violations": tr.bad[:5]})
+
+
+def mb_e0c_c(ctx, rest):
+    R, A = ctx.R, ctx.a_bssid
+    bclear(R)
+    st0 = wait_u(R, rest, 150, "the resting state")[0]
+    d, lf0, tr = delta_u(R, st0), bs(st0).get("last_fail"), Track()
+    uplink_cmd("fault halow link 30", R)
+    st, el, ok = poll_u(R, lambda s: bs(s).get("state") == "held", 3 + MB_SLACK, tr)
+    ctx.rec("c", "uplink fault halow link -> state held within 3 s", ok, {"seen after s": round(el, 1), "last": mb_brief(st)})
+    held_st = st
+    st, _, rel = poll_u(R, lambda s: bs(s).get("state") not in ("held", None), 30 + 15, tr)
+    after_hold = len(tr.states)
+    st, el, ok = poll_u(R, lambda s: on_base(s, A, healthy=True), ctx.k["pin_s"] + MB_SLACK + 15, tr)
+    seq = tr.states[max(0, after_hold - 1):]
+    dd = d(st)
+    blk = [(x.get("bssid"), x.get("bl_why")) for x in bs(st).get("cands") or [] if x.get("bl_s") or x.get("bl_why")]
+    ctx.rec("c", "release -> pinned_wait -> on_base; no blacklist entry, no move, no refused retarget",
+            rel and ok and set(seq) <= {"pinned_wait", "assoc_wait", "on_base"} and not blk and dd["moves"] == 0
+            and dd["retarget_fails"] == 0 and not tr.bad,
+            {"states after the hold": seq, "blacklist": blk, "deltas": mb_nz(dd), "held": mb_brief(held_st), "violations": tr.bad[:5]})
+    st = watch_u(R, ctx.fail_s, tr)
+    ctx.rec("c", "no last_fail within fail_s after on_base", bs(st).get("last_fail") == lf0, bs(st).get("last_fail"))
+
+
+def mb_e0c_d(ctx, rest):
+    R, A = ctx.R, ctx.a_bssid
+    try:
+        mb_apply(R, {"wan": {"order": ["eth", "wifi", "halow"]}}, 180,
+                 lambda s: on_base(s, A, healthy=True) and ul(s, "wifi").get("state") == "healthy", "Wi-Fi healthy, on_base on A")
+        bclear(R)
+        mx, tr = [0], Track()
+
+        def extra(s):
+            w = wd_of(s)
+            mx[0] = max(mx[0], w.get("stuck_s") or 0)
+            return f"reboot_in_s {w.get('reboot_in_s')}" if w.get("reboot_in_s") is not None else ""
+        tr.extra = extra
+        t_inj = R.st()["sys"]["uptime"]
+        bfault(R, "all", "gw", 900)
+        mb_wait_uptime(R, t_inj + 900, tr)
+        ctx.rec("d", "wd.stuck_s passes 600 while reboot_in_s stays null; no reboot in 900 s", mx[0] >= 600 and not tr.bad,
+                {"max stuck_s": mx[0], "violations": tr.bad[:5]})
+    finally:
+        try:
+            R.serial_reply("halow base clear all")
+        except Exception:  # noqa: BLE001
+            pass
+        mb_apply(R, {"wan": {"order": ["eth", "halow", "wifi"]}}, 180, rest, "the resting state with the order restored")
+
+
+# --- tiers two (R = the XIAO) and h (R = a third RC32): A = COM18 and B = COM5 are the BASEs
+def mb_b_upstream(ca, sa):
+    """B's static settings on A's upstream network: A's own when its Wi-Fi uplink is static, else what
+    A's status shows for that WAN."""
+    w = ((ca.get("wan") or {}).get("ifs") or {}).get("wifi") or {}
+    if w.get("dhcp") is False and w.get("gw"):
+        return {"mask": w.get("mask") or "255.255.255.0", "gw": w["gw"], "dns1": w.get("dns1") or w["gw"]}
+    s = sa.get("wan") or {}
+    if s.get("iface") == "wifi" and s.get("gw"):
+        return {"mask": s.get("mask") or "255.255.255.0", "gw": s["gw"], "dns1": s.get("dns1") or s["gw"]}
+    raise MbSkip("cannot derive B's upstream settings: A's Wi-Fi uplink is neither static nor up")
+
+
+def mb_lists(U, rname):
+    """U's console client list has rname as a unit under U (parent = U); None when U does not answer."""
+    try:
+        k = U.serial_json("clients")
+    except Exception:  # noqa: BLE001
+        return None
+    return any(u.get("name") == rname and u.get("parent") == k.get("self") for u in k.get("units") or [])
+
+
+def mb_wait_lists(U, rname, want, timeout):
+    """Poll U's client list until it lists rname (want True) or not (want False); (ok, seconds)."""
+    t0 = time.time()
+    while True:
+        if mb_lists(U, rname) is want:
+            return True, time.time() - t0
+        if time.time() - t0 > timeout:
+            return False, time.time() - t0
+        time.sleep(3)
+
+
+def mb_ping(ctx, host, count=10):
+    """R's /api/ping (count <= 10; it blocks R's loop task, so only before an injection or after
+    on_base). Returns the reply JSON."""
+    if ctx.R.http is None:
+        raise MbBlocked("needs HTTP to R (tier h: HIL_MB_H_URL)")
+    return ctx.R.get(f"/api/ping?host={host}&count={min(count, 10)}", timeout=20 + 3 * count).json()
+
+
+def mb_on_any(s):
+    return on_base(s, healthy=True)
+
+
+def mb_tier_two(tier):
+    ctx = MbCtx(tier, "M")
+    if tier == "h":
+        hcom = os.environ.get("HIL_MB_HELTEC_COM")
+        if not hcom:
+            raise MbSkip("needs a third RC32 (none on this bench yet): set HIL_MB_HELTEC_COM (and HIL_MB_H_URL for the HTTP legs)")
+        R = MbUnit("H", hcom, url=os.environ.get("HIL_MB_H_URL"))
+        board, backend, image, ram_key, usb = "rc32", "heltec", "rc32-heltec", "rc32/heltec/remote-single", False
+    else:
+        R = MbUnit("R", os.environ.get("HIL_XIAO_COM", "COM22"), url=f"http://{os.environ.get('HIL_USB_IP', '192.168.170.1')}",
+                   http_status=True)
+        board, backend, image, ram_key, usb = "xiao", "morse", "xiao-morse", "xiao/morse/remote-usb", True
+    A, B = MbUnit("A", BASE.com), MbUnit("B", REMOTE.com)
+    ctx.R, ctx.A, ctx.B = R, A, B
+    ctx.morse = backend == "morse"
+    mb_preflight(A, "rc32", "heltec", "rc32-heltec")
+    mb_preflight(B, "rc32", "heltec", "rc32-heltec")
+    sr = mb_preflight(R, board, backend, image, http=tier == "two")
+    ctx.a_bssid, sa = mb_base_ap(A)
+    ca, cb, cr = mb_config(A), mb_config(B), mb_config(R)
+    ctx.snap.update(A=ca, B=cb, R=cr)
+    up_ssid = (ca.get("wifi") or {}).get("sta_ssid") or ""
+    up_pass = secret(os.environ.get("HIL_UPLINK_PASS") or (ca.get("wifi") or {}).get("sta_pass") or "")
+    if not up_ssid:
+        raise MbSkip("A has no Wi-Fi client uplink (wifi.sta_ssid) for B to share")
+    bnet = mb_b_upstream(ca, sa)
+    b_ip = os.environ.get("HIL_MB_B_IP", "192.168.8.251")
+    ctx.r_name, ctx.r_mac = (sr.get("sys") or {}).get("hostname"), mac((sr.get("halow") or {}).get("mac"))
+    ctx.probe_s = (cr.get("wan") or {}).get("probe_s") or 5
+    ctx.halow_creds = ((ca.get("halow") or {}).get("ssid"), (ca.get("halow") or {}).get("pass"))
+    ctx.def_creds = mb_factory_halow_creds()
+    ctx.online = {"A": False, "B": False}
+    try:
+        try:
+            ctx.changed.add("A")
+            mb_apply(A, {"halow": {"lan": {"dhcp_start": "192.168.150.100", "dhcp_end": "192.168.150.149"}}}, 120,
+                     lambda s: (s.get("halow") or {}).get("started"), "A's HaLow AP back with the pool .100-.149")
+            ctx.changed.add("B")
+            bpatch = {"halow": {"mode": "ap", "channel": 44, "bw": 8,
+                                "lan": {"ip": "192.168.150.1", "mask": "255.255.255.0", "dhcp": True,
+                                        "dhcp_start": "192.168.150.150", "dhcp_end": "192.168.150.199"}},
+                      "wifi": {"mode": "sta", "sta_ssid": up_ssid, "sta_pass": up_pass},
+                      "wan": {"ifs": {"wifi": {"dhcp": False, "ip": b_ip, **bnet}}},
+                      "eth": REMOTE_ETH, "sys": {"dns_proxy": True}}
+            stb = mb_apply(B, bpatch, 150, lambda s: (s.get("halow") or {}).get("mode") == "ap"
+                           and mac((s.get("halow") or {}).get("bssid")) not in ("", MB_ZERO), "B up as a HaLow AP")[0]
+            ctx.b_bssid = mac(stb["halow"]["bssid"])
+            ctx.unit_of = {ctx.a_bssid: A, ctx.b_bssid: B}
+            stb, _, ctx.b_up = poll_u(B, lambda s: (s.get("wan") or {}).get("up") and s["wan"].get("ip") == b_ip, 60)
+            if not ctx.b_up:
+                ctx.rec("setup", "B's upstream (Wi-Fi client of A's uplink network)", "BLOCKED",
+                        f"not up at {b_ip}: the internet cases through B are BLOCKED ({mb_brief(stb)})")
+            ctx.changed.add("R")
+            rpatch = {"halow": {"mode": "sta", "bases": [ctx.a_bssid, ctx.b_bssid, MB_GHOST, ""], "base_names": ["A", "B", "ghost", ""],
+                                "fail_s": ctx.fail_s, "failback": False, "bases_only": False},
+                      "wan": {"inet_probe": "off"}, "sys": {"dns_proxy": True, "wan_watchdog_min": 0}}
+            if usb:
+                rpatch["usb"] = {"offer_gateway": False}
+            st = mb_apply(R, rpatch, 180, lambda s: on_base(s, ctx.a_bssid, healthy=True), "R on_base on A")[0]
+            ctx.take_k(st)
+            ctx.ram0 = dict(st.get("mem") or {})
+        except Exception as e:  # noqa: BLE001
+            ctx.rec("setup", "A's pool, B as a BASE, R listing A, B and the ghost", False, f"{type(e).__name__}: {e}")
+            return
+        cases = [("M1", "steady state", mb_m1), ("M2", "link failover", mb_m2), ("M3", "no return", mb_m3), ("M4", "BASE blip", mb_m4),
+                 ("M5", "HTTP switch", mb_m5), ("M6", "scans", mb_m6), ("M7", "pin timeout", mb_m7),
+                 ("M8", "gateway fault scoped to one BASE", mb_m8), ("M9", "internet failover", mb_m9),
+                 ("M10", "both BASEs without internet", mb_m10), ("M11", "static IP across a move", mb_m11),
+                 ("M12", "all links gone", mb_m12), ("M13", "listed BASEs only", mb_m13), ("M14", "failback", mb_m14),
+                 ("M15", "RTC last-good", mb_m15), ("M16", "flap limiter", mb_m16),
+                 ("M17", "single-BASE regression", lambda c, i: mb_m17(c, i, ram_key, usb)),
+                 ("M18", "remote validate cases", lambda c, i: mb_remote_cases(c, i, c.R, board, backend))]
+        if ctx.slow:
+            cases += [("S1", "stuck reboot and boot rotation", mb_s1), ("S2", "real outage of both BASEs", mb_s2),
+                      ("S3", "default fail_s 40", mb_s3), ("S4", "strike doubling", mb_s4), ("S5", "stress", mb_s5)]
+        else:
+            ctx.rec("S1-S5", "slow cases", "SKIP", "set HIL_MB_SLOW=1 (about 90 min)")
+        only = {x.strip().upper() for x in os.environ.get("HIL_MB_ONLY", "").split(",") if x.strip()}
+        for cid, what, fn in cases:
+            if only and cid.upper() not in only:
+                continue
+            ctx.run(cid, what, lambda fn=fn, cid=cid: fn(ctx, cid))
+    finally:
+        mb_two_teardown(ctx)
+
+
+def mb_two_teardown(ctx):
+    """From the in-memory snapshots: R first (so it stops pinning B), then B back to a REMOTE, then A;
+    then wait (phoneless) for B and R to associate again."""
+    R, A, B = ctx.R, ctx.A, ctx.B
+    out = {}
+    if "R" in ctx.changed:
+        c = ctx.snap["R"]
+        try:
+            R.serial_reply("halow base clear all")
+        except Exception:  # noqa: BLE001
+            pass
+        w, sc = c.get("wan") or {}, c.get("sys") or {}
+        p = {"halow": {"bases": MB_EMPTY4, "base_names": MB_EMPTY4, "fail_s": 40, "failback": False, "bases_only": False},
+             "sys": {k: sc[k] for k in ("dns_proxy", "wan_watchdog_min") if k in sc},
+             "wan": {"inet_probe": w.get("inet_probe", "auto")}}
+        if (w.get("ifs") or {}).get("halow"):
+            p["wan"]["ifs"] = {"halow": w["ifs"]["halow"]}
+        if "usb" in c:
+            p["usb"] = {"offer_gateway": (c.get("usb") or {}).get("offer_gateway")}
+        try:
+            mb_apply(R, p, 180)
+            out["R"] = True
+        except Exception as e:  # noqa: BLE001
+            out["R"] = f"{type(e).__name__}: {e}"
+    if "B" in ctx.changed:
+        c = ctx.snap["B"]
+        p = {"halow": {k: c["halow"][k] for k in ("mode", "channel", "bw", "lan") if k in c.get("halow", {})},
+             "wifi": {k: c["wifi"][k] for k in ("mode", "sta_ssid", "sta_pass") if k in c.get("wifi", {})},
+             "eth": c.get("eth", REMOTE_ETH), "sys": {"dns_proxy": (c.get("sys") or {}).get("dns_proxy", True)}}
+        # both blocks: B's single WAN moves from Wi-Fi back to HaLow here, and a block the patch does
+        # not give moves along with it (config.cpp), so without wan.ifs.halow B's HaLow would inherit
+        # the static Wi-Fi address of the tier (seen: e0 then probed 192.168.8.1 over HaLow)
+        ifs = {k: v for k, v in (((c.get("wan") or {}).get("ifs")) or {}).items() if k in ("halow", "wifi") and v}
+        if ifs:
+            p["wan"] = {"ifs": ifs}
+        try:
+            mb_apply(B, p, 150)
+            out["B"] = True
+        except Exception as e:  # noqa: BLE001
+            out["B"] = f"{type(e).__name__}: {e}"
+    if "A" in ctx.changed:
+        c = ctx.snap["A"]
+        p = {"halow": {k: c["halow"][k] for k in ("mode", "lan") if k in c.get("halow", {})}}
+        if ((c.get("wan") or {}).get("ifs") or {}).get("wifi"):
+            p["wan"] = {"ifs": {"wifi": c["wan"]["ifs"]["wifi"]}}
+        try:
+            mb_apply(A, p, 150, lambda s: (s.get("halow") or {}).get("started"))
+            out["A"] = True
+        except Exception as e:  # noqa: BLE001
+            out["A"] = f"{type(e).__name__}: {e}"
+    if "B" in ctx.changed:      # a HaLow client of A again
+        out["B associated"] = poll_u(B, halow_up, 180)[2]
+    if "R" in ctx.changed:
+        out["R associated"] = poll_u(R, halow_up, 180)[2]
+    ctx.rec("teardown", "A, B and R restored from the snapshots", all(v is True for v in out.values()), out)
+
+
+def mb_m1(ctx, cid):
+    R, A, B, G = ctx.R, ctx.a_bssid, ctx.b_bssid, MB_GHOST
+    st = wait_u(R, lambda s: on_base(s, A, healthy=True), 150, "on_base on A")[0]
+    have = {mac(c.get("bssid")) for c in bs(st).get("cands") or []}
+    ctx.rec(cid, "on_base on A; cands A, B and the ghost", {A, B, G} <= have, {"cands": sorted(have), "last": mb_brief(st)})
+    mb_keys_check(ctx, cid, st)
+    mb_default_creds_check(ctx, cid, st)
+    if ctx.R.http is None:
+        ctx.rec(cid, "pings over R's API", "BLOCKED", "no HTTP to R (tier h: HIL_MB_H_URL)")
+        return
+    p0 = probe_of(st)
+    pings = [mb_ping(ctx, "192.168.150.1", 10) for _ in range(2)]
+    p1 = probe_of(R.st())
+    ctx.rec(cid, "P0: ping the BASE x20, probe sent / ok", "INFO",
+            {"ping": [(j.get("recv"), j.get("sent"), j.get("avg")) for j in pings],
+             "probe": {"sent": (p1.get("sent") or 0) - (p0.get("sent") or 0), "ok": (p1.get("ok") or 0) - (p0.get("ok") or 0)}})
+    j = mb_ping(ctx, "1.1.1.1", 2)
+    ctx.online["A"] = bool(j.get("ok") and j.get("recv"))
+    ctx.rec(cid, "online_A (ping 1.1.1.1 through A)", "INFO", {"online_A": ctx.online["A"], "reply": j})
+
+
+def mb_m2(ctx, cid):
+    R, A, B = ctx.R, ctx.a_bssid, ctx.b_bssid
+    st0 = wait_u(R, lambda s: on_base(s, A, healthy=True), 150, "on_base on A")[0]
+    d, tr, ip0 = delta_u(R, st0), Track(), halow_ip(st0)
+    t_inj = R.st()["sys"]["uptime"]
+    ctx.A.serial_apply({"halow": {"mode": "off"}}, wait=1)
+    st, el, ok = poll_u(R, lambda s: on_base(s, B), 150, tr)
+    b, dd = bs(st), d(st)
+    lm, ua = b.get("last_move") or {}, b.get("unassoc_at_s") or 0
+    ctx.rec(cid, "A's HaLow off -> R moves to B: failovers +1, why link, fail_at_s - unassoc_at_s <= fail_s + 2",
+            ok and dd["failovers"] == 1 and lm.get("why") == "link" and (lm.get("fail_at_s") or 0) - ua <= ctx.fail_s + 2 and not tr.bad,
+            {"took s": round(el, 1), "last_move": lm, "deltas": mb_nz(dd), "violations": tr.bad[:5]})
+    ctx.rec(cid, "P0: the driver's link-loss detection and the move", "INFO",
+            {"unassoc_at_s - t_inject": ua - t_inj, "took_ms": lm.get("took_ms"), "ip before": ip0, "ip after": halow_ip(st or {})})
+    if ok and R.http is not None:
+        j = mb_ping(ctx, "192.168.150.1", 4)
+        ctx.rec(cid, "ping the BASE after on_base", bool(j.get("recv")), j)
+    lok, el = mb_wait_lists(ctx.B, ctx.r_name, True, 45)
+    ctx.rec(cid, "B's client list has R within 45 s", lok, {"s": round(el, 1)})
+
+
+def mb_m3(ctx, cid):
+    R, B = ctx.R, ctx.b_bssid
+    mb_apply(ctx.A, {"halow": {"mode": "ap"}}, 120, lambda s: (s.get("halow") or {}).get("started"), "A's HaLow AP back")
+    st0 = R.st()
+    d, tr = delta_u(R, st0), Track()
+    st = watch_u(R, 180, tr)
+    ctx.rec(cid, "A back: 180 s later R is still on B, no move", on_base(st, B) and d(st)["moves"] == 0 and not tr.bad,
+            {"deltas": mb_nz(d(st)), "last": mb_brief(st), "violations": tr.bad[:5]})
+
+
+def mb_m4(ctx, cid):
+    R = ctx.R
+    st0 = R.st()
+    was, tr = mac(bs(st0).get("bssid")), Track()
+    try:
+        ctx.B.serial("reboot", wait=0.5)
+    except Exception:  # noqa: BLE001
+        pass
+    poll_u(R, lambda s: not on_base(s), 30, tr)
+    st, el, ok = poll_u(R, lambda s: on_base(s, healthy=True), 150, tr)
+    ctx.rec(cid, "B reboots: invariants hold, on_base within 150 s", ok and not tr.bad,
+            {"took s": round(el, 1), "violations": tr.bad[:5]})
+    ctx.rec(cid, "stayed on B or moved", "INFO", {"was": was, "now": bs(st).get("bssid"), "states": tr.states})
+    poll_u(ctx.B, lambda s: (s.get("halow") or {}).get("started"), 120)
+
+
+def mb_m5(ctx, cid):
+    R, A, B = ctx.R, ctx.a_bssid, ctx.b_bssid
+    if R.http is None:
+        raise MbBlocked("needs HTTP to R (tier h: HIL_MB_H_URL)")
+    wait_u(R, lambda s: on_base(s, healthy=True), 150, "on_base")
+    r = R.post("/api/halow/switch?to=1")
+    st, el, ok = poll_u(R, lambda s: on_base(s, A), 60 + MB_SLACK, Track())
+    ctx.rec(cid, "to=1 -> 200, on A within 60 s, manual true", r.status_code == 200 and ok and bs(st).get("manual") is True,
+            {"reply": f"{r.status_code} {r.text[:120]}", "took s": round(el, 1)})
+    for to, code, needle in (("9", 400, "to must be"), ("zz", 400, "to must be"), ("4", 409, "BASE 4 is empty")):
+        rr = R.post(f"/api/halow/switch?to={to}")
+        ctx.rec(cid, f"to={to} -> {code} {needle!r}", rr.status_code == code and needle in jerr(rr), f"{rr.status_code} {jerr(rr)}")
+    rr = R.post("/api/halow/switch?to=auto", csrf=False)
+    ctx.rec(cid, "no X-Requested-With -> 400", rr.status_code == 400, f"{rr.status_code} {rr.text[:80]}")
+    wait_u(R, lambda s: on_base(s, A, healthy=True), 60, "healthy on A")
+    bfault(R, "current", "gw", 60)
+    st, _, hit = poll_u(R, lambda s: bs(s).get("state") in ("pinned_wait", "assoc_wait", "probing_alt"),
+                        ctx.fail_s + ctx.probe_s + 4 + 2 * MB_SLACK, period=0.2)
+    if hit:
+        rr = R.post("/api/halow/switch?to=2")
+        e = jerr(rr)
+        busy = "a BASE move is in progress" in e or "busy: scanning for BASEs" in e
+        ctx.rec(cid, "a switch during the forced move or scan -> 409 with a busy text", rr.status_code == 409 and busy,
+                {"state": bs(st).get("state"), "reply": f"{rr.status_code} {e}"})
+    else:
+        ctx.rec(cid, "a switch during the forced move or scan", "INFO", f"window missed ({mb_brief(st)})")
+    bclear(R)
+    wait_u(R, lambda s: on_base(s, healthy=True), 150, "on_base after clear all")
+    if ctx.b_up:
+        R.post("/api/halow/switch?to=2")
+        wait_u(R, lambda s: on_base(s, B, healthy=True), 90, "healthy on B")
+        j = mb_ping(ctx, "1.1.1.1", 2)
+        ctx.online["B"] = bool(j.get("ok") and j.get("recv"))
+        ctx.rec(cid, "online_B (ping 1.1.1.1 through B)", "INFO", {"online_B": ctx.online["B"], "reply": j})
+        R.post("/api/halow/switch?to=1")
+        wait_u(R, lambda s: on_base(s, A, healthy=True), 90, "healthy on A")
+    else:
+        ctx.rec(cid, "online_B", "BLOCKED", "B's upstream did not come up")
+    rr = R.post("/api/halow/switch?to=auto")
+    ctx.rec(cid, "to=auto -> 200, manual false", rr.status_code == 200 and (rr.json() if rr.status_code == 200 else {}).get("manual") is False,
+            f"{rr.status_code} {rr.text[:120]}")
+
+
+def mb_m6(ctx, cid):
+    R, A, B = ctx.R, ctx.a_bssid, ctx.b_bssid
+    if R.http is None:
+        raise MbBlocked("needs HTTP to R (tier h: HIL_MB_H_URL)")
+    # Morse does not report the BSS it is associated to in a scan (the selector treats the current BASE
+    # as fresh for the same reason): require the BASE R is NOT on, on its configured channel, and
+    # record whether the associated one was listed. A second scan from the other BASE covers both.
+    chan = {A: ((ctx.snap["A"].get("halow") or {}).get("channel")), B: 44}
+
+    def async_scan():
+        r1 = R.get("/api/scan/halow?async=1&start=1", timeout=15)
+        r2 = R.get("/api/scan/halow?async=1&start=1", timeout=15)
+        t, last = time.time(), {}
+        while time.time() - t < 70:
+            last = R.get("/api/scan/halow?async=1", timeout=15).json()
+            if last.get("state") in SCAN_DONE:
+                break
+            time.sleep(2)
+        return r1, r2, last, round(time.time() - t, 1)
+
+    def entry(res, b):
+        return next((x for x in res if mac(x.get("bssid")) == b), {})
+
+    def scans_until(b, first=None):
+        # one 10 s Morse scan can miss a BSS (seen on the bench): up to 3 scans, the hit rate recorded
+        runs, hit = [], {}
+        for i in range(3):
+            r = first if (i == 0 and first) else async_scan()
+            res_i = r[2].get("results") or []
+            e = entry(res_i, b)
+            runs.append([mac(x.get("bssid"))[-5:] for x in res_i])
+            if e and not hit:
+                hit = e
+            if hit:
+                return r, hit, runs
+        return r, hit, runs
+
+    st = wait_u(R, lambda s: on_base(s, healthy=True), 150, "on_base")[0]
+    cur = mac(bs(st).get("bssid"))
+    other = B if cur == A else A
+    first = async_scan()
+    r1, r2 = first[0], first[1]
+    (_, _, last, secs), eo, runs1 = scans_until(other, first)
+    res = first[2].get("results") or []
+    ec = entry(res, cur)
+    j1, j2 = (r1.json() if r1.status_code == 200 else {}), (r2.json() if r2.status_code == 200 else {})
+    ctx.rec(cid, "async scan: running, a second start -> 200 running, ok within 70 s; the other BASE on its channel in 1 of <= 3 scans",
+            j1.get("state") == "running" and r2.status_code == 200 and j2.get("state") == "running" and last.get("state") == "ok"
+            and eo.get("channel") == chan[other],
+            {"start": [r1.status_code, j1], "again": [r2.status_code, j2], "end": last.get("state"), "cur": cur,
+             "other": eo, "expected channel": chan[other], "s": secs, "scans (bssid tails)": runs1})
+    ctx.rec(cid, "the associated BASE listed in the async scan", "INFO", {"cur": cur, "entry": ec or None})
+    # the second leg: from the other BASE, so both channel mappings are checked on the async path
+    bswitch(R, "2" if other == B else "1")
+    try:
+        wait_u(R, lambda s: on_base(s, other, healthy=True), 90, "healthy on the other BASE")
+        (_, _, last2, secs2), e2, runs2 = scans_until(cur)
+        ctx.rec(cid, "async scan from the other BASE: the first one listed on its channel in 1 of <= 3 scans",
+                last2.get("state") == "ok" and e2.get("channel") == chan[cur],
+                {"end": last2.get("state"), "entry": e2, "expected channel": chan[cur], "s": secs2,
+                 "scans (bssid tails)": runs2})
+    finally:
+        bswitch(R, "auto")
+    g0 = scan_gen(R.st())
+    r = bscan(R)
+    rr = R.get("/api/scan/halow?async=1&start=1", timeout=15)
+    ctx.rec(cid, "an async start while the selector scans -> 409", r.startswith("OK") and rr.status_code == 409,
+            {"selector scan": r, "reply": f"{rr.status_code} {jerr(rr)}"})
+    poll_u(R, lambda s: scan_done(s, g0), 45)
+    j = R.get("/api/scan/halow", timeout=75).json()
+    res = j.get("results") or []
+    keys = {"ssid", "bssid", "rssi", "noise", "channel", "security", "bw", "freq_khz"}
+    ctx.rec(cid, "the legacy GET: the 1.2.0 key set plus bw / freq_khz", bool(res) and all(keys <= set(x) for x in res),
+            {"n": len(res), "bssids": [mac(x.get("bssid")) for x in res],
+             "missing": sorted(keys - set(res[0])) if res else None, "error": j.get("error")})
+
+
+def mb_m7(ctx, cid):
+    R, G = ctx.R, MB_GHOST
+    st0 = wait_u(R, lambda s: on_base(s, healthy=True), 150, "on_base")[0]
+    d, tr = delta_u(R, st0), Track()
+    if R.http is not None:     # to=3 over the API; the console's `switch 3` on tier h without HTTP
+        rr = R.post("/api/halow/switch?to=3")
+        r, started = f"{rr.status_code} {rr.text[:120]}", rr.status_code == 200
+    else:
+        r = bswitch(R, "3")
+        started = r.startswith("OK")
+    st, el, ok = poll_u(R, lambda s: d(s)["pin_fails"] >= 1 and on_base(s) and mac(bs(s).get("bssid")) != G,
+                        ctx.k["pin_s"] + 60 + MB_SLACK, tr)
+    ctx.rec(cid, "switch 3 (the ghost) -> pin_fails +1, back on a real BASE within pin_s + 60 s, manual false",
+            started and ok and bs(st).get("manual") is False and not tr.bad,
+            {"reply": r, "took s": round(el, 1), "now": bs(st).get("bssid"), "violations": tr.bad[:5]})
+
+
+def mb_m8(ctx, cid):
+    R = ctx.R
+    bclear(R)
+    st0 = wait_u(R, lambda s: on_base(s, healthy=True), 150, "on_base")[0]
+    old = mac(bs(st0).get("bssid"))
+    d, tr = delta_u(R, st0), Track()
+    t_inj = R.st()["sys"]["uptime"]
+    bfault(R, "current", "gw", 120)
+    st, _, ok = poll_u(R, lambda s: d(s)["moves"] >= 1 and mac(bs(s).get("pin")) != old, 150, tr)
+    lm = bs(st).get("last_move") or {}
+    lim = ctx.fail_s + ctx.probe_s + 4 + (lm.get("scan_ms") or 0) / 1000 + (lm.get("scans") or 0) * (ctx.probe_s + 2)
+    ctx.rec(cid, "a move with why gw within fail_s + probe_s + 4 + the failover scans",
+            ok and lm.get("why") == "gw" and (lm.get("at_s") or 0) - t_inj <= lim,
+            {"at_s - t_inject": (lm.get("at_s") or 0) - t_inj, "limit": round(lim, 1), "last_move": lm})
+    new = mac(lm.get("to"))
+    st, _, ok = poll_u(R, lambda s: on_base(s, new, healthy=True), 60 + MB_SLACK, tr)
+    oc = cand(st, old)
+    ctx.rec(cid, "on_base on the new BASE with health ok within 60 s; the old one blacklisted (gw, strikes 1)",
+            ok and st["sys"]["uptime"] - (lm.get("at_s") or 0) <= 60 + MB_SLACK and oc.get("bl_why") == "gw" and oc.get("strikes") == 1
+            and not tr.bad, {"old": {k: oc.get(k) for k in ("bl_s", "bl_why", "strikes")}, "violations": tr.bad[:5]})
+    un, uo = ctx.unit_of.get(new), ctx.unit_of.get(old)
+    if un is not None and uo is not None:
+        l1, e1 = mb_wait_lists(un, ctx.r_name, True, 45)
+        l2, e2 = mb_wait_lists(uo, ctx.r_name, False, 60)
+        ctx.rec(cid, "the new BASE lists R within 45 s, the old one drops it within 60 s", l1 and l2,
+                {"listed after s": round(e1, 1), "dropped after s": round(e2, 1)})
+
+
+def mb_m9(ctx, cid):
+    R, B = ctx.R, ctx.b_bssid
+    if not (ctx.online["A"] and ctx.online["B"]):
+        raise MbBlocked(f"needs internet through both BASEs (online_A {ctx.online['A']}, online_B {ctx.online['B']})")
+    mb_apply(R, {"wan": {"inet_probe": "on"}}, 180, mb_on_any, "on_base with inet_probe on")
+    bswitch(R, "2")
+    wait_u(R, lambda s: on_base(s, B, healthy=True), 90, "healthy on B")
+    bswitch(R, "auto")
+    ca = ctx.snap["A"]
+    w = ((ca.get("wan") or {}).get("ifs") or {}).get("wifi") or {}
+    sa = ctx.A.serial_json("status")
+    gw0 = w.get("gw") or (sa.get("wan") or {}).get("gw") or "192.168.8.1"
+    dead = gw0.rsplit(".", 1)[0] + ".9"
+    if w.get("dhcp") is False:
+        patch = {"wan": {"ifs": {"wifi": {"gw": dead}}}}
+    else:   # a gw patch alone does nothing on a DHCP uplink: dhcp false, its current address, the dead gateway
+        sw = sa.get("wan") or {}
+        patch = {"wan": {"ifs": {"wifi": {"dhcp": False, "ip": sw.get("ip"), "mask": sw.get("mask"), "gw": dead,
+                                          "dns1": sw.get("dns1") or gw0}}}}
+    try:
+        mb_apply(ctx.A, patch, 120, lambda s: (s.get("halow") or {}).get("started"), "A's HaLow back with a dead gateway")
+        st0 = R.st()
+        t0 = st0["sys"]["uptime"]
+        r = bswitch(R, "1")
+        lim = ctx.k["pin_s"] + ctx.fail_s + ctx.probe_s + 4 + 2 * (ctx.k["scan_s"] + ctx.probe_s + 2)
+        st, el, ok = poll_u(R, lambda s: on_base(s, B) and (bs(s).get("last_move") or {}).get("why") == "inet"
+                            and ((bs(s).get("last_move") or {}).get("at_s") or 0) >= t0, lim + MB_SLACK, Track())
+        ctx.rec(cid, f"A without internet: switch 1 -> R back on B with why inet within {lim} s, manual false",
+                r.startswith("OK") and ok and bs(st).get("manual") is False,
+                {"reply": r, "took s": round(el, 1), "last_move": bs(st).get("last_move")})
+        j = mb_ping(ctx, "1.1.1.1", 2)
+        ctx.rec(cid, "internet through B", bool(j.get("recv")), j)
+    finally:
+        mb_apply(ctx.A, {"wan": {"ifs": {"wifi": w}}} if w else {"wan": {"ifs": {"wifi": {"dhcp": True}}}}, 120,
+                 lambda s: (s.get("halow") or {}).get("started"), "A's HaLow back with its gateway restored")
+
+
+def mb_m10(ctx, cid):
+    R = ctx.R
+    if not (ctx.online["A"] and ctx.online["B"]):
+        raise MbBlocked(f"needs internet through both BASEs (online_A {ctx.online['A']}, online_B {ctx.online['B']})")
+    try:
+        if (mb_config(R).get("wan") or {}).get("inet_probe") != "on":
+            mb_apply(R, {"wan": {"inet_probe": "on"}}, 180, mb_on_any, "on_base with inet_probe on")
+        bclear(R)
+        st0 = wait_u(R, mb_on_any, 150, "on_base")[0]
+        d, flat = delta_u(R, st0), []
+        # One lost gateway echo (or the no_candidate re-association) leaves a few seconds without
+        # data-ok, so stuck_s may show 1-2 s; what must not happen is a build-up toward the reboot.
+        lim, peak, run = 2 * ctx.probe_s + 2, [0], [None]
+
+        def extra(s):
+            w = wd_of(s)
+            ss, ri, up = w.get("stuck_s") or 0, w.get("reboot_in_s"), s["sys"]["uptime"]
+            peak[0] = max(peak[0], ss)
+            run[0] = (run[0] if run[0] is not None else up) if ss else None
+            if ss > lim or (ri is not None and ri < 600 - lim) or (run[0] is not None and up - run[0] > lim):
+                flat.append((up, ss, ri))
+            return ""
+        tr = Track(extra=extra)
+        t_inj = R.st()["sys"]["uptime"]
+        bfault(R, "all", "inet", 240)
+        st, el, ok = poll_u(R, lambda s: bs(s).get("state") == "no_candidate" and (s.get("halow") or {}).get("connected"), 230, tr)
+        st2, _, ok2 = poll_u(R, lambda s: d(s)["reassocs"] >= 1, 20, tr)
+        ctx.rec(cid, "both BASEs fail inet: no_candidate, associated, reassocs +1", ok and ok2,
+                {"reached after s": round(el, 1), "deltas": mb_nz(d(st2)), "last": mb_brief(st2)})
+        mb_wait_uptime(R, t_inj + 240, tr)
+        last, el, ok = poll_u(R, mb_on_any, 120, tr)
+        ctx.rec(cid, f"stuck_s never builds up (<= {lim} s and back to 0; reboot_in_s null or >= {600 - lim}); "
+                "on_base after expiry; no reboot",
+                ok and not flat and (wd_of(last).get("stuck_s") or 0) == 0 and not tr.bad,
+                {"stuck samples": flat[:5], "max stuck_s": peak[0], "took s": round(el, 1), "violations": tr.bad[:5]})
+    finally:
+        mb_apply(R, {"wan": {"inet_probe": "off"}}, 180, mb_on_any, "on_base with inet_probe off")
+
+
+def mb_m11(ctx, cid):
+    R = ctx.R
+    w0 = (((ctx.snap["R"].get("wan") or {}).get("ifs") or {}).get("halow")) or {"dhcp": True}
+    try:
+        mb_apply(R, {"wan": {"ifs": {"halow": {"dhcp": False, "ip": "192.168.150.50", "mask": "255.255.255.0",
+                                               "gw": "192.168.150.1", "dns1": "192.168.150.1"}}}}, 180, mb_on_any, "on_base with a static IP")
+        bclear(R)
+        st0 = wait_u(R, mb_on_any, 150, "on_base")[0]
+        old, tr = mac(bs(st0).get("bssid")), Track()
+        bfault(R, "current", "gw", 90)
+        st, el, ok = poll_u(R, lambda s: on_base(s, healthy=True) and mac(bs(s).get("bssid")) != old, 150, tr)
+        res = {"ip": halow_ip(st or {}), "took s": round(el, 1)}
+        good = ok and halow_ip(st) == "192.168.150.50" and not tr.bad
+        if ok and R.http is not None:
+            j = mb_ping(ctx, "192.168.150.1", 4)
+            res["ping"] = j
+            good = good and bool(j.get("recv"))
+        ctx.rec(cid, "static 192.168.150.50: a gw move keeps the address and the BASE answers", good, res)
+    finally:
+        try:
+            R.serial_reply("halow base clear all")
+        except Exception:  # noqa: BLE001
+            pass
+        mb_apply(R, {"wan": {"ifs": {"halow": w0}}}, 180, mb_on_any, "on_base with the HaLow address restored")
+
+
+def mb_m12(ctx, cid):
+    R = ctx.R
+    bclear(R)
+    st0 = wait_u(R, mb_on_any, 150, "on_base")[0]
+    d, tr = delta_u(R, st0), Track()
+    t_inj = R.st()["sys"]["uptime"]
+    # long enough for one full no_candidate cycle: fail_s + two pin waits (B, ghost) + one dwell per
+    # listed BASE (cycles counts when the 4th cycle pin is taken) + slack
+    secs = 330
+    bfault(R, "all", "link", secs)
+    mb_wait_uptime(R, t_inj + secs, tr)
+    dd = d(R.st())
+    ctx.rec(cid, "all links gone: disassociated, no_candidate cycling (cycles > 0, cycle_pins >= 4), drv_pin BLACKHOLE, "
+            "pin never zero, no reboot",
+            tr.disassoc and "no_candidate" in tr.states and dd["cycles"] >= 1 and dd["cycle_pins"] >= 4 and not tr.bad,
+            {"states": tr.states, "deltas": mb_nz(dd), "violations": tr.bad[:5]})
+    _, el, ok = poll_u(R, mb_on_any, ctx.k["dwell_max_s"] + 60 + MB_SLACK, tr)
+    ctx.rec(cid, "after expiry: on_base within 300 + 60 s", ok, {"took s": round(el, 1)})
+
+
+def mb_m13(ctx, cid):
+    R, A, B, G = ctx.R, ctx.a_bssid, ctx.b_bssid, MB_GHOST
+    try:
+        st = mb_apply(R, {"halow": {"bases": [A, G, "", ""], "base_names": ["A", "ghost", "", ""], "bases_only": True}}, 180,
+                      lambda s: on_base(s, A, healthy=True), "on_base on A, listed BASEs only")[0]
+        mb_default_creds_check(ctx, cid, st, bases_only=True)
+        t_inj = st["sys"]["uptime"]
+
+        def extra(s):
+            b, why = bs(s), []
+            if mac(b.get("bssid")) == B:
+                why.append("associated to B (unlisted)")
+            if s["sys"]["uptime"] - t_inj >= MB_DRV_GRACE and mac(b.get("drv_pin")) not in (MB_BLACKHOLE, G):
+                why.append(f"drv_pin {b.get('drv_pin')}")
+            return ", ".join(why)
+        tr = Track(extra=extra)
+        t_inj = R.st()["sys"]["uptime"]
+        bfault(R, A, "link", 200)
+        mb_wait_uptime(R, t_inj + 200, tr)
+        ctx.rec(cid, "listed only, A link fault: never B, drv_pin BLACKHOLE or ghost, no_candidate",
+                "no_candidate" in tr.states and not tr.bad, {"states": tr.states, "violations": tr.bad[:5]})
+        left = bs(R.st()).get("pin_left_s") or 0
+        poll_u(R, lambda s: on_base(s, A, healthy=True), left + 60 + MB_SLACK)
+        mb_apply(R, {"halow": {"bases_only": False}}, 180, lambda s: on_base(s, A, healthy=True), "on_base on A, any BASE allowed")
+        scans = [mb_scan(R, 45)[0] for _ in range(2)]
+        st = R.st()
+        if any((x or {}).get("state") != "ok" for x in scans):
+            raise MbBlocked(f"a scan did not end ok: {scans}; counters {mb_nz({k: MB_COUNTERS[k](st) for k in MB_SEL_COUNTERS})}")
+        lf = {"B": cand(st, B).get("seen"), "ghost": cand(st, G).get("seen")}
+        tr = Track()
+        t_inj = st["sys"]["uptime"]
+        bfault(R, A, "link", 200)
+        lim = ctx.fail_s + ctx.probe_s + 5 + 60
+        st, el, ok = poll_u(R, lambda s: mac(bs(s).get("bssid")) == B and bs(s).get("idx") is None
+                            and not cand(s, B).get("listed"), lim + MB_SLACK, tr)
+        lm = bs(st).get("last_move") or {}
+        ctx.rec(cid, f"any BASE allowed: A link fault -> on B (unlisted: idx null, why link) within {lim} s",
+                ok and lm.get("why") == "link" and (lm.get("at_s") or 1e9) - t_inj <= ctx.fail_s + ctx.probe_s + 5,
+                {"seen before": lf, "took s": round(el, 1), "idx": bs(st).get("idx"),
+                 "at_s - t_inject": (lm.get("at_s") or 0) - t_inj, "last_move": lm})
+    finally:
+        try:
+            R.serial_reply("halow base clear all")
+        except Exception:  # noqa: BLE001
+            pass
+        mb_apply(R, {"halow": {"bases": [A, B, G, ""], "base_names": ["A", "B", "ghost", ""], "bases_only": False}}, 180,
+                 mb_on_any, "on_base with [A, B, ghost] again")
+
+
+def mb_m14(ctx, cid):
+    R, A, B = ctx.R, ctx.a_bssid, ctx.b_bssid
+    try:
+        mb_apply(R, {"halow": {"failback": True}}, 180, mb_on_any, "on_base with failback on")
+        bswitch(R, "2")
+        wait_u(R, lambda s: on_base(s, B, healthy=True), 90, "healthy on B")
+        bswitch(R, "auto")
+        st0 = R.st()
+        d = delta_u(R, st0)
+        k = ctx.k
+        # hold, a scan that sees A, the confirm scan: about 150 s. A scan that misses A defers the next
+        # one by fb_period_s, so allow exactly one miss; the failback scans are recorded either way.
+        lim = k["fb_hold_s"] + k["fb_period_s"] + k["fb_confirm_s"] + 3 * (k["scan_s"] + ctx.probe_s + 2)
+        scans = {}
+
+        def seen(s):
+            ls = bs(s).get("last_scan") or {}
+            if ls.get("gen") is not None and ls.get("state") in SCAN_DONE:
+                # A's sighting right when that scan is first seen done (later polls would show it aged)
+                scans.setdefault(ls["gen"], (ls.get("purpose"), ls.get("state"), ls.get("n"), cand(s, A).get("seen")))
+            return on_base(s, A) and d(s)["failbacks"] >= 1
+        tr = Track()
+        st, el, ok = poll_u(R, seen, lim + MB_SLACK, tr)
+        lm, more = bs(st).get("last_move") or {}, None
+        if not ok and lm.get("why") == "pin" and mac(lm.get("from")) == mac(A):
+            # the failback move happened but the association to A failed (BS_PIN_S, Morse): A is
+            # pin-blacklisted for bl_short_s, then failback scans run again (one may miss A)
+            more = k["bl_short_s"] + k["fb_confirm_s"] + k["fb_period_s"] + 2 * (k["scan_s"] + ctx.probe_s + 2)
+            st, el2, ok = poll_u(R, seen, more + MB_SLACK, tr)
+            el += el2
+        ok = ok and (bs(st).get("last_move") or {}).get("why") == "failback"
+        ctx.rec(cid, f"failback on: back on A within {lim} s (one missed scan allowed), failbacks +1, why failback",
+                ok, {"took s": round(el, 1), "last_move": bs(st).get("last_move"), "deltas": mb_nz(d(st)),
+                     "extended by s (failed failback association)": more,
+                     "scans (purpose, state, n, A seen)": [scans[g] for g in sorted(scans)]})
+        if more is not None:
+            ctx.rec(cid, "failback association to A failed once (Morse)", "INFO",
+                    {"pin move": lm, "back on A": ok, "took s": round(el, 1)})
+        elif ok and el > k["fb_hold_s"] + k["fb_confirm_s"] + 2 * (k["scan_s"] + ctx.probe_s + 2) + MB_SLACK:
+            ctx.rec(cid, "failback needed the fb_period_s retry (a scan missed A)", "INFO", {"took s": round(el, 1)})
+    finally:
+        mb_apply(R, {"halow": {"failback": False}}, 180, mb_on_any, "on_base with failback off")
+
+
+def mb_m15(ctx, cid):
+    R, A, B = ctx.R, ctx.a_bssid, ctx.b_bssid
+    bswitch(R, "2")
+    wait_u(R, lambda s: on_base(s, B, healthy=True), 90, "healthy on B")
+    bswitch(R, "auto")
+    wait_on_base_for(R, B, 65, 300)
+    st = mb_reboot(R, 180, lambda s: on_base(s, healthy=True))[0]
+    b = bs(st)
+    ctx.rec(cid, "reboot after 60 s healthy on B -> boot last_good, on B, pin_fails 0",
+            b.get("boot") == "last_good" and mac(b.get("bssid")) == B and (b.get("pin_fails") or 0) == 0,
+            {k: b.get(k) for k in ("boot", "bssid", "pin_fails")})
+    bclear(R)
+    st = mb_reboot(R, 180, lambda s: on_base(s, healthy=True))[0]
+    b = bs(st)
+    ctx.rec(cid, "clear all + reboot -> boot first, A", b.get("boot") == "first" and mac(b.get("bssid")) == A,
+            {k: b.get(k) for k in ("boot", "bssid")})
+
+
+def mb_m16(ctx, cid):
+    R = ctx.R
+    bclear(R)
+    # the spec's precondition "moves go direct": the other BASE fresh. `clear all` just wiped the
+    # sightings, so without a scan the first failure takes the scan path and the 40 s fault can
+    # expire before the move ("recovered", no move).
+    st = wait_u(R, lambda s: on_base(s, healthy=True), 150, "on_base")[0]
+    other = ctx.b_bssid if mac(bs(st).get("bssid")) == mac(ctx.a_bssid) else ctx.a_bssid
+    ls, r = mb_scan(R, 45)
+    if not ls or cand(R.st(), other).get("seen") != "fresh":
+        ctx.rec(cid, "the 7th automatic gw move within 600 s -> paused (flap), pin kept", "BLOCKED",
+                {"scan": ls or r, "other seen": cand(R.st(), other).get("seen")})
+        return
+    # A move whose why is 'link' (R's own link dropped while the gw fault built up) is not a direct gw
+    # move: record it as INFO and repeat that failure (at most 3 times). It still entered the flap
+    # ring (moveTo pushes every automatic move), so the pause comes after 6 moves of either kind.
+    log, paused, bad, links, i = [], None, None, [], 0
+    while i < 8:
+        st = wait_u(R, lambda s: on_base(s, healthy=True), 150, "on_base")[0]
+        R.serial_reply("halow base clear")      # blacklist and strikes; the flap ring stays
+        cur, d = mac(bs(st).get("bssid")), delta_u(R, st)
+        other = ctx.b_bssid if cur == mac(ctx.a_bssid) else ctx.a_bssid
+        if cand(st, other).get("seen") != "fresh":
+            mb_scan(R, 45)
+        bfault(R, "current", "gw", 40)
+        st, el, ok = poll_u(R, lambda s: d(s)["moves"] >= 1 or bs(s).get("state") == "paused", 120, Track())
+        if bs(st).get("state") == "paused":
+            paused = (i, st, cur, d(st))
+            break
+        lm = bs(st).get("last_move") or {}
+        if not ok:
+            bad = {"no move at failure": i + 1, "deltas": mb_nz(d(st)), "last": mb_brief(st)}
+            break
+        if lm.get("why") == "link" and len(links) < 3:
+            links.append({"at failure": i + 1, "scans": lm.get("scans"), "s": round(el, 1), "reason": lm.get("reason")})
+            continue
+        log.append((lm.get("why"), lm.get("scans"), round(el, 1)))
+        i += 1
+    if links:
+        ctx.rec(cid, "link moves (R's link dropped during the gw fault), repeated", "INFO", links)
+    direct = all(w == "gw" and sc == 0 for w, sc, _ in log)
+    ok = paused is not None and paused[0] + len(links) == 6 and direct and bad is None
+    if paused:
+        i, st, cur, dd = paused
+        b = bs(st)
+        ok = ok and b.get("paused_by") == "flap" and dd["paused"] == 1 and mac(b.get("pin")) == cur
+    ctx.rec(cid, "the 7th automatic gw move within 600 s -> paused (flap), pin kept (6 direct gw moves first)", ok,
+            {"moves (why, scans, s)": log, "repeated link moves": len(links), "paused at failure": paused[0] + 1 if paused else None,
+             "last": mb_brief(paused[1]) if paused else None, "stopped": bad})
+    bclear(R)
+
+
+def mb_m17(ctx, cid, ram_key, usb):
+    R, A, B = ctx.R, ctx.a_bssid, ctx.b_bssid
+    try:
+        st = mb_apply(R, {"halow": {"bases": MB_EMPTY4, "base_names": MB_EMPTY4}}, 180, lambda s: not bs(s) and halow_up(s),
+                      "associated with no BASE list")[0]
+        w = wd_of(st)
+        ctx.rec(cid, "bases cleared: no halow.base, associated (bssid 0), halow.wd with F2's keys",
+                not bs(st) and halow_up(st) and {"fails", "reassocs", "stuck_s", "restarts", "reboot_in_s"} <= set(w),
+                {"bssid": (st.get("halow") or {}).get("bssid"), "wd": w})
+        on = mac((st.get("halow") or {}).get("bssid"))
+        U = ctx.unit_of.get(on)
+        if U is None:
+            ctx.rec(cid, "re-association flushes the DNS cache", "INFO", f"R is on {on}, neither A nor B")
+        else:      # the BASE R is on reboots, so R re-associates (halowAssocCheck flushes the DNS proxy)
+            d = delta_u(R, st)
+            try:
+                U.serial("reboot", wait=0.5)
+            except Exception:  # noqa: BLE001
+                pass
+            poll_u(R, lambda s: not (s.get("halow") or {}).get("connected"), 60)
+            st, el, ok = poll_u(R, lambda s: halow_up(s) and d(s)["dns_flushes"] >= 1, 150)
+            ctx.rec(cid, f"{U.name} reboots -> R re-associates, routing.dns_flushes +1", ok,
+                    {"took s": round(el, 1), "dns_flushes delta": d(st)["dns_flushes"] if st else None})
+            poll_u(U, lambda s: (s.get("halow") or {}).get("started"), 120)
+        if usb:
+            n0 = len(RESULTS)
+            keep = {k: os.environ.get(k) for k in ("HIL_USB", "HIL_USB_IP", "HIL_USB_COM")}
+            os.environ.update({"HIL_USB": "1", "HIL_USB_IP": R.url.split("//", 1)[1], "HIL_USB_COM": R.com})
+            try:
+                g_usb()
+            except Exception as e:  # noqa: BLE001 (the RAM gate below still runs)
+                record(f"multibase {ctx.tier} {cid} g_usb aborted", False, f"{type(e).__name__}: {e}")
+            finally:
+                for k, v in keep.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            fails = [r[0] for r in RESULTS[n0:] if r[1] == "FAIL"]
+            ctx.rec(cid, "the g_usb subset is green", not fails, {"results": len(RESULTS) - n0, "failed": fails})
+        ram_gate(ctx, cid, R, ram_key, halow_up)
+    finally:
+        mb_apply(R, {"halow": {"bases": [A, B, MB_GHOST, ""], "base_names": ["A", "B", "ghost", ""]}}, 180,
+                 mb_on_any, "on_base with [A, B, ghost] again")
+
+
+def mb_s1(ctx, cid):
+    R = ctx.R
+    bclear(R)
+    st0 = wait_u(R, mb_on_any, 150, "on_base")[0]
+    d, tr = delta_u(R, st0), Track()
+    t0 = time.time()
+    bfault(R, "all", "gw", 1200)
+    st, _, ok = poll_u(R, lambda s: (wd_of(s).get("stuck_s") or 0) >= 590, 1200, tr, period=2)
+    if not ok:
+        ctx.rec(cid, "wd.stuck_s reaches 590 with uptime monotonic", False, {"last": mb_brief(st), "violations": tr.bad[:5]})
+        return
+    at = mac(bs(st).get("bssid"))
+    rea = d(st)["reassocs"]
+    st2, el2 = mb_after_reboot(R, st, time.time(), 40 + 60, lambda s: bool(bs(s)), "the stuck reboot")
+    lr = (st2["sys"].get("last_restart") or {}).get("uptime_s")
+    ctx.rec(cid, "reassocs >= 1 before it, no reboot until stuck_s >= 590, then a reboot within 40 s",
+            rea >= 1 and lr is not None and lr - st["sys"]["uptime"] <= 40 and not tr.bad,
+            {"reassocs": rea, "restart uptime - uptime at 590": (lr - st["sys"]["uptime"]) if lr is not None else None,
+             "status back after s": round(el2, 1), "violations": tr.bad[:5]})
+    ctx.rec(cid, "P0: wall time from the injection to the reboot", "INFO", round(time.time() - t0, 1))
+    b = bs(st2)
+    ctx.rec(cid, "last_restart halow_wd, wd.restarts in {0, 1} at the first read (cleared by the first good probe), boot rotated to a BASE other than the one at the restart",
+            lr_cause(st2) == "halow_wd" and wd_of(st2).get("restarts") in (0, 1) and b.get("boot") == "rotated" and mac(b.get("pin")) != at,
+            {"cause": lr_cause(st2), "restarts": wd_of(st2).get("restarts"), "boot": b.get("boot"), "pin": b.get("pin"), "at restart": at})
+    _, el3, ok3 = poll_u(R, lambda s: on_base(s, healthy=True) and wd_of(s).get("restarts") == 0, 120)
+    ctx.rec(cid, "on_base and wd.restarts 0 within 120 s (faults are RAM-only)", ok3, {"took s": round(el3, 1)})
+
+
+def mb_s2(ctx, cid):
+    R, A = ctx.R, ctx.a_bssid
+    flat = []
+
+    def extra(s):
+        if wd_of(s).get("stuck_s"):
+            flat.append((s["sys"]["uptime"], wd_of(s).get("stuck_s")))
+        return ""
+    st0 = wait_u(R, mb_on_any, 150, "on_base")[0]
+    d, tr = delta_u(R, st0), Track(extra=extra)
+    try:
+        ctx.A.serial_apply({"halow": {"mode": "off"}}, wait=1)
+        ctx.B.serial_apply({"halow": {"mode": "off"}}, wait=1)
+        watch_u(R, 720, tr, period=2)
+        dd = d(R.st())
+        ctx.rec(cid, "12 min without BASEs: no reboot, stuck_s 0, no_candidate cycling, pin / drv_pin never zero",
+                not flat and "no_candidate" in tr.states and dd["cycle_pins"] > 0 and not tr.bad,
+                {"stuck samples": flat[:5], "deltas": mb_nz(dd), "violations": tr.bad[:5]})
+        ctx.A.serial_apply({"halow": {"mode": "ap"}}, wait=1)
+        _, el, ok = poll_u(R, lambda s: on_base(s, A), 360 + MB_SLACK, tr)
+        ctx.rec(cid, "A back -> on_base on A within 360 s", ok, {"took s": round(el, 1)})
+    finally:
+        for U in (ctx.A, ctx.B):
+            try:
+                if (U.serial_json("config").get("halow") or {}).get("mode") != "ap":
+                    mb_apply(U, {"halow": {"mode": "ap"}}, 120, lambda s: (s.get("halow") or {}).get("started"))
+            except Exception as e:  # noqa: BLE001
+                ctx.rec(cid, f"{U.name} HaLow AP restored", False, f"{type(e).__name__}: {e}")
+
+
+def mb_s3(ctx, cid):
+    R = ctx.R
+    try:
+        mb_apply(R, {"halow": {"fail_s": 40}}, 180, mb_on_any, "on_base with fail_s 40")
+        bclear(R)
+        st0 = wait_u(R, mb_on_any, 150, "on_base")[0]
+        lf0 = bs(st0).get("last_fail")
+        t_inj = R.st()["sys"]["uptime"]
+        bfault(R, "current", "gw", 120)
+        st, _, ok = poll_u(R, lambda s: last_fail_new(s, lf0, "gw"), 60 + MB_SLACK, Track())
+        dt = ((bs(st).get("last_fail") or {}).get("at_s") or 0) - t_inj
+        ctx.rec(cid, "fail_s 40: last_fail gw at 40-49 s after the injection", ok and 40 <= dt <= 49, {"at_s - t_inject": dt})
+    finally:
+        try:
+            R.serial_reply("halow base clear all")
+        except Exception:  # noqa: BLE001
+            pass
+        mb_apply(R, {"halow": {"fail_s": ctx.fail_s}}, 180, mb_on_any, "on_base with fail_s 20")
+
+
+def mb_s4(ctx, cid):
+    R, A, B = ctx.R, ctx.a_bssid, ctx.b_bssid
+    bclear(R)
+    st = wait_u(R, mb_on_any, 150, "on_base")[0]
+    if not on_base(st, A):
+        bswitch(R, "1")
+        wait_u(R, lambda s: on_base(s, A, healthy=True), 90, "healthy on A")
+        bswitch(R, "auto")
+    tr = Track()
+    t_inj = R.st()["sys"]["uptime"]
+    # A stays faulted until R leaves it the second time (at most about t + 1130 s, see below)
+    bfault(R, A, "gw", 1300)
+    st, _, ok = poll_u(R, lambda s: on_base(s, B), 150, tr)
+    s1 = cand(st, A).get("strikes")
+    mb_wait_uptime(R, t_inj + 330, tr)
+    # B's fault strikes B (300 s blacklist) and sends R back to A. A's strike-1 blacklist (from the
+    # move at about t + 43) ends at about t + 343, before B's failure is detected (about t + 356), but
+    # A is no longer fresh: the usual path is failover scans, and a direct move once one sees A. If
+    # both miss A (a Morse miss), R waits in no_candidate on B, whose rescan sees A; B stays faulted
+    # until R has left it, so that exit still blacklists B (gw), and the fault is then cleared so B
+    # is healthy at its blacklist end. Back on A, A fails again with B blacklisted: no_candidate on
+    # A, which writes no strike. B's blacklist end brings an extra rescan (>= 60 s after the
+    # previous one, not within 30 s of a re-association); an OK scan that misses B once is followed
+    # by one more 60 s later. Seeing B moves R off A: A's strike 2.
+    bfault(R, B, "gw", 300)
+    st_off, el_off, off = poll_u(R, lambda s: mac(bs(s).get("pin")) != mac(B) or (cand(s, B).get("bl_s") or 0) > 0, 300, tr)
+    bfault(R, B, "none")
+    a_off = {k: cand(st_off, A).get(k) for k in ("seen", "misses")}
+    fo = [(x.get("at_s"), x.get("state"), x.get("n")) for _, x in sorted(tr.scans.items()) if x.get("purpose") == "failover"]
+    if (not off and bs(st_off).get("state") == "no_candidate" and mac(bs(st_off).get("pin")) == mac(B)
+            and (cand(st_off, A).get("misses") or 0) >= 2):
+        ctx.rec(cid, "A fails twice: no_candidate on A, then strikes 2 (bl_s 560-600) within B's blacklist end + 200 s",
+                "BLOCKED", {"why": "Morse missed A in both failover scans", "A": a_off, "failover scans (at_s, state, n)": fo,
+                            "states": tr.states[-8:], "last": mb_brief(st_off)})
+        bclear(R)
+        return
+    st_nc, el_nc, nc = poll_u(R, lambda s: bs(s).get("state") == "no_candidate" and mac(bs(s).get("bssid")) == mac(A),
+                              300, tr)
+    bl_b = cand(st_nc, B).get("bl_s") or 0
+    b_end = st_nc["sys"]["uptime"] + bl_b
+    # B's end + the 60 s floor + the 30 s re-association gap + scan (25) + the miss follow-up (60) + scan (25)
+    lim = bl_b + 200 + MB_SLACK
+    ok2, el, st = False, None, st_nc
+    if nc:
+        st, el, ok2 = poll_u(R, lambda s: (cand(s, A).get("strikes") or 0) >= 2, lim, tr)
+    ac, bc = cand(st, A), cand(st, B)
+    post = sorted((x for x in tr.scans.values() if x.get("purpose") == "rescan" and (x.get("at_s") or 0) >= b_end),
+                  key=lambda x: x.get("at_s") or 0)
+    res = bool(ok and s1 == 1 and nc and ok2 and 560 <= (ac.get("bl_s") or 0) <= 600)
+    if not res and ok and s1 == 1 and nc and not ok2 and len(post) >= 2 and all(x.get("state") == "ok" for x in post[:2]) \
+            and (bc.get("misses") or 0) >= 1:
+        res = "BLOCKED"   # bench RF: Morse missed B (present) in both rescans after its blacklist ended
+    ctx.rec(cid, "A fails twice: no_candidate on A, then strikes 2 (bl_s 560-600) within B's blacklist end + 200 s",
+            res,
+            {"strikes after the first move": s1, "A": {k: ac.get(k) for k in ("strikes", "bl_s", "bl_why")},
+             "no_candidate on A after s": round(el_nc, 1) if nc else None, "B bl_s at no_candidate": bl_b,
+             "left A after s (limit)": (round(el, 1) if el is not None else None, lim),
+             "B": {k: bc.get(k) for k in ("strikes", "seen", "misses", "seen_s")},
+             "R left B after s": round(el_off, 1) if off else None, "A when R left B (seen, misses)": a_off,
+             "failover scans (at_s, state, n)": fo[:6],
+             "rescans after B's end (at_s, state, n)": [(x.get("at_s"), x.get("state"), x.get("n")) for x in post][:4],
+             "states": tr.states[-8:], "last": mb_brief(st)})
+    if not res:
+        ctx.rec(cid, "S4: R's log", "INFO", {"log": mb_log_tail(R)})
+    bclear(R)
+
+
+def mb_log_tail(U, n=40):
+    """The last n selector / HaLow lines of the unit's log (diagnostics for a failed wait)."""
+    try:
+        out = U.serial("log", wait=5)
+    except Exception as e:  # noqa: BLE001
+        return [f"log: {type(e).__name__}: {e}"]
+    return [x for x in out.splitlines() if "halow" in x or "BASE" in x][-n:]
+
+
+MB_S5_LEAK = 1024        # B: int_free (median at rest) may fall at most this much over the 10 moves (~100 B/move)
+MB_S5_FLOOR = 65536      # B: int_min health floor (memguard's TX floor 49152 + 16 K); the regression bound is gate #28 (M17)
+
+
+def mb_mem_settled(U, inv, secs=12, period=1.0):
+    """U's RAM at rest: int_free and int_largest as the median of secs s of samples (they move with
+    pbufs, sockets and the status reply itself), int_min as the last sample (a low-water mark since
+    boot). Every sample goes through inv (a Track), so a restart inside the window is caught."""
+    fr, lg, st = [], [], None
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            s = U.st()
+            w = inv(s)
+            if w:
+                inv.bad.append(w)
+            m = s.get("mem") or {}
+            if m.get("int_free") is not None:
+                fr.append(m["int_free"])
+            if m.get("int_largest") is not None:
+                lg.append(m["int_largest"])
+            st = s
+        except Exception:  # noqa: BLE001 (one lost sample)
+            pass
+        time.sleep(period)
+    med = lambda v: sorted(v)[len(v) // 2] if v else None  # noqa: E731
+    m = (st or {}).get("mem") or {}
+    return {"int_free": med(fr), "int_largest": med(lg), "int_min": m.get("int_min"), "n": len(fr),
+            "uptime": ((st or {}).get("sys") or {}).get("uptime"), "bssid": mac(bs(st).get("bssid")) if st else None}
+
+
+def mb_s5(ctx, cid):
+    R = ctx.R
+    try:
+        st0 = wait_u(R, mb_on_any, 150, "on_base")[0]
+    except TimeoutError:
+        ctx.rec(cid, "S5 start: R's log at the timeout", "INFO",
+                {"base": R.serial_reply("halow base", wait=5)[:1500], "log": mb_log_tail(R)})
+        raise
+    tr = Track()
+    watch_u(R, 10, tr)                 # the same polling load before both readings
+    r0 = mb_mem_settled(R, tr)         # S5's own baseline: this boot, R at rest, after every earlier case
+    d, took, retried = delta_u(R, st0), [], []
+    # each iteration: exactly one move, to a healthy on_base on the other BASE. A timeout or extra
+    # moves (a pin-failure detour, e.g. through the ghost) is logged and the iteration retried once.
+    for it in range(10):
+        res = None
+        for attempt in range(2):
+            bclear(R)
+            st = wait_u(R, mb_on_any, 150, "healthy on_base", tr)[0]
+            cur, d1 = mac(bs(st).get("bssid")), delta_u(R, st)
+            other = mac(ctx.b_bssid) if cur == mac(ctx.a_bssid) else mac(ctx.a_bssid)
+            bfault(R, "current", "gw", 60)
+            st, el, ok = poll_u(R, lambda s: d1(s)["moves"] >= 1 and on_base(s, other, healthy=True), 180, tr)
+            n = d1(st)["moves"] if st else None
+            if ok and n == 1:
+                res = round(el, 1)
+                break
+            ctx.rec(cid, f"S5 iteration {it + 1} attempt {attempt + 1}: not one move to a healthy {other}", "INFO",
+                    {"moves": n, "took s": round(el, 1), "last": mb_brief(st), "last_move": bs(st).get("last_move"),
+                     "states": tr.states[-10:],
+                     "scans (gen, purpose, state, n)": [(g, x.get("purpose"), x.get("state"), x.get("n"))
+                                                        for g, x in sorted(tr.scans.items())][-4:],
+                     "log": mb_log_tail(R)})
+            retried.append(it + 1)
+        took.append(res)
+    bclear(R)
+    wait_u(R, lambda s: on_base(s, healthy=True), 150, "healthy on_base after the last move", tr)
+    moves = d(R.st())["moves"]
+    good = sum(1 for x in took if x is not None)
+    ctx.rec(cid, "10 gw moves: each iteration one move to the other BASE (one retry allowed), no reboot",
+            good == 10 and not tr.bad,
+            {"successful iterations": good, "took s": took, "retried iterations": retried,
+             "moves delta (retried attempts included)": moves, "violations": tr.bad[:5]})
+    # the leak reading compares the same boot at the same BASE: back to the start BASE with one more move
+    back = None
+    st = R.st()
+    if r0["bssid"] and mac(bs(st).get("bssid")) != r0["bssid"]:
+        d2 = delta_u(R, st)
+        bfault(R, "current", "gw", 60)
+        st, el, ok = poll_u(R, lambda s: d2(s)["moves"] >= 1 and on_base(s, r0["bssid"], healthy=True), 180, tr)
+        back = {"ok": ok, "s": round(el, 1), "moves": d2(st)["moves"] if st else None}
+        bclear(R)
+        wait_u(R, lambda s: on_base(s, healthy=True), 150, "healthy on_base after the move back", tr)
+    watch_u(R, 10, tr)                 # the last move's DHCP / ARP / DNS traffic drains
+    r1 = mb_mem_settled(R, tr)
+    st = R.st()
+    keys = ("int_free", "int_min", "int_largest")
+    have = all(r0.get(k) is not None and r1.get(k) is not None for k in keys)
+    # same boot: uptime monotonic and no restart seen in between (other violations are the moves' record)
+    same = (r0["uptime"] is not None and r1["uptime"] is not None and r1["uptime"] >= r0["uptime"]
+            and not any("rebooted (uptime" in w for w in tr.bad))
+    leak = (r0["int_free"] - r1["int_free"]) if have else None
+    ctx.rec(cid, f"no leak: median int_free at rest drops <= {MB_S5_LEAK} B over the moves (same boot)",
+            bool(have and same and leak <= MB_S5_LEAK),
+            {"start": {k: r0.get(k) for k in keys}, "end": {k: r1.get(k) for k in keys}, "int_free drop": leak,
+             "uptime start/end": [r0["uptime"], r1["uptime"]], "BASE start/end": [r0["bssid"], r1["bssid"]],
+             "move back to the start BASE": back, "samples": [r0["n"], r1["n"]], "violations": tr.bad[:3]})
+    ctx.rec(cid, f"int_min (low-water mark) stays >= {MB_S5_FLOOR} (health floor)", bool(have and r1["int_min"] >= MB_S5_FLOOR),
+            {"int_min end": r1.get("int_min")})
+    ctx.rec(cid, "int_min deepening over the 10 moves and vs the setup reading (watermark)", "INFO",
+            {"over S5": (r0["int_min"] - r1["int_min"]) if have else None,
+             "vs setup (early in the boot, maybe another boot)": ((ctx.ram0 or {}).get("int_min") or 0) - (r1.get("int_min") or 0)})
+    ctx.rec(cid, "queue_drops", "INFO", bs(st).get("queue_drops"))
+
+
+# --- the XIAO flash step: a manual step, never run from here
+def mb_tier_xiao_flash():
+    record("multibase xiao_flash", "SKIP",
+           "manual step, never run by hil.py: (1) only after tier f is green, and with the user's approval "
+           "confirmed first; (2) HIL_MB_TIER=baseline with HIL_XIAO_COM set records the XIAO baseline before the flash; "
+           "(3) preferred: web OTA over the USB LAN (/api/ota at 192.168.170.1, NVS kept, PSRAM staging); (4) fallback: "
+           "/api/usb/flashmode (or console `dfu`), then esptool 4.14 on COM20 with boot_app0 at 0xe000 and the app at "
+           "0x10000 only: never the merged image, never erase, never a bootloader or partition write; (5) stop and ask "
+           "on any anomaly; nothing whose recovery needs the BOOT/RESET buttons")
+
+
+MB_TIER_FN = {"baseline": mb_tier_baseline, "e0": lambda: mb_tier_single("e0"), "e0c": mb_tier_e0c,
+              "f": lambda: mb_tier_single("f"), "two": lambda: mb_tier_two("two"), "h": lambda: mb_tier_two("h"),
+              "xiao_flash": mb_tier_xiao_flash}
+
+
+def g_multibase():
+    """The BASE selector on the bench, one or more tiers per run (HIL_MB_TIER=e0 or e0,e0c ...)."""
+    tiers = [t.strip() for t in os.environ.get("HIL_MB_TIER", "").split(",") if t.strip()]
+    unknown = [t for t in tiers if t not in MB_TIER_FN]
+    if unknown:
+        record("multibase group", "SKIP", f"unknown tier {unknown}; HIL_MB_TIER is one of {', '.join(MB_TIERS)}")
+        return
+    with mb_no_phone():
+        if not tiers:
+            # no tier: only say whether COM5's firmware has the selector (nothing is changed)
+            U = MbUnit("REMOTE", REMOTE.com)
+            try:
+                st = U.serial_json("status")
+                has, said = mb_selector(U, st)
+                pre = ((st.get("sys") or {}).get("caps") or {}).get("halow_bases") is None
+            except Exception as e:  # noqa: BLE001
+                has, said, pre = None, f"console: {type(e).__name__}: {e}", False
+            if has is False:   # the baseline tier takes only an image without the caps key
+                record("multibase group", "SKIP", f"no BASE selector in this firmware (COM5: {said})"
+                       + ("; HIL_MB_TIER=baseline records the RAM baseline on this image" if pre else ""))
+            else:
+                record("multibase group", "SKIP", f"set HIL_MB_TIER to one of {', '.join(MB_TIERS)} (COM5: {said})")
+            return
+        for t in tiers:
+            print(f"\n--- multibase tier {t} ---", flush=True)
+            try:
+                MB_TIER_FN[t]()
+            except MbSkip as e:
+                record(f"multibase {t}", "SKIP", str(e))
+            except MbBlocked as e:
+                record(f"multibase {t}", "BLOCKED", str(e))
+            except Exception as e:  # noqa: BLE001
+                record(f"multibase {t} aborted", False, f"{type(e).__name__}: {e}")
+
+
 ALL = {"api": g_api, "validate": g_validate, "validate_morse": g_validate_morse, "net": g_net, "dns": g_dns,
        "clients": g_clients, "fwd": g_fwd, "e2e": g_e2e, "halow": g_halow, "wifi": g_wifi, "sys": g_sys, "ota": g_ota,
-       "stress": g_stress, "usb": g_usb, "multiwan": g_multiwan}
+       "stress": g_stress, "usb": g_usb, "multiwan": g_multiwan, "multibase": g_multibase}
+# groups that never use the phone (adb, its relays): a run of only these skips the phone preflight
+PHONELESS = {"multibase"}
 
 
 def main():
     groups = sys.argv[1:] or list(ALL)
-    phone_join_base()          # preflight: phone on BASE's AP, routing over Wi-Fi
-    relay(BASE.port, BASE.lan_ip)
-    try:
-        remote_link()          # REMOTE's HaLow IP -> its relay (groups that need REMOTE fail on their own)
-    except Exception as e:  # noqa: BLE001
-        print(f"preflight: REMOTE not linked ({e})", flush=True)
-    BASE.wait_up(120)
+    if not set(groups) <= PHONELESS:
+        phone_join_base()          # preflight: phone on BASE's AP, routing over Wi-Fi
+        relay(BASE.port, BASE.lan_ip)
+        try:
+            remote_link()          # REMOTE's HaLow IP -> its relay (groups that need REMOTE fail on their own)
+        except Exception as e:  # noqa: BLE001
+            print(f"preflight: REMOTE not linked ({e})", flush=True)
+        BASE.wait_up(120)
     for g in groups:
         print(f"\n===== {g} =====", flush=True)
         try:
-            # BASE reboots (OTA, reboot API) clear its DHCP leases and REMOTE may come back on
-            # another HaLow address: start every group with REMOTE's current one
-            relay(BASE.port, BASE.lan_ip)   # no-op while the BASE relay is alive
-            try:
-                if REMOTE.serial_json("config")["halow"]["mode"] in ("sta", "mesh_point"):
-                    remote_link(120)
-            except Exception:  # noqa: BLE001
-                pass
+            if g not in PHONELESS:
+                # BASE reboots (OTA, reboot API) clear its DHCP leases and REMOTE may come back on
+                # another HaLow address: start every group with REMOTE's current one
+                relay(BASE.port, BASE.lan_ip)   # no-op while the BASE relay is alive
+                try:
+                    if REMOTE.serial_json("config")["halow"]["mode"] in ("sta", "mesh_point"):
+                        remote_link(120)
+                except Exception:  # noqa: BLE001
+                    pass
             ALL[g]()
         except Exception as e:  # noqa: BLE001
             record(f"group {g} aborted", False, f"{type(e).__name__}: {e}")

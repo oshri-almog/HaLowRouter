@@ -229,6 +229,31 @@ WanCfg configUplinkWan(const RouterConfig &c, WanIf w) {
   return v;
 }
 
+// ---- several BASEs (a HaLow client pinned to one of the BASEs it lists) ----------
+
+static bool macIsZero(const uint8_t m[6]) { return !(m[0] | m[1] | m[2] | m[3] | m[4] | m[5]); }
+static void macToStr(char out[18], const uint8_t m[6]) {
+  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+int configHalowBases(const RouterConfig &c) {
+  int n = 0;
+  for (int i = 0; i < HLR_BASES; i++) n += !macIsZero(c.halow.bases[i]);
+  return n;
+}
+
+// Any AP with these could capture a remote that does not keep to its listed BASEs.
+bool configHalowDefaultCreds(const RouterConfig &c) {
+  return !strcmp(c.halow.ssid, HALOW_DEFAULT_SSID) || !strcmp(c.halow.pass, HALOW_DEFAULT_PASS);
+}
+
+// A move takes at most fail_s, the pin wait (50 s) and 60 s of association slack. The WAN
+// watchdog (WAN down for N minutes) must not restart a remote in the middle of one.
+int configBaseWdMinMinutes(const RouterConfig &c) {
+  int m = (c.halow.failS + 110 + 59) / 60;
+  return m < 5 ? 5 : m;
+}
+
 static void lanDefaults(LanCfg &l, uint8_t third) {
   l.ip = IPAddress(192, 168, third, 1);
   l.mask = IPAddress(255, 255, 255, 0);
@@ -314,14 +339,18 @@ void configDefaults(RouterConfig &c) {
   // HaLow: access point by default
   c.halow.mode = HALOW_AP;
   scpy(c.halow.region, sizeof(c.halow.region), "US");
-  scpy(c.halow.ssid, sizeof(c.halow.ssid), "HaLowRouter");
-  scpy(c.halow.pass, sizeof(c.halow.pass), "halowrouter");
+  scpy(c.halow.ssid, sizeof(c.halow.ssid), HALOW_DEFAULT_SSID);
+  scpy(c.halow.pass, sizeof(c.halow.pass), HALOW_DEFAULT_PASS);
   c.halow.channel = 28;
   c.halow.bwMhz = 8;
   c.halow.maxStas = 8;
   c.halow.beaconTU = 0;
   c.halow.dtim = 0;
   lanDefaults(c.halow.lan, 150);
+  // no BASEs listed (bases / baseNames all zero): the BASE selector stays off
+  c.halow.basesOnly = false;
+  c.halow.failback = false;
+  c.halow.failS = 40;
 
   // USB networking: off (the USB port stays the stock serial/JTAG console)
   c.usb.mode = USB_OFF;
@@ -459,6 +488,17 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddItemToObject(hl, "lan", lanToJson(c.halow.lan));
   cJSON *peers = cJSON_AddArrayToObject(hl, "mesh_peers");
   for (int i = 0; i < 4; i++) cJSON_AddItemToArray(peers, cJSON_CreateString(c.halow.meshPeers[i]));
+  cJSON *bases = cJSON_AddArrayToObject(hl, "bases");
+  for (int i = 0; i < HLR_BASES; i++) {
+    char m[18] = "";
+    if (!macIsZero(c.halow.bases[i])) macToStr(m, c.halow.bases[i]);
+    cJSON_AddItemToArray(bases, cJSON_CreateString(m));
+  }
+  cJSON *names = cJSON_AddArrayToObject(hl, "base_names");
+  for (int i = 0; i < HLR_BASES; i++) cJSON_AddItemToArray(names, cJSON_CreateString(c.halow.baseNames[i]));
+  cJSON_AddBoolToObject(hl, "bases_only", c.halow.basesOnly);
+  cJSON_AddBoolToObject(hl, "failback", c.halow.failback);
+  cJSON_AddNumberToObject(hl, "fail_s", c.halow.failS);
 
   cJSON *usb = cJSON_AddObjectToObject(root, "usb");
   cJSON_AddStringToObject(usb, "mode", usbModeName(c.usb.mode));
@@ -531,6 +571,29 @@ static bool lanFromJson(cJSON *o, LanCfg &l, String &err) {
   getBool(o, "dhcp", l.dhcp);
   getBool(o, "nat", l.nat);
   return true;
+}
+
+// halow.bases / halow.base_names: an array of at most HLR_BASES strings
+static bool baseList(cJSON *a) {
+  if (!cJSON_IsArray(a) || cJSON_GetArraySize(a) > HLR_BASES) return false;
+  cJSON *v;
+  cJSON_ArrayForEach(v, a) if (!cJSON_IsString(v)) return false;
+  return true;
+}
+
+// A BASE label (logs, status, the UI): control characters dropped, then cut to 15 bytes
+// without splitting a UTF-8 character.
+static void baseNameCpy(char dst[16], const char *s) {
+  char b[16];
+  size_t n = 0;
+  for (; *s && n < sizeof(b); s++)
+    if ((unsigned char)*s >= 0x20 && *s != 0x7F) b[n++] = *s;
+  if (n == sizeof(b)) {   // over 15 bytes: cut at 15, moved back so that no character is split
+    n = 15;
+    while (n && ((unsigned char)b[n] & 0xC0) == 0x80) n--;
+  }
+  memcpy(dst, b, n);
+  dst[n] = 0;
 }
 
 // Strict MAC parser shared by validation and runtime: exactly "XX:XX:XX:XX:XX:XX",
@@ -716,6 +779,26 @@ static bool validate(const RouterConfig &c, String &err) {
       const char *m = c.halow.meshPeers[i];
       if (m[0] && !configParseMac(m, mac)) {
         err = String("mesh peer ") + (i + 1) + ": MAC must look like AA:BB:CC:DD:EE:FF (unicast)"; return false;
+      }
+    }
+    // Several BASEs: no BSSID twice in any HaLow mode, but only a station uses the list (an AP or
+    // a mesh node ignores it), so the BASE selector's own rules apply to a station only
+    for (int i = 0; i < HLR_BASES; i++)
+      for (int j = 0; j < i; j++)
+        if (!macIsZero(c.halow.bases[i]) && !memcmp(c.halow.bases[i], c.halow.bases[j], 6)) {
+          err = "HaLow BASE " + String(j + 1) + " and BASE " + String(i + 1) + " have the same BSSID"; return false;
+        }
+    if (c.halow.mode == HALOW_STA) {
+      int nb = configHalowBases(c), wdMin = configBaseWdMinMinutes(c);
+      if (c.halow.basesOnly && !nb) { err = "Listed BASEs only needs at least one BASE BSSID (halow.bases)"; return false; }
+      if (nb && !c.sys.dnsProxy) {
+        err = "Several BASEs need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the upstream DNS can change with the BASE";
+        return false;
+      }
+      if (nb && c.sys.wanWatchdogMin && c.sys.wanWatchdogMin < wdMin) {
+        err = "WAN watchdog (sys.wan_watchdog_min) must be off or at least " + String(wdMin) +
+              " minutes with BASEs listed: a move between BASEs can take fail_s + 110 s";
+        return false;
       }
     }
   }
@@ -929,6 +1012,30 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
         scpy(c->halow.meshPeers[i], sizeof(c->halow.meshPeers[i]), cJSON_IsString(v) ? v->valuestring : "");
       }
     }
+    // Several BASEs: a list replaces all its entries, the missing ones become empty
+    cJSON *bl = cJSON_GetObjectItem(o, "bases"), *nl = cJSON_GetObjectItem(o, "base_names");
+    if (ok && bl) {
+      if (!baseList(bl)) { err = "halow.bases must be an array of up to " + String(HLR_BASES) + " BSSID strings"; ok = false; }
+      for (int i = 0; ok && i < HLR_BASES; i++) {
+        cJSON *v = cJSON_GetArrayItem(bl, i);
+        uint8_t *m = c->halow.bases[i];
+        memset(m, 0, 6);
+        if (v && v->valuestring[0] && (!configParseMac(v->valuestring, m) || macIsZero(m))) {
+          err = "HaLow BASE " + String(i + 1) + ": BSSID must look like AA:BB:CC:DD:EE:FF (unicast, not all zero)";
+          ok = false;
+        }
+      }
+    }
+    if (ok && nl) {
+      if (!baseList(nl)) { err = "halow.base_names must be an array of up to " + String(HLR_BASES) + " strings"; ok = false; }
+      for (int i = 0; ok && i < HLR_BASES; i++) {
+        cJSON *v = cJSON_GetArrayItem(nl, i);
+        baseNameCpy(c->halow.baseNames[i], v ? v->valuestring : "");
+      }
+    }
+    getBool(o, "bases_only", c->halow.basesOnly);
+    getBool(o, "failback", c->halow.failback);
+    ok = ok && getNum(o, "fail_s", c->halow.failS, 20, 600, err);
   }
   if (ok && (o = cJSON_GetObjectItem(root, "usb"))) {
     if (!cJSON_IsObject(o)) { err = "usb must be an object"; ok = false; }
@@ -1058,12 +1165,14 @@ static void jsonSet(cJSON *o, const char *key, cJSON *v) {
 // as much as possible and re-validates:
 //   0) targeted fixes, only where they apply: turn client-list sharing off if UDP 5356
 //      is port-forwarded; move a Wi-Fi AP channel of 12 or 13 to 11; keep one uplink
-//      on one-uplink firmware; turn the DNS proxy on when there are several uplinks,
+//      on one-uplink firmware; turn the DNS proxy on when there are several uplinks or
+//      BASEs; raise a WAN watchdog that is too short for a move between BASEs,
 //   1) drop the port-forward rules,
 //   2) turn off Ethernet (pins / LAN settings),
 //   3) reset each LAN segment's addressing to its default,
-//   4) factory defaults, but keep the HaLow radio settings, the Wi-Fi AP name/password
-//      and the admin credentials, so the unit stays reachable and on the same HaLow network.
+//   4) factory defaults, but keep the HaLow radio settings, the BASE list, the Wi-Fi AP
+//      name/password and the admin credentials, so the unit stays reachable and on the same
+//      HaLow network.
 static bool configRepair(const char *json, const RouterConfig &def, String &err) {
   cJSON *root = cJSON_Parse(json);
   if (!root) { err = "malformed JSON"; return false; }
@@ -1107,6 +1216,21 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
           if (fixed.length()) fixed += ", ";
           fixed += "DNS proxy turned on (needed with several uplinks)";
         }
+        // A HaLow client with BASEs listed: the DNS proxy (unless the rule above already turned it
+        // on) and a WAN watchdog long enough for a move between BASEs
+        if (t->halow.mode == HALOW_STA && configHalowBases(*t)) {
+          int wdMin = configBaseWdMinMinutes(*t);
+          if (!t->sys.dnsProxy && wans <= 1) {
+            jsonSet(jsonSection(root, "sys"), "dns_proxy", cJSON_CreateTrue());
+            if (fixed.length()) fixed += ", ";
+            fixed += "DNS proxy turned on (needed with several BASEs)";
+          }
+          if (t->sys.wanWatchdogMin && t->sys.wanWatchdogMin < wdMin) {
+            jsonSet(jsonSection(root, "sys"), "wan_watchdog_min", cJSON_CreateNumber(wdMin));
+            if (fixed.length()) fixed += ", ";
+            fixed += "WAN watchdog raised to " + String(wdMin) + " min (needed with several BASEs)";
+          }
+        }
       }
       delete t;
       if (!fixed.length()) continue;
@@ -1132,6 +1256,25 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
         for (const char *k : {"mode", "region", "ssid", "pass", "channel", "bw"}) {
           cJSON *v = cJSON_GetObjectItem(h, k);
           if (v) cJSON_AddItemToObject(hk, k, cJSON_Duplicate(v, 1));
+        }
+        // the BASE list too, so a remote keeps to its BASEs: an invalid, zero or repeated entry
+        // becomes empty (the names, bases_only, failback and fail_s go back to their defaults)
+        cJSON *bl = cJSON_GetObjectItem(h, "bases");
+        if (cJSON_IsArray(bl)) {
+          uint8_t kept[HLR_BASES][6] = {};
+          cJSON *bk = cJSON_AddArrayToObject(hk, "bases");
+          for (int i = 0; i < HLR_BASES; i++) {
+            cJSON *v = cJSON_GetArrayItem(bl, i);
+            uint8_t m[6];
+            char s[18] = "";
+            bool good = cJSON_IsString(v) && configParseMac(v->valuestring, m) && !macIsZero(m);
+            for (int j = 0; good && j < i; j++) good = memcmp(kept[j], m, 6) != 0;
+            if (good) {
+              memcpy(kept[i], m, 6);
+              macToStr(s, m);
+            }
+            cJSON_AddItemToArray(bk, cJSON_CreateString(s));
+          }
         }
       }
       if (w) {
@@ -1272,6 +1415,15 @@ bool configSaveJson(const char *json, String &err) {
   RouterConfig *n = new RouterConfig();
   bool ok = configParse(json, cfg, *n, err, true);
   if (ok && !saveConfig(*n)) { err = "saving to flash failed"; ok = false; }
+  delete n;
+  return ok;
+}
+
+// A dry run of configSaveJson (the same parse on top of the running config, the same
+// validation), so a test can try a config that must not end up in flash.
+bool configCheckJson(const char *json, String &err) {
+  RouterConfig *n = new RouterConfig();
+  bool ok = configParse(json, cfg, *n, err, true);
   delete n;
   return ok;
 }

@@ -29,6 +29,7 @@
 #include "portfwd.h"
 #include "clients.h"
 #include "uplinks.h"
+#include "basesel.h"
 #include "dhcpkeep.h"
 #include "webui.h"
 #include "usbnet.h"
@@ -77,7 +78,8 @@ static void timeAndMdnsLoop() {
 
 // Serial console (115200): recovery and provisioning without the web UI. It is the
 // USB-Serial/JTAG port, or the new USB serial port while USB networking is on.
-//   help | status | clients | config | config set {json} | log | log clear | uplink ... | reboot | dfu | factory
+//   help | status | clients | config | config set {json} | config check {json} | log | log clear | uplink ... |
+//   halow base ... | halowtest selcrash [sw] | reboot | dfu | factory
 static void serialConsole() {
   static String line;
   Stream &con = consoleStream();
@@ -93,7 +95,8 @@ static void serialConsole() {
     line = "";
     if (cmd.isEmpty()) continue;
     if (cmd == "help") {
-      con.println("commands: status | clients | config | config set {json} | log | log clear | uplink | reboot | dfu | factory");
+      con.println("commands: status | clients | config | config set {json} | config check {json} | log | log clear | "
+                  "uplink | halow base [switch|fault|clear|scan] | halowtest selcrash [sw] | reboot | dfu | factory");
       if (usbnetActive())
         con.println("USB networking is on. To flash: `dfu` (or open this port at 1200 baud, or upload with "
                     "UploadMode=cdc) reboots once with USB networking paused; then flash on the USB-Serial/JTAG port.");
@@ -107,10 +110,15 @@ static void serialConsole() {
       String err;
       if (configSaveJson(cmd.c_str() + 11, err)) {
         con.println("OK saved, rebooting");
+        con.flush();   // a native-USB console (TinyUSB CDC) loses an unsent reply at the restart
         netRestart(RST_CONFIG);
       } else {
         con.printf("ERR %s\n", err.c_str());
       }
+    } else if (cmd.startsWith("config check ")) {   // parse and validate as `config set` does, never saved
+      String err;
+      if (configCheckJson(cmd.c_str() + 13, err)) con.println("OK valid");
+      else con.printf("ERR %s\n", err.c_str());
     } else if (cmd == "log") {
       con.print(logDump());
     } else if (cmd == "log clear") {
@@ -130,10 +138,28 @@ static void serialConsole() {
       con.println("OK arming the HaLow bring-up guard and restarting");
       con.flush();
       HalowM.testArmGuardAndRestart();
+    } else if (cmd == "halowtest qdrop" || cmd.startsWith("halowtest qdrop ")) {
+      // tests the state re-read after lost driver events: one synthetic drop, or drop the next n
+      String a = cmd.substring(15);
+      a.trim();
+      long n = a.isEmpty() ? 0 : a.toInt();
+      if (HalowM.state() != HalowMorseClass::RUNNING) {
+        con.println("ERR HaLow is not running");
+      } else if (!a.isEmpty() && (n < 1 || n > 255 || String(n) != a)) {
+        con.println("ERR n must be 1-255");
+      } else {
+        HalowM.testDrop((uint8_t)n);
+        con.printf("OK {\"queue_drops\":%u,\"drop_next\":%ld}\n", (unsigned)HalowM.queueDrops(), n);
+      }
 #else
     } else if (cmd == "uplink" || cmd.startsWith("uplink ")) {   // several uplinks: status, use, test faults
       con.println(uplinksCommand(cmd.c_str() + 6));
 #endif
+    } else if (cmd == "halow base" || cmd.startsWith("halow base ")) {   // the BASE selector (all builds)
+      con.println(baseSelCommand(cmd.c_str() + 10));
+    } else if (cmd == "halowtest selcrash" || cmd == "halowtest selcrash sw") {   // tests the selector's crash guard
+      String err;
+      if (!baseSelTestCrash(cmd.endsWith(" sw"), err)) con.println("ERR " + err);   // returns only when refused
     } else if (cmd == "crashtest") {   // for testing the boot-loop safe mode (3 in a row)
       con.println("OK crashing (abort)");
       con.flush();

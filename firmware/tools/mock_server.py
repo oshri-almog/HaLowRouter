@@ -7,6 +7,7 @@
     python firmware/tools/mock_server.py --backend morse  ->  RC32 with the Morse HaLow backend
     python firmware/tools/mock_server.py --multiwan     ->  remote unit with a Wi-Fi backup uplink
     python firmware/tools/mock_server.py --no-eth       ->  no Ethernet chip on the board
+    python firmware/tools/mock_server.py --multibase    ->  remote unit that moves between two BASEs
 
 The sample data describes a "base" unit: Ethernet (W5500 hat) WAN to a home router, a 2.4 GHz
 Wi-Fi AP for phones and laptops, and a HaLow AP with one remote unit associated. The remote unit
@@ -28,6 +29,15 @@ that drill. "Use now" (POST /api/uplink/use) works as on a unit.
 
 --no-eth: the Ethernet chip does not answer. With --multiwan, Ethernet stays set as an uplink, so
 the status lists it as absent and the UI warns about it.
+
+--multibase describes a HaLow client that lists two BASEs of the sample network, House (ch 28) and
+Barn (ch 44, a second AP with the same SSID, also in the scans), with Ethernet as a LAN (any board;
+it combines with --multiwan). Every 120 s the BASE in use stops answering its gateway and the
+selector moves to the other one (failback off). "Use", "Next BASE" and "Automatic" (POST
+/api/halow/switch) answer as on a unit and end that drill; POST /api/mock/base?paused=<crash_guard|
+flap|none> (mock only) pauses the selector as its crash guard or flap limiter would. HaLow scans of a
+client run in the background (GET /api/scan/halow?async=1[&start=1], about 6 s). At startup the mock
+checks that its halow.base has every path of tests/halow_base_keys.json (the keys the UI reads).
 """
 import argparse
 import copy
@@ -46,14 +56,15 @@ BOARD = "rc32"   # --board
 BACKEND = "heltec"   # --backend (the XIAO is always "morse")
 MULTIWAN = False   # --multiwan
 NO_ETH = False   # --no-eth
+MULTIBASE = False   # --multibase
 FW = "1.3.0"
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {
     "rc32": {"halow_modes": ["off", "ap", "sta", "mesh_gw", "mesh_point"], "regions": None, "wifi": True,
-             "eth": True, "halow_scan": True, "max_uplinks": 3},
+             "eth": True, "halow_scan": True, "max_uplinks": 3, "halow_bases": 4, "halow_scan_async": True},
     "xiao": {"halow_modes": ["off", "sta"], "regions": ["US", "CA", "AU"], "wifi": False, "eth": False,
-             "halow_scan": True, "max_uplinks": 1},
+             "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True},
 }
 
 
@@ -91,7 +102,10 @@ CFG = {
              "tx_power_qdbm": 0},
     "halow": {"mode": "ap", "region": "US", "ssid": "HaLowRouter", "pass": "halowrouter", "channel": 28, "bw": 8,
               "max_stas": 8, "tx_power_dbm": 0, "beacon_tu": 0, "dtim": 0, "lan": lan(150),
-              "mesh_peers": ["", "", "", ""]},
+              "mesh_peers": ["", "", "", ""],
+              # several BASEs (a HaLow client keeps to the BSSIDs it lists): none listed by default
+              "bases": ["", "", "", ""], "base_names": ["", "", "", ""], "bases_only": False, "failback": False,
+              "fail_s": 40},
     # USB network adapter (CDC-NCM); set mode to "lan" to see the connected-host sample
     "usb": {"mode": "off", "offer_gateway": True, "lan": lan(170)},
     "port_forwards": [
@@ -140,11 +154,12 @@ def status():
         xiao_status(s)
     elif BACKEND == "morse":
         morse_status(s)
-    elif MULTIWAN:
+    elif MULTIWAN or MULTIBASE:
         remote_status(s)
     if NO_ETH:
         s["eth"] = {"mode": CFG["eth"]["mode"], "present": False, "chip": "", "link_detect": True, "link": False}
     uplinks_status(s)
+    base_status(s)
     return s
 
 
@@ -500,7 +515,7 @@ def uplinks_status(s):
     s["routing"] = {"multi": m["multi"], "wraps": True, "present": m["present"], "default_blocked": 0,
                     "default_foreign": 0, "dns_global": [s["wan"]["dns1"], s["wan"]["dns2"]], "dns_foreign": 0,
                     "dns_recorded": sum(1 for x in m["present"] if w["ifs"][x]["dhcp"] and m["linked"][x]) if m["multi"] else 0,
-                    "dns_blocked": 0, "cb_fail": 0, "eth_parked": False, "eth_reparks": 0}
+                    "dns_blocked": 0, "cb_fail": 0, "eth_parked": False, "eth_reparks": 0, "dns_flushes": 0}
     if "halow" in m["ul"]:
         s["halow"]["wd"] = {"fails": 0, "reassoc_tried": False, "reassocs": 0, "stuck_s": 0, "restarts": 0,
                             "gave_up": False, "reboot_in_s": None}
@@ -549,11 +564,436 @@ def log_text():
                       decide="".join(ts + d + "\n" for d in decide))
 
 
+# Several BASEs on a HaLow client (config.cpp): the halow keys of the BASE list, with the firmware's rules and texts
+HLR_BASES = 4   # config.h
+BASE_KEYS = ("bases", "base_names", "bases_only", "failback", "fail_s")
+BSSID_RE = re.compile(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}")
+
+
+def base_name(s):
+    """A BASE label as baseNameCpy() keeps it: control characters dropped, then cut to 15 UTF-8 bytes
+    without splitting a character."""
+    s, out, n = re.sub(r"[\x01-\x1f\x7f]", "", s.split("\0")[0]), "", 0
+    for ch in s:
+        w = len(ch.encode("utf-8", "surrogatepass"))
+        if n + w > 15:
+            break
+        out, n = out + ch, n + w
+    return out
+
+
+def parse_bases(post, h):
+    """parseInto()'s halow.bases, base_names, bases_only, failback and fail_s. post: the posted halow object;
+    h: the merged halow block, whose five keys go back to the running config's before the posted ones are
+    read (a list replaces all its entries, missing ones become empty). Returns the error text, or ""."""
+    if not isinstance(h, dict):
+        return ""
+    for k in [k for k in h if k.lower() in BASE_KEYS and k not in BASE_KEYS]:
+        del h[k]   # other spellings never stay: bases / base_names are found case-insensitively below
+    h.update({k: copy.deepcopy(CFG["halow"][k]) for k in BASE_KEYS})
+    if not isinstance(post, dict):
+        return ""
+
+    def find(k):   # (value,) of the first key that matches case-insensitively, as cJSON_GetObjectItem
+        return next(((v,) for kk, v in post.items() if kk.lower() == k), None)
+
+    def strs(v):
+        return isinstance(v, list) and len(v) <= HLR_BASES and all(isinstance(x, str) for x in v)
+
+    b = find("bases")
+    if b:
+        if not strs(b[0]):
+            return f"halow.bases must be an array of up to {HLR_BASES} BSSID strings"
+        out = []
+        for i in range(HLR_BASES):
+            s = b[0][i].split("\0")[0] if i < len(b[0]) else ""
+            if s and (not BSSID_RE.fullmatch(s) or int(s[:2], 16) & 1 or not s.strip("0:")):
+                return f"HaLow BASE {i + 1}: BSSID must look like AA:BB:CC:DD:EE:FF (unicast, not all zero)"
+            out.append(s.upper())
+        h["bases"] = out
+    n = find("base_names")
+    if n:
+        if not strs(n[0]):
+            return f"halow.base_names must be an array of up to {HLR_BASES} strings"
+        h["base_names"] = [base_name(n[0][i]) if i < len(n[0]) else "" for i in range(HLR_BASES)]
+    for k in ("bases_only", "failback"):   # getBool: only a JSON boolean changes them
+        if isinstance(post.get(k), bool):
+            h[k] = post[k]
+    if "fail_s" in post:
+        f = post["fail_s"]
+        if (isinstance(f, bool) or not isinstance(f, (int, float)) or isinstance(f, float) and not f.is_integer()
+                or not 20 <= f <= 600):
+            return "fail_s must be a whole number between 20 and 600"
+        h["fail_s"] = int(f)
+    return ""
+
+
+def bases_rules(c):
+    """validate()'s BASE rules: no BSSID twice while HaLow is on; a station that lists BASEs needs the DNS
+    proxy and a WAN watchdog that is off or long enough for a move between BASEs. Returns the error text,
+    or ""."""
+    h, s = c["halow"], c["sys"]
+    if h["mode"] == "off":
+        return ""
+    b = h["bases"]
+    for i in range(HLR_BASES):
+        for j in range(i):
+            if b[i] and b[i] == b[j]:
+                return f"HaLow BASE {j + 1} and BASE {i + 1} have the same BSSID"
+    if h["mode"] != "sta":
+        return ""
+    wd = s["wan_watchdog_min"] if isinstance(s["wan_watchdog_min"], (int, float)) else 0
+    n, need = sum(1 for x in b if x), max(5, (h["fail_s"] + 110 + 59) // 60)   # configBaseWdMinMinutes
+    if h["bases_only"] and not n:
+        return "Listed BASEs only needs at least one BASE BSSID (halow.bases)"
+    if n and not s["dns_proxy"]:
+        return ("Several BASEs need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the "
+                "upstream DNS can change with the BASE")
+    if n and 0 < wd < need:
+        return (f"WAN watchdog (sys.wan_watchdog_min) must be off or at least {need} minutes with BASEs listed: a "
+                "move between BASEs can take fail_s + 110 s")
+    return ""
+
+
+# The BASE selector of a HaLow client that lists BASEs (basesel.cpp): halow.base in the status, POST
+# /api/halow/switch and the background scan. The air holds the sample network's BASE, plus a second one on
+# channel 44 with --multibase. RAM state as on a unit: the drill, a move made by hand, the mock's pause.
+AIR_SSID = "HaLowRouter"
+AIR = [{"bssid": "7A:72:64:ED:DD:C4", "channel": 28, "rssi": -58, "freq_khz": 916000},
+       {"bssid": "7A:72:64:ED:B7:E2", "channel": 44, "rssi": -67, "freq_khz": 924000}]
+ZERO_MAC = "00:00:00:00:00:00"
+BS_K = {"pin_s": 50, "pin_boot_s": 60, "bl_short_s": 120, "bl_gw_s": 300, "bl_max_s": 1800, "fresh_s": 120,
+        "scan_s": 25, "scan_tries": 2, "scan_dwell_ms": 60, "fb_hold_s": 60, "fb_confirm_s": 60, "fb_period_s": 300,
+        "reassoc_every_s": 600, "flap_n": 6, "flap_win_s": 600, "flap_pause_s": 300, "stuck_reboot_s": 600,
+        "arm_max_s": 70}
+# The drill, every 120 s: the BASE in use stops answering its gateway at 90 s (bad after 4 s), a failover
+# scan runs from 102 s, then the move to the other BASE: pinned 5 s, associating 3 s. The BASE left behind
+# is blacklisted for 90 s (shortened from 300 s, so the next round can move back to it).
+DRILL_S, BAD_AT, SCAN_AT, PIN_AT, ASSOC_AT, DRILL_BL_S = 120, 90, 102, 112, 117, 90
+MOVE_PIN_S, MOVE_ASSOC_S = 5, 3   # a move by hand to a BASE on the air: pinned_wait, then assoc_wait
+MB = {"drill": True, "cur": "", "move": None, "manual": False, "failovers": 0, "manual_moves": 0, "pin_fails": 0,
+      "last": None, "paused": "", "bl": {}}
+SCAN = {"gen": 0, "at": 0.0}   # the latest background scan
+SCAN_S = 6
+MB_KEYS = ROOT / "tests" / "halow_base_keys.json"
+
+
+def mb_reset():
+    """A restart: the selector's state is RAM only."""
+    MB.update({"drill": True, "cur": "", "move": None, "manual": False, "failovers": 0, "manual_moves": 0,
+               "pin_fails": 0, "last": None, "paused": "", "bl": {}})
+
+
+def air():
+    """The APs on the air with the running HaLow SSID."""
+    if CFG["halow"]["ssid"] != AIR_SSID:
+        return []
+    return AIR if MULTIBASE else AIR[:1]
+
+
+def bases_on():
+    """baseSelConfigured(): a HaLow client that lists at least one BASE."""
+    h = CFG["halow"]
+    return h["mode"] == "sta" and any(h["bases"])
+
+
+def usable():
+    """Where the selector may go, in its order: listed BASEs on the air in config order, then (listed BASEs
+    only off) the other same-SSID APs by signal."""
+    h, on = CFG["halow"], [a["bssid"] for a in air()]
+    out = [b for b in h["bases"] if b in on]
+    if not h["bases_only"]:
+        out += [a["bssid"] for a in sorted(air(), key=lambda a: -a["rssi"]) if a["bssid"] not in out]
+    return out
+
+
+def mv(frm, to, why, reason, at, fail_at=None):
+    """A last_move record (uptimes in s)."""
+    up = int(at - START)
+    d = {"from": frm, "to": to, "why": why, "reason": reason, "at_s": up,
+         "fail_at_s": int(fail_at - START) if fail_at else None, "detect_ms": int((at - fail_at) * 1000) if fail_at else 0,
+         "scans": 1 if fail_at else 0, "scan_ms": (PIN_AT - SCAN_AT) * 1000 if fail_at else 0, "apply_ms": 180,
+         "assoc_ms": (MOVE_PIN_S if why == "manual" else ASSOC_AT - PIN_AT) * 1000}
+    d["took_ms"] = d["detect_ms"] + d["assoc_ms"] + 3000
+    return d
+
+
+def base_snap(now):
+    """Where the selector is at time now: state, pin, the associated BSSID, health and the drill's records."""
+    u, on = usable(), [a["bssid"] for a in air()]
+    MB["bl"] = {b: v for b, v in MB["bl"].items() if v[0] > now}
+    sn = {"state": "on_base", "pin": "", "assoc": ZERO_MAC, "health": "ok", "bad_s": 0, "why": "", "left": None,
+          "scan": False, "bl": dict(MB["bl"]), "fail": None, "last": MB["last"], "failovers": MB["failovers"]}
+    if MB["drill"] and len(u) >= 2:
+        n, p = divmod(now - T0, DRILL_S)
+        n = int(n)
+        a, b = u[n % 2], u[(n + 1) % 2]
+        moves = n + (p >= PIN_AT)
+        sn["failovers"] = moves
+        if moves:
+            k0 = T0 + (moves - 1) * DRILL_S
+            sn["last"] = mv(u[(moves - 1) % 2], u[moves % 2], "gw", f"gateway not answering for {SCAN_AT - BAD_AT} s",
+                            k0 + PIN_AT, k0 + BAD_AT)
+            sn["bl"].setdefault(u[(moves - 1) % 2], (k0 + PIN_AT + DRILL_BL_S, "gw"))
+            sn["bl"] = {x: v for x, v in sn["bl"].items() if v[0] > now}
+        if p >= BAD_AT:
+            sn["fail"] = {"kind": "gw", "at_s": int(T0 + n * DRILL_S + BAD_AT - START),
+                          "detect_ms": int((min(p, SCAN_AT) - BAD_AT) * 1000), "action": "move" if p >= PIN_AT else "scan"}
+        if p < SCAN_AT:
+            sn.update(pin=a, assoc=a, why="failover" if moves else "first BASE in the list")
+            if p >= BAD_AT:
+                sn.update(health="checking" if p < BAD_AT + 4 else "bad", bad_s=int(p - BAD_AT))
+        elif p < PIN_AT:
+            sn.update(state="probing_alt", pin=a, assoc=a, health="bad", bad_s=int(p - BAD_AT), scan=True,
+                      why="gateway not answering: scanning for another BASE")
+        elif p < ASSOC_AT:
+            sn.update(state="pinned_wait", pin=b, health="down", left=int(BS_K["pin_s"] - (p - PIN_AT)),
+                      why="failover (gateway)")
+        else:
+            sn.update(state="assoc_wait", pin=b, assoc=b, health="checking", why="failover (gateway)")
+        sn["last"] = MB["last"] if MB["last"] and (not sn["last"] or MB["last"]["at_s"] >= sn["last"]["at_s"]) else sn["last"]
+    else:
+        m = MB["move"]
+        if m:
+            e, there = now - m["at"], m["to"] in on
+            if not there and e >= BS_K["pin_s"]:   # pin timeout: blacklisted, and the next move is automatic again
+                MB["bl"][m["to"]] = (m["at"] + BS_K["pin_s"] + BS_K["bl_short_s"], "pin")
+                MB.update(move=None, manual=False, pin_fails=MB["pin_fails"] + 1)
+                sn["bl"], m = dict(MB["bl"]), None
+            elif there and e >= MOVE_PIN_S + MOVE_ASSOC_S:
+                MB.update(cur=m["to"], move=None)
+                m = None
+        cur = MB["cur"] if MB["cur"] in u else u[0] if u else ""
+        if m:
+            e = now - m["at"]
+            if e < MOVE_PIN_S or m["to"] not in on:
+                sn.update(state="pinned_wait", pin=m["to"], health="down", left=int(BS_K["pin_s"] - e), why="moved by hand")
+            else:
+                sn.update(state="assoc_wait", pin=m["to"], assoc=m["to"], health="checking", why="moved by hand")
+        elif cur:
+            sn.update(pin=cur, assoc=cur, why="moved by hand" if MB["manual"] else "first BASE in the list")
+        else:   # nothing to move to: the pin cycles through the listed BASEs
+            lst = [b for b in CFG["halow"]["bases"] if b]
+            sn.update(state="no_candidate", pin=lst[int(now) // BS_K["pin_s"] % len(lst)] if lst else ZERO_MAC,
+                      health="down", why="no BASE of this network is on the air")
+    if MB["paused"] == "crash_guard":   # this boot runs unpinned: any AP with the SSID
+        a = air()[0]["bssid"] if air() else ZERO_MAC
+        sn.update(state="paused", pin=ZERO_MAC, assoc=a, health="ok" if air() else "down", bad_s=0, left=None,
+                  why="crash guard: 2 crashes in a row with a BASE action armed")
+    elif MB["paused"] == "flap" and sn["state"] in ("on_base", "probing_alt", "no_candidate"):
+        sn.update(state="paused", why="6 moves in 10 min: moves paused for 300 s")
+    return sn
+
+
+def base_status(s, now=None):
+    """halow.base (baseSelStatusJson) of a client that lists BASEs, and the HaLow block's link to it."""
+    if not bases_on() or not s["halow"].get("started"):
+        return
+    now = now or time.time()
+    sn, h, on = base_snap(now), CFG["halow"], {a["bssid"]: a for a in air()}
+    cg = MB["paused"] == "crash_guard"
+    shown = sn["assoc"] if sn["assoc"] != ZERO_MAC else sn["pin"]
+    li = h["bases"].index(shown) + 1 if shown in h["bases"] else None
+    sa = on.get(shown)
+    up = int(now - START)
+    ok = sn["health"] == "ok"
+    gen = int((now - T0) // DRILL_S) + 1 if MB["drill"] and len(usable()) >= 2 else 0
+    last_scan = None
+    if SCAN["gen"]:
+        last_scan = {"purpose": "web", "owner": "web", "state": "running" if now - SCAN["at"] < SCAN_S else "ok",
+                     "ms": SCAN_S * 1000, "n": len(air()), "at_s": int(SCAN["at"] + SCAN_S - START), "gen": SCAN["gen"]}
+    if sn["scan"] or sn["failovers"] and MB["drill"]:
+        last_scan = {"purpose": "failover", "owner": "sel", "state": "running" if sn["scan"] else "ok",
+                     "ms": (PIN_AT - SCAN_AT) * 1000, "n": len(air()), "at_s": up, "gen": SCAN["gen"] + gen}
+    misses = "absent" if SCAN["gen"] >= 2 else "missed1" if SCAN["gen"] else "unknown"
+    cands = []
+    for i, b in [(i + 1, b) for i, b in enumerate(h["bases"]) if b] + \
+            [(None, a["bssid"]) for a in air() if a["bssid"] not in h["bases"]]:
+        a, bl = on.get(b), sn["bl"].get(b)
+        cands.append({"idx": i, "bssid": b, "name": h["base_names"][i - 1] if i else "", "listed": i is not None,
+                      "current": b == (sn["assoc"] if cg else sn["pin"]), "seen": "fresh" if a else misses,
+                      "seen_s": int(now) % 20 if a else None, "misses": 0 if a else min(SCAN["gen"], 2),
+                      "rssi": a["rssi"] if a else None, "chan": a["channel"] if a else None,
+                      "bl_s": int(bl[0] - now) if bl else 0, "bl_why": bl[1] if bl else None,
+                      "strikes": 1 if bl and bl[1] == "gw" else 0})
+    probing = sn["assoc"] != ZERO_MAC
+    s["halow"]["base"] = {
+        "state": sn["state"], "paused_by": MB["paused"] if sn["state"] == "paused" else None, "why": sn["why"],
+        "boot": "unpinned" if cg else "first", "pin": sn["pin"], "pin_at_s": sn["last"]["at_s"] if sn["last"] else 0,
+        "drv_pin": sn["pin"], "drv_pin_at_s": sn["last"]["at_s"] if sn["last"] else 0, "bssid": sn["assoc"],
+        "name": h["base_names"][li - 1] if li else "", "idx": li, "chan": sa["channel"] if sa else None,
+        "rssi": sa["rssi"] if sa else None, "health": sn["health"], "signal": "gw", "bad_s": sn["bad_s"],
+        "fail_s": h["fail_s"], "bases_only": h["bases_only"], "bases_only_suspended": cg and h["bases_only"],
+        "failback": h["failback"], "manual": MB["manual"] and not cg,
+        "default_creds": (h["ssid"] == AIR_SSID or h["pass"] == "halowrouter") and not h["bases_only"],
+        "stuck_s": 0, "pin_left_s": sn["left"], "next_try_s": None, "failback_in_s": None,
+        "unassoc_at_s": sn["last"]["at_s"] if sn["last"] else None,
+        "crash_guard": {"count": 2 if cg else 0, "tripped": cg},
+        "probe": {"engine": "ok", "signal": "gw", "gw_ok": (1 if ok else 0) if probing else -1, "inet_ok": -1,
+                  "gw_rtt_ms": 38 if ok and probing else None, "inet_rtt_ms": None,
+                  "gw_age_ms": 2100 if ok and probing else None, "inet_age_ms": None, "rounds": up // 5,
+                  "paused_rounds": SCAN["gen"], "sent": up // 5 + 3, "ok": up // 5 - sn["failovers"] * 4,
+                  "quiet": sn["scan"]},
+        "moves": sn["failovers"] + MB["manual_moves"], "failovers": sn["failovers"], "failbacks": 0,
+        "manual_moves": MB["manual_moves"], "pin_fails": MB["pin_fails"], "retarget_fails": 0, "repins": 0,
+        "reassocs": 0, "no_cand": 1 if sn["state"] == "no_candidate" else 0, "cycles": 0, "cycle_pins": 0,
+        "scans": sn["failovers"] + (1 if sn["scan"] else 0), "scan_fails": 0, "scan_busy": 0, "recovered": 0,
+        "paused": 1 if MB["paused"] else 0, "queue_drops": 0,
+        "last_scan": last_scan, "last_fail": sn["fail"],
+        "last_move": sn["last"],
+        "cands": cands, "faults": [], "k": dict(BS_K)}
+    hl = s["halow"]
+    hl["connected"] = probing
+    for k in ("bssid", "rssi", "noise", "bw", "freq_khz"):
+        hl.pop(k, None)
+    if probing:
+        hl.update({"bssid": sn["assoc"], "rssi": sa["rssi"] - 3 if sa else -70, "noise": -92, "bw": 8,
+                   "freq_khz": sa["freq_khz"] if sa else 916000})
+
+
+def base_switch(to):
+    """POST /api/halow/switch (baseSelSwitch): (HTTP status, reply)."""
+    now, h, t = time.time(), CFG["halow"], to.strip()
+    tl = t.lower()
+    if not (t in ("1", "2", "3", "4") or BSSID_RE.fullmatch(t) or tl in ("next", "auto")):
+        return 400, {"ok": False, "error": "to must be 1-4, a BSSID, next or auto"}
+    if not bases_on():
+        return 409, {"ok": False, "error": "no BASEs are listed (halow.bases)"}
+    if MB["paused"] == "crash_guard":
+        return 409, {"ok": False, "error": "the BASE selector is paused for this boot (crash guard)"}
+    if tl == "auto":
+        MB["manual"] = False
+        return 200, {"ok": True, "manual": False}
+    sn, on = base_snap(now), [a["bssid"] for a in air()]
+    if sn["state"] in ("pinned_wait", "assoc_wait"):
+        if MB["drill"]:
+            left = DRILL_S - (now - T0) % DRILL_S
+        elif MB["move"]["to"] not in on:   # pinned to a BASE that is not on the air: until the pin timeout
+            left = sn["left"]
+        else:
+            left = MOVE_PIN_S + MOVE_ASSOC_S - (now - MB["move"]["at"])
+        return 409, {"ok": False, "error": f"a BASE move is in progress, try again in {max(1, math.ceil(left))} s"}
+    if sn["state"] == "probing_alt":
+        return 409, {"ok": False, "error": f"busy: scanning for BASEs, try again in {int(PIN_AT - (now - T0) % DRILL_S) + 1} s"}
+    cur = sn["assoc"] if sn["assoc"] != ZERO_MAC else sn["pin"]
+    if tl == "next":
+        nxt = [b for b in usable() + [b for b in h["bases"] if b] if b != cur and b not in sn["bl"]]
+        if not nxt:
+            return 409, {"ok": False, "error": "no other BASE is available"}
+        dst = nxt[0]
+        MB["bl"][cur] = (now + BS_K["bl_short_s"], "manual")
+    elif len(t) == 1:
+        dst = h["bases"][int(t) - 1]
+        if not dst:
+            return 409, {"ok": False, "error": f"BASE {t} is empty"}
+    else:
+        dst = t.upper()
+        if dst not in h["bases"] and h["bases_only"]:
+            return 409, {"ok": False, "error": f"{dst} is not a listed BASE (listed BASEs only is on)"}
+        if dst not in h["bases"] and dst not in on:
+            return 409, {"ok": False, "error": f"{dst} has not been seen recently; scan first"}
+    if dst == cur and sn["state"] == "on_base":
+        return 200, {"ok": True, "state": "on_base", "note": "already on this BASE"}
+    MB["bl"].pop(dst, None)
+    MB.update(drill=False, cur=cur, move={"to": dst, "at": now}, manual=True, failovers=sn["failovers"],
+              manual_moves=MB["manual_moves"] + 1, last=mv(cur, dst, "manual", "moved by hand", now))
+    li = h["bases"].index(dst) if dst in h["bases"] else -1
+    return 200, {"ok": True, "state": "pinned_wait", "pin": dst, "name": h["base_names"][li] if li >= 0 else "",
+                 "manual": True}
+
+
+def halow_scan_rows(morse_keys):
+    """The HaLow networks a scan finds: the BASEs of the sample network on the air, and farm-gateway."""
+    rows = [{"ssid": AIR_SSID, "bssid": a["bssid"], "rssi": a["rssi"], "noise": -91, "channel": a["channel"], "bw": 8,
+             "freq_khz": a["freq_khz"], "security": "SAE"} for a in (AIR if MULTIBASE else AIR[:1])]
+    rows.append({"ssid": "farm-gateway", "bssid": "0C:BF:74:12:34:56", "rssi": -84, "noise": -92, "channel": 44,
+                 "bw": 8, "freq_khz": 924000, "security": "SAE"})
+    if not morse_keys:
+        for r in rows:
+            del r["freq_khz"]
+    return rows
+
+
+def base_move_busy(now):
+    """baseSelBusy(): a move or the failover scan; both HaLow scan routes answer MOVE_BUSY then."""
+    return bases_on() and base_snap(now)["state"] in ("pinned_wait", "assoc_wait", "probing_alt")
+
+
+MOVE_BUSY = "a BASE move is in progress, try again"
+
+
+def scan_async(start):
+    """GET /api/scan/halow?async=1[&start=1] (netHalowScanAsyncJson): (HTTP status, reply)."""
+    now = time.time()
+    if start:
+        if CFG["halow"]["mode"] != "sta":
+            return 200, {"state": "failed", "results": [],
+                         "error": "the background HaLow scan works in client (STA) mode only"}
+        if base_move_busy(now):
+            return 409, {"ok": False, "error": MOVE_BUSY}
+        if not (SCAN["gen"] and now - SCAN["at"] < SCAN_S):
+            SCAN.update(gen=SCAN["gen"] + 1, at=now)
+        return 200, {"state": "running", "gen": SCAN["gen"]}
+    if not SCAN["gen"]:
+        return 200, {"state": "idle", "owner": "none", "gen": 0, "directed": False, "age_s": None, "results": []}
+    age = now - SCAN["at"]
+    run = age < SCAN_S
+    return 200, {"state": "running" if run else "ok", "owner": "web", "gen": SCAN["gen"], "directed": False,
+                 "age_s": int(age if run else age - SCAN_S), "results": [] if run else halow_scan_rows(True)}
+
+
+def key_path(o, path):
+    """hil.py _mb_path: True / False whether path is in o, None when an empty array hides it."""
+    objs = [o]
+    for part in path.split("."):
+        arr = part.endswith("[]")
+        key = part[:-2] if arr else part
+        nxt = []
+        for x in objs:
+            if not isinstance(x, dict) or key not in x:
+                return False
+            v = x[key]
+            if arr:
+                if not isinstance(v, list):
+                    return False
+                nxt.extend(v)
+            else:
+                nxt.append(v)
+        if arr and not nxt:
+            return None
+        objs = nxt
+    return True
+
+
+def mb_keys_assert():
+    """The keys the UI reads (tests/halow_base_keys.json) must be in halow.base in every drill phase,
+    paused or not."""
+    j = json.loads(MB_KEYS.read_text(encoding="utf-8"))
+    paths = j.get("paths", []) if isinstance(j, dict) else j
+    saved, miss = copy.deepcopy(MB), set()
+    for paused in ("", "flap", "crash_guard"):
+        for p in range(0, 2 * DRILL_S, 3):
+            MB.clear()
+            MB.update(copy.deepcopy(saved), paused=paused)
+            s = {"halow": {"started": True}}
+            base_status(s, T0 + p)
+            miss |= {x for x in paths if key_path(s["halow"].get("base"), x) is not True}
+    MB.clear()
+    MB.update(saved)
+    if miss:
+        raise SystemExit(f"mock: halow.base lacks {sorted(miss)} (tests/halow_base_keys.json)")
+    return len(paths)
+
+
 def apply_config(body):
     """POST /api/config: the body merged onto the running config, the firmware's legacy-key
-    precedence (configParse) and its uplink-count rules. Returns the error text, or "" when saved."""
+    precedence (configParse), its uplink-count rules and the BASE list's rules. Returns the error
+    text, or "" when saved."""
     new = copy.deepcopy(CFG)
     merge(new, body)
+    err = parse_bases(body.get("halow"), new["halow"])   # parseInto reads halow before the legacy wan keys
+    if err:
+        return err
     w, given = new["wan"], body.get("wan") if isinstance(body.get("wan"), dict) else {}
     w["order"] += [x for x in UL_ORDER if x not in w["order"]]
     ifs_given = given.get("ifs") if isinstance(given.get("ifs"), dict) else {}
@@ -598,6 +1038,9 @@ def apply_config(body):
     if len(ul) > 1 and not new["sys"]["dns_proxy"]:
         return ("Several uplinks need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the "
                 "upstream DNS changes with the active uplink")
+    err = bases_rules(new)
+    if err:
+        return err
     CFG.clear()
     CFG.update(new)
     return ""
@@ -631,13 +1074,15 @@ class H(http.server.BaseHTTPRequestHandler):
             self._json(CFG)
         elif u.path == "/api/channels":
             self._json({"channels": channels(q.get("region", ["US"])[0])})
+        elif u.path == "/api/scan/halow" and q.get("async", [""])[0] == "1":
+            code, reply = scan_async(q.get("start", [""])[0] == "1")
+            self._json(reply, code)
         elif u.path == "/api/scan/halow":
-            time.sleep(1)
-            self._json({"results": [
-                {"ssid": "HaLowRouter", "bssid": "7A:72:64:ED:DD:C4", "rssi": -58, "noise": -91, "channel": 28,
-                 "bw": 8, "security": "SAE"},
-                {"ssid": "farm-gateway", "bssid": "0C:BF:74:12:34:56", "rssi": -84, "noise": -92, "channel": 44,
-                 "bw": 8, "security": "SAE"}]})
+            if base_move_busy(time.time()):
+                self._json({"results": [], "error": MOVE_BUSY})
+            else:
+                time.sleep(1)
+                self._json({"results": halow_scan_rows(False)})
         elif u.path == "/api/scan/wifi":
             time.sleep(1)
             self._json({"results": [
@@ -666,10 +1111,20 @@ class H(http.server.BaseHTTPRequestHandler):
             if err:
                 return self._json({"ok": False, "error": err}, 400)
             MW["pin"] = ""   # a unit restarts to apply
+            mb_reset()
             self._json({"ok": True, "msg": "saved", "reboot": False})
         elif u.path == "/api/uplink/use":
             code, reply = use_uplink(q.get("iface", [""])[0])
             self._json(reply, code)
+        elif u.path == "/api/halow/switch":
+            code, reply = base_switch(q.get("to", [""])[0])
+            self._json(reply, code)
+        elif u.path == "/api/mock/base":   # mock only: the selector paused by its crash guard or flap limiter
+            paused = q.get("paused", ["none"])[0]
+            if paused not in ("crash_guard", "flap", "none"):
+                return self._json({"ok": False, "error": "paused must be crash_guard, flap or none"}, 400)
+            MB["paused"] = "" if paused == "none" else paused
+            self._json({"ok": True, "paused": MB["paused"] or None})
         elif u.path == "/api/mock/fault":   # mock only: what the serial `uplink fault <if> <mode>` does on a unit
             iface, mode = q.get("iface", [""])[0], q.get("mode", ["none"])[0]
             if iface not in UL_ORDER or mode not in ("none", "link", "gw", "inet"):
@@ -683,6 +1138,7 @@ class H(http.server.BaseHTTPRequestHandler):
         else:
             if u.path == "/api/reboot":
                 MW["pin"] = ""
+                mb_reset()
             self._json({"ok": True, "msg": "ok", "reboot": False})
 
 
@@ -694,10 +1150,11 @@ if __name__ == "__main__":
                     help="HaLow backend of an rc32 (the XIAO always runs morse)")
     ap.add_argument("--multiwan", action="store_true", help="remote unit with a Wi-Fi backup uplink (rc32, heltec)")
     ap.add_argument("--no-eth", action="store_true", help="the Ethernet chip does not answer")
+    ap.add_argument("--multibase", action="store_true", help="remote unit (HaLow client) with two BASEs (any board)")
     a = ap.parse_args()
     BOARD = a.board
     BACKEND = "morse" if BOARD == "xiao" else a.backend
-    MULTIWAN, NO_ETH = a.multiwan, a.no_eth
+    MULTIWAN, NO_ETH, MULTIBASE = a.multiwan, a.no_eth, a.multibase
     if MULTIWAN and BACKEND != "heltec":
         ap.error("--multiwan needs an rc32 with the heltec backend (the others run one uplink)")
     if BOARD == "xiao":
@@ -714,5 +1171,14 @@ if __name__ == "__main__":
         CFG["halow"]["mode"] = "sta"
         CFG["sys"]["dns_proxy"] = True
         CFG["port_forwards"] = []
+    if MULTIBASE:   # a HaLow client of House (ch 28) and Barn (ch 44), Ethernet as a LAN
+        if BOARD == "rc32" and BACKEND == "heltec" and not MULTIWAN:
+            CFG["eth"].update({"mode": "lan", "lan": lan(120)})
+            CFG["wifi"]["lan"] = {**lan(105), "dhcp_end": "192.168.105.150"}
+            CFG["port_forwards"] = []
+        CFG["halow"].update({"mode": "sta", "bases": [AIR[0]["bssid"], AIR[1]["bssid"], "", ""],
+                             "base_names": ["House", "Barn", "", ""]})
+        CFG["sys"]["dns_proxy"] = True
+        print(f"mock: halow.base has the {mb_keys_assert()} paths of tests/halow_base_keys.json")
     print(f"mock UI on http://localhost:{a.port}/")
     http.server.ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()

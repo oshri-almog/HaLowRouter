@@ -31,6 +31,8 @@
 static volatile uint32_t s_txGate, s_rxGate, s_waitTimeouts, s_waitMaxUs, s_waitTotalMs;
 static volatile int64_t s_lastTimeoutUs = INT64_MIN / 2;
 static volatile bool s_active = false;   // a wrapper ran: the --wrap link flags are in effect
+static volatile bool s_txHold = false;   // a station restart is in progress: no new TX data
+static volatile uint32_t s_txHeld;       // frames refused for that
 static uint32_t s_lastSum = 0;
 static bool s_halowUp = false;           // HaLow chip booted: UMAC stats can be read
 
@@ -83,6 +85,10 @@ static struct mmpkt *liveTrack(LiveCount &lc, struct mmpkt *m) {
 extern "C" struct mmpkt *__real_mmwlan_alloc_mmpkt_for_tx(uint32_t payload_len, uint8_t tid);
 extern "C" struct mmpkt *__wrap_mmwlan_alloc_mmpkt_for_tx(uint32_t payload_len, uint8_t tid) {
   s_active = true;
+  if (s_txHold) {   // the station is being torn down: data must not race the disable
+    bump(s_txHeld);
+    return nullptr;
+  }
   size_t f = freeInternal();
   if (f < HLR_MG_TX_SMALL_FLOOR || (f < HLR_MG_TX_FLOOR && payload_len > HLR_MG_SMALL)) {
     bump(s_txGate);
@@ -137,6 +143,8 @@ extern "C" struct mmpkt *__wrap_mmhal_wlan_alloc_mmpkt_for_rx(uint8_t pkt_class,
 
 void memguardHalowUp() { s_halowUp = true; }
 
+void memguardTxHold(bool on) { s_txHold = on; }
+
 void memguardJson(cJSON *o) {
   if (!o) return;
   cJSON_AddNumberToObject(o, "int_free", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -148,6 +156,7 @@ void memguardJson(cJSON *o) {
   cJSON_AddNumberToObject(o, "halow_tx_wait_timeouts", s_waitTimeouts);
   cJSON_AddNumberToObject(o, "halow_tx_wait_max_ms", s_waitMaxUs / 1000);
   cJSON_AddNumberToObject(o, "halow_tx_wait_total_ms", s_waitTotalMs);
+  cJSON_AddNumberToObject(o, "halow_tx_held_restart", s_txHeld);
   struct mmwlan_stats_umac_data u;
   memset(&u, 0, sizeof(u));
   if (s_halowUp && mmwlan_get_umac_stats(&u) == MMWLAN_SUCCESS) {

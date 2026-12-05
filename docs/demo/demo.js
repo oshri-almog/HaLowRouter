@@ -69,7 +69,7 @@
 
   // Reboot the simulated unit: offline for DOWN_MS, then a fresh boot (the log is RAM only).
   // cause: the restart record netRestart() leaves for sys.last_restart (config, reboot, factory,
-  // ota); none for the flashing reboot, which restarts without one.
+  // ota, and dfu for the reboot for flashing).
   function reboot(reason, usbPaused, cause) {
     var at = Date.now() + 1500;   // the firmware replies first, then restarts
     st.resetReason = reason || 'software';
@@ -86,10 +86,15 @@
       st.nextUsbPaused = '';
       st.lastRestart = st.nextRestart || null;
       st.nextRestart = null;
-      // the uplink engine's state is RAM only: no pin, no hold, no switches yet
+      // the uplink engine's and the BASE selector's state is RAM only: no pin, no hold, no switches yet
       st.pin = st.hold = '';
       st.holdUntil = st.holdThen = st.lastSwitch = null;
       st.switches = 0;
+      st.basePin = '';
+      st.baseManual = false;
+      st.baseMoveAt = st.lastBaseMove = st.hscan = null;
+      st.baseBl = {};
+      st.baseMoves = 0;
       st.bootAt = st.downUntil;
       bootLines(st.bootAt);
       persist();
@@ -117,7 +122,9 @@
              usbPaused: st.usbPaused || '',
              tick: Math.floor((Date.now() - BOOT_AT) / 1000),
              pin: st.pin || '', hold: st.hold || '', holdUntilS: st.holdUntil == null ? null : st.holdUntil,
-             switches: st.switches || 0, lastSwitch: st.lastSwitch || null, lastRestart: st.lastRestart || null };
+             switches: st.switches || 0, lastSwitch: st.lastSwitch || null, lastRestart: st.lastRestart || null,
+             basePin: st.basePin || '', baseManual: !!st.baseManual, baseMoveAt: st.baseMoveAt == null ? null : st.baseMoveAt,
+             baseBl: st.baseBl || {}, baseMoves: st.baseMoves || 0, lastBaseMove: st.lastBaseMove || null };
   }
 
   // ---------------------------------------------------------------- API
@@ -143,7 +150,14 @@
         case '/api/clients': return r(json(HLR.clients(cfg, board, rt())));
         case '/api/config': return r(json(q.get('export') === '1' ? HLR.exportConfig(cfg) : HLR.publicConfig(cfg)));
         case '/api/channels': return r(json(HLR.channels(q.get('region') || 'US', board)));
-        case '/api/scan/halow': return wait(2500).then(function () { return json(HLR.scanHalow(cfg, board)); });
+        case '/api/scan/halow': {
+          if (q.get('async') === '1') {   // a client's background scan: started, then polled
+            var a = HLR.scanHalowAsync(cfg, board, rt(), st.hscan, q.get('start') === '1', Date.now());
+            st.hscan = a.scan;
+            return wait(150).then(function () { return json(a.body, a.status); });
+          }
+          return wait(2500).then(function () { return json(HLR.scanHalow(cfg, board)); });
+        }
         case '/api/scan/wifi': return wait(1800).then(function () { return json(HLR.scanWifi(cfg, board)); });
         case '/api/ping': return wait(900).then(function () {
           var res = HLR.ping(q.get('host') || '', cfg, board, 0, rt());
@@ -185,13 +199,28 @@
           persist();
           return r(json({ ok: true, active: u2.active }));
         }
+        case '/api/halow/switch': {   // a BASE chosen by hand, the next BASE, or automatic again
+          var b2 = HLR.halowSwitch(cfg, board, rt(), q.get('to') || '');
+          if (!b2.ok) return r(err(b2.error, b2.status));
+          b2.log.forEach(function (l) { log(l); });
+          st.baseManual = b2.manual;
+          if (b2.pin) {
+            st.basePin = b2.pin;
+            st.baseMoveAt = b2.moveAt;
+            st.baseBl = b2.bl;
+            st.baseMoves = (st.baseMoves || 0) + 1;
+            st.lastBaseMove = b2.move;
+          }
+          persist();
+          return r(json(b2.reply));
+        }
         case '/api/usb/flashmode':
           if (!(cfg.usb && cfg.usb.mode === 'lan'))
             return r(err('USB networking is not running; the USB port is already the USB-Serial/JTAG port', 409));
           if (st.usbPaused)
             return r(err('USB networking is not running; the USB port is already the USB-Serial/JTAG port', 409));
           log('web: reboot for flashing (USB networking paused for one boot)');
-          reboot('software', 'maintenance');
+          reboot('software', 'maintenance', 'dfu');
           return r(ok('rebooting with USB networking paused for one boot', true));
       }
     }

@@ -8,6 +8,9 @@
 #define FW_VERSION "1.3.0"
 
 #define MAX_PORT_FORWARDS 16
+#define HLR_BASES 4                        // BASEs a HaLow client can list (halow.bases)
+#define HALOW_DEFAULT_SSID "HaLowRouter"   // the factory HaLow network
+#define HALOW_DEFAULT_PASS "halowrouter"
 
 // ---- Interface modes ---------------------------------------------------------
 
@@ -101,6 +104,12 @@ struct HalowCfg {
   uint8_t dtim;         // 0 = default
   LanCfg lan;           // AP / mesh gateway
   char meshPeers[4][18];// optional mesh peer whitelist (MAC strings)
+  // Several BASEs (HaLow client): the BASE selector keeps the station pinned to one of them
+  uint8_t bases[HLR_BASES][6];   // BSSIDs in order of preference, all-zero = empty
+  char baseNames[HLR_BASES][16]; // labels, <= 15 bytes
+  bool basesOnly;       // never join another AP with the same SSID, only a listed BASE
+  bool failback;        // move back to an earlier listed BASE once it is healthy again
+  uint16_t failS;       // a BASE that stays bad this long is left (s)
 };
 
 struct UsbCfg {
@@ -149,6 +158,9 @@ bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, 
 // Parse + validate on top of the running cfg and save to flash WITHOUT touching
 // the running cfg (applied at the next boot).
 bool configSaveJson(const char *json, String &err);
+// The same parse and validation as configSaveJson, but nothing is saved or changed (serial
+// `config check`).
+bool configCheckJson(const char *json, String &err);
 // Parse into the running cfg (boot time only, before anything reads it).
 bool configFromJson(const char *json, String &err);
 // The configured primary: the first configured uplink in wan.order (WAN_NONE if none).
@@ -165,6 +177,11 @@ const char *wanIfName(WanIf w);                            // "eth" / "wifi" / "
 bool wanIfFrom(const char *s, WanIf &out);                 // case-insensitive
 const char *wanIfLabel(WanIf w);                           // "Ethernet" / "Wi-Fi client" / "HaLow client"
 bool configParseMac(const char *s, uint8_t out[6]);   // strict "AA:BB:CC:DD:EE:FF", unicast
+int configHalowBases(const RouterConfig &c);          // BSSIDs listed in halow.bases
+bool configHalowDefaultCreds(const RouterConfig &c);  // the HaLow SSID or password is the factory one
+// The shortest WAN watchdog (minutes) other than off that a HaLow client with BASEs listed may
+// use: max(5, ceil((fail_s + 110) / 60)), because a move between BASEs can take that long
+int configBaseWdMinMinutes(const RouterConfig &c);
 // Non-empty when the saved config could not be used as-is at boot (shown in the UI)
 extern String configWarning;
 

@@ -9,22 +9,28 @@
  *   HLR.clients(cfg, board, rt)      GET /api/clients      clientsJson()          clients.cpp
  *   HLR.channels(region, board)      GET /api/channels     netChannelsJson()      netmgr.cpp
  *   HLR.scanHalow(cfg, board)        GET /api/scan/halow   netHalowScanJson()     netmgr.cpp
+ *   HLR.scanHalowAsync(cfg, board, rt, scan, start, nowMs)  GET /api/scan/halow?async=1[&start=1]
+ *                                    netHalowScanAsyncJson()  netmgr.cpp
  *   HLR.scanWifi(cfg, board)         GET /api/scan/wifi    netWifiScanJson()      netmgr.cpp
  *   HLR.ping(host, cfg, board, count, rt)  GET /api/ping   handlePing()           webui.cpp
  *   HLR.uplinkUse(cfg, board, rt, iface)   POST /api/uplink/use  uplinksUse()    webui.cpp, uplinks.cpp
+ *   HLR.halowSwitch(cfg, board, rt, to)    POST /api/halow/switch  baseSelSwitch()  webui.cpp, basesel.cpp
  *   HLR.bootLog(cfg, board, reason, opts)  boot lines of /api/log (logf formats of setup() and netBegin());
  *                                    opts.usbPaused as rt.usbPaused
  *
  *   board: "rc32" (Heltec HaLow backend, every feature, up to 3 uplinks) or "xiao" (Morse backend:
  *          HaLow off/sta, regions US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet, one uplink)
  *   rt:    { uptimeS, nowS, resetReason, configWarning, tick, usbPaused,
- *            pin, hold, holdUntilS, switches, lastSwitch, lastRestart }
+ *            pin, hold, holdUntilS, switches, lastSwitch, lastRestart,
+ *            basePin, baseManual, baseMoveAt, baseBl, baseMoves, lastBaseMove }
  *          tick = seconds since page load; usbPaused = "maintenance" for the one boot after POST
  *          /api/usb/flashmode, or "safe_mode". The rest is the RAM state of the running unit that
  *          demo.js keeps, from HLR.uplinkUse() and reboots: the uplink chosen with "Use now", the
  *          uplink the engine stays on until uptime holdUntilS (null = until a restart) after "auto",
  *          the switches made since boot and the last one ({from, to, reason, at_s}), and the
- *          restart record ({cause, uptimeS}, sys.last_restart).
+ *          restart record ({cause, uptimeS}, sys.last_restart). The base* keys are the BASE
+ *          selector's, from HLR.halowSwitch(): the BASE chosen by hand and when that move began,
+ *          blacklisted BSSIDs ({bssid: {until, why}}, uptimes), moves made by hand, the last move.
  *          With sys.wan_watchdog_min set and no uplink up, the uptime is folded into the watchdog
  *          period and reset_reason becomes "software" (the unit has restarted itself).
  *
@@ -34,7 +40,8 @@
  *   - 2.4 GHz networks HomeWiFi (ch 6), Neighbour-5G (ch 11), CoffeeShop (ch 1, open)
  *   - HaLow networks (902-928 MHz, seen with region US or CA): "HaLowRouter" (a base unit running
  *     the factory defaults: password "halowrouter", ch 28 / 8 MHz, HaLow LAN 192.168.150.0/24;
- *     also answers as a mesh gateway with that mesh ID) and "farm-gateway" (ch 44, SAE)
+ *     also answers as a mesh gateway with that mesh ID), a second BASE of that network on ch 44
+ *     (same SSID, password and LAN, for a client that lists several BASEs) and "farm-gateway" (ch 44, SAE)
  *   - remote unit "halow-router-dd60": a HaLow client of SSID "HaLowRouter" / "halowrouter" (US),
  *     sharing its clients camera, nas (Ethernet) and tablet (Wi-Fi)
  *   - LAN devices: phone and laptop on Wi-Fi, a printer on an Ethernet LAN, "usb-pc" on USB.
@@ -125,6 +132,7 @@
     b7e2: { name: 'halow-router-b7e2', halow: '7A:72:64:ED:B7:E2', wanMac: '2A:84:85:9D:B7:E5', hasDd60: false }
   };
   var DD60_ON_BASE = '192.168.150.100';
+  var ALT_BASE = '7A:72:64:ED:C1:5A';   // the second BASE of the "HaLowRouter" network (channel 44)
   var BASE_LAN = { ip: '192.168.150.1', mask: '255.255.255.0', client: '192.168.150.101' };
   var BASE_DEVICES = [
     { mac: 'DA:64:0C:CC:51:6F', ip: '192.168.4.100', iface: 'wifi', host: 'phone', rssi: -41, dhcp: true, seen: 1 },
@@ -139,6 +147,10 @@
     return [
       { ssid: 'HaLowRouter', bssid: base.halow, rssi: -58, noise: -91, linkRssi: -61, linkNoise: -92, channel: 28,
         bw: 8, freq: 916000, sec: 'SAE', pass: 'halowrouter', regions: ['US', 'CA'], base: base, mesh: true,
+        ip: BASE_LAN.client, mask: BASE_LAN.mask, gw: BASE_LAN.ip, dns: BASE_LAN.ip },
+      // alt: a second BASE of the same network; a client goes there only when its BASE selector moves it
+      { ssid: 'HaLowRouter', bssid: ALT_BASE, rssi: -67, noise: -92, linkRssi: -69, linkNoise: -93, channel: 44,
+        bw: 8, freq: 924000, sec: 'SAE', pass: 'halowrouter', regions: ['US', 'CA'], base: base, mesh: false, alt: true,
         ip: BASE_LAN.client, mask: BASE_LAN.mask, gw: BASE_LAN.ip, dns: BASE_LAN.ip },
       { ssid: 'farm-gateway', bssid: '0C:BF:74:12:34:56', rssi: -84, noise: -92, linkRssi: -86, linkNoise: -93,
         channel: 44, bw: 8, freq: 924000, sec: 'SAE', pass: null, regions: ['US', 'CA'], base: null, mesh: false,
@@ -471,7 +483,7 @@
     var hpass = String(c.halow.pass == null ? '' : c.halow.pass);
     if (h.started && h.isSta) {
       var hn = null;
-      M.hnets.forEach(function (n) { if (n.ssid === c.halow.ssid) hn = n; });
+      M.hnets.forEach(function (n) { if (n.ssid === c.halow.ssid && !n.alt) hn = n; });
       h.net = hn;
       h.connected = !!hn && has(hn.regions, region) && (hn.sec === 'OPEN' ? !hpass : (hn.pass ? hpass === hn.pass : hpass.length >= 8));
     } else if (h.started && h.isMeshPt) {
@@ -487,6 +499,13 @@
         (h.isAp ? Number(c.halow.max_stas) >= 1
                 : Number(c.halow.channel) === REMOTE.meshCh && h.chan[1] === REMOTE.meshBw &&
                   (!peersCfg.length || has(peersCfg, REMOTE.mac))) && up >= LOCAL.dd60Join;
+    }
+    // several BASEs: the selector decides which AP of the network the station is on
+    var lb = (c.halow.bases || []).map(function (x) { return String(x || '').toUpperCase(); });
+    h.sel = h.started && h.isSta && lb.some(Boolean) ? selModel(M, c, lb, rt, up) : null;
+    if (h.sel) {
+      h.net = h.sel.air[h.sel.assoc] || null;
+      h.connected = !!h.net;
     }
     M.halow = h;
 
@@ -668,11 +687,101 @@
     return M;
   }
 
+  // ------------------------------------------------------------------ several BASEs (basesel.cpp)
+
+  var BS_K = { pin_s: 50, pin_boot_s: 60, bl_short_s: 120, bl_gw_s: 300, bl_max_s: 1800, fresh_s: 120, scan_s: 25,
+               scan_tries: 2, scan_dwell_ms: 60, fb_hold_s: 60, fb_confirm_s: 60, fb_period_s: 300,
+               reassoc_every_s: 600, flap_n: 6, flap_win_s: 600, flap_pause_s: 300, stuck_reboot_s: 600, arm_max_s: 70 };
+  var MOVE_PIN_S = 5, MOVE_ASSOC_S = 3;   // a move by hand to a BASE on the air: pinned, then associating
+
+  // The selector of a HaLow client that lists BASEs (lb, upper case). Nothing fails in the simulated
+  // world, so it moves only by hand (rt.basePin since uptime rt.baseMoveAt): pinned_wait, assoc_wait,
+  // then on_base. A BASE that is not on the air times out after pin_s and is blacklisted (pin).
+  function selModel(M, c, lb, rt, up) {
+    var hpass = String(c.halow.pass == null ? '' : c.halow.pass), air = {};
+    M.hnets.forEach(function (n) {   // the APs of our network on the air (they take our credentials)
+      if (n.ssid === c.halow.ssid && has(n.regions, c.halow.region) &&
+          (n.sec === 'OPEN' ? !hpass : (n.pass ? hpass === n.pass : hpass.length >= 8))) air[n.bssid] = n;
+    });
+    var ok = lb.filter(function (b) { return b && air[b]; });   // listed first, then (bases_only off) by signal
+    if (!c.halow.bases_only) {
+      Object.keys(air).sort(function (a, b) { return air[b].rssi - air[a].rssi; }).forEach(function (b) { if (!has(ok, b)) ok.push(b); });
+    }
+    var s = { lb: lb, air: air, manual: !!rt.baseManual, bl: {}, assoc: '', left: null, busy: 0, why: 'first BASE in the list' };
+    var bl = rt.baseBl || {};
+    Object.keys(bl).forEach(function (b) { if (bl[b].until > up) s.bl[b] = bl[b]; });
+    var pin = String(rt.basePin || '').toUpperCase(), e = up - (Number(rt.baseMoveAt) || 0);
+    if (pin && !air[pin] && e >= BS_K.pin_s) {   // pin timeout
+      var until = Number(rt.baseMoveAt) + BS_K.pin_s + BS_K.bl_short_s;
+      if (until > up) s.bl[pin] = { until: until, why: 'pin' };
+      s.pinFail = true;
+      s.manual = false;
+      pin = '';
+    }
+    s.pin = pin || ok[0] || '';
+    if (pin) s.why = 'moved by hand';
+    if (!s.pin) {   // nothing to go to: the pin cycles through the listed BASEs
+      var l = lb.filter(Boolean);
+      s.state = 'no_candidate';
+      s.pin = l[Math.floor(up / BS_K.pin_s) % l.length];
+      s.why = 'no BASE of this network is on the air';
+    } else if (pin && (!air[pin] || e < MOVE_PIN_S)) {
+      s.state = 'pinned_wait';
+      s.left = Math.max(0, BS_K.pin_s - e);
+      s.busy = air[pin] ? MOVE_PIN_S + MOVE_ASSOC_S - e : s.left;
+    } else if (pin && e < MOVE_PIN_S + MOVE_ASSOC_S) {
+      s.state = 'assoc_wait';
+      s.assoc = pin;
+      s.busy = MOVE_PIN_S + MOVE_ASSOC_S - e;
+    } else {
+      s.state = 'on_base';
+      s.assoc = s.pin;
+    }
+    return s;
+  }
+
+  // halow.base (baseSelStatusJson)
+  function baseObj(M, c, rt) {
+    var s = M.halow.sel, up = M.up, t = M.t, names = c.halow.base_names || [], shown = s.assoc || s.pin;
+    var li = s.lb.indexOf(shown), a = s.air[shown], ok = s.state === 'on_base', probeS = Number(c.wan.probe_s) || 5;
+    var lm = rt.lastBaseMove || null, rounds = Math.floor(up / probeS);
+    function cand(idx, b) {
+      var n = s.air[b], bl = s.bl[b];
+      return { idx: idx, bssid: b, name: idx ? String(names[idx - 1] || '') : '', listed: !!idx, current: b === s.pin,
+               seen: n ? 'fresh' : 'unknown', seen_s: n ? (t + (idx || 0)) % 20 : null, misses: 0,
+               rssi: n ? n.rssi + wob(40 + (idx || 5), t, 2) : null, chan: n ? n.channel : null,
+               bl_s: bl ? bl.until - up : 0, bl_why: bl ? bl.why : null, strikes: 0 };
+    }
+    var cands = [];
+    s.lb.forEach(function (b, i) { if (b) cands.push(cand(i + 1, b)); });
+    Object.keys(s.air).forEach(function (b) { if (!has(s.lb, b)) cands.push(cand(null, b)); });
+    var moves = Number(rt.baseMoves) || 0;
+    return {
+      state: s.state, paused_by: null, why: s.why, boot: 'first', pin: s.pin, pin_at_s: lm ? lm.at_s : 0,
+      drv_pin: s.pin, drv_pin_at_s: lm ? lm.at_s : 0, bssid: s.assoc || ZERO_MAC,
+      name: li >= 0 ? String(names[li] || '') : '', idx: li >= 0 ? li + 1 : null, chan: a ? a.channel : null,
+      rssi: a ? a.linkRssi + wob(31, t, 2) : null, health: ok ? 'ok' : s.assoc ? 'checking' : 'down', signal: 'gw',
+      bad_s: 0, fail_s: Number(c.halow.fail_s) || 40, bases_only: !!c.halow.bases_only, bases_only_suspended: false,
+      failback: !!c.halow.failback, manual: s.manual,
+      default_creds: (c.halow.ssid === 'HaLowRouter' || c.halow.pass === 'halowrouter') && !c.halow.bases_only,
+      stuck_s: 0, pin_left_s: s.left, next_try_s: null, failback_in_s: null, unassoc_at_s: lm ? lm.at_s : null,
+      crash_guard: { count: 0, tripped: false },
+      probe: { engine: 'ok', signal: 'gw', gw_ok: s.assoc ? (ok ? 1 : 0) : -1, inet_ok: -1,
+               gw_rtt_ms: ok ? UL_RTT.halow[0] + wob(62, t, 1) : null, inet_rtt_ms: null,
+               gw_age_ms: ok ? 1000 + (t % probeS) * 1000 : null, inet_age_ms: null, rounds: rounds, paused_rounds: 0,
+               sent: rounds + moves, ok: rounds, quiet: false },
+      moves: moves, failovers: 0, failbacks: 0, manual_moves: moves, pin_fails: s.pinFail ? 1 : 0, retarget_fails: 0,
+      repins: 0, reassocs: 0, no_cand: s.state === 'no_candidate' ? 1 : 0, cycles: 0, cycle_pins: 0, scans: 0,
+      scan_fails: 0, scan_busy: 0, recovered: 0, paused: 0, queue_drops: 0, last_scan: null, last_fail: null,
+      last_move: lm, cands: cands, faults: [], k: clone(BS_K)
+    };
+  }
+
   // ------------------------------------------------------------------ /api/status
 
   function caps(B) {
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
-             eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 3 };
+             eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 3, halow_bases: 4, halow_scan_async: true };
   }
 
   function memObj(M, heap) {
@@ -803,7 +912,7 @@
     out.routing = { multi: M.multi, wraps: true, present: M.present.slice(), default_blocked: 0, default_foreign: 0,
                     dns_global: wan.dns.slice(), dns_foreign: 0,
                     dns_recorded: M.multi ? M.present.filter(function (k) { return M.ul[k].a.dhcp && M.ul[k].link; }).length : 0,
-                    dns_blocked: 0, cb_fail: 0, eth_parked: false, eth_reparks: 0 };
+                    dns_blocked: 0, cb_fail: 0, eth_parked: false, eth_reparks: 0, dns_flushes: 0 };
 
     // Ethernet
     var eo = { mode: c.eth.mode, present: e.present, chip: e.present ? e.chip : '', link_detect: true, link: e.present };
@@ -906,6 +1015,7 @@
     }
     // the link watchdog while HaLow is an uplink (no stuck link in the simulated world)
     if (M.ul.halow) ho.wd = { fails: 0, reassoc_tried: false, reassocs: 0, stuck_s: 0, restarts: 0, gave_up: false, reboot_in_s: null };
+    if (h.sel) ho.base = baseObj(M, c, rtx);
     out.halow = ho;
 
     // USB network adapter (usbnetGetStatus)
@@ -1047,13 +1157,35 @@
       // the MM6108 does not scan while it is running an AP / mesh gateway
       return { results: [], error: 'HaLow scanning works in client (STA) or mesh-point mode only' };
     }
-    var res = M.hnets.filter(function (n) { return has(n.regions, M.c.halow.region); }).map(function (n) {
+    return { results: halowRows(M, M.B.morse) };
+  };
+  function halowRows(M, morse) {   // the networks in range; morse: the Morse backend's keys
+    return M.hnets.filter(function (n) { return has(n.regions, M.c.halow.region); }).map(function (n) {
       var o = { ssid: n.ssid, bssid: n.bssid, rssi: n.rssi + rnd(-2, 2), noise: n.noise + rnd(-1, 1), channel: n.channel };
-      if (M.B.morse) { o.bw = n.bw; o.freq_khz = n.freq; }
+      if (morse) { o.bw = n.bw; o.freq_khz = n.freq; }
       o.security = n.sec;
       return o;
     });
-    return { results: res };
+  }
+
+  // The background scan of a HaLow client: about 6 s, started with start, then polled. scan: the latest
+  // one ({gen, atMs}, demo.js keeps it), nowMs: the clock. Returns {status, body, scan}.
+  var SCAN_MS = 6000;
+  HLR.scanHalowAsync = function (cfg, board, rt, scan, start, nowMs) {
+    var M = model(cfg, board, rt || {}), h = M.halow, sc = scan && scan.gen ? scan : { gen: 0, atMs: 0 };
+    function r(status, body) { return { status: status, body: body, scan: sc }; }
+    if (start) {
+      if (!h.started) return r(200, { state: 'failed', results: [], error: 'HaLow is not running' });
+      if (!h.isSta) return r(200, { state: 'failed', results: [], error: 'the background HaLow scan works in client (STA) mode only' });
+      if (h.sel && (h.sel.state === 'pinned_wait' || h.sel.state === 'assoc_wait'))
+        return r(409, { ok: false, error: 'a BASE move is in progress, try again' });
+      if (!(sc.gen && nowMs - sc.atMs < SCAN_MS)) sc = { gen: sc.gen + 1, atMs: nowMs };
+      return r(200, { state: 'running', gen: sc.gen });
+    }
+    if (!sc.gen) return r(200, { state: 'idle', owner: 'none', gen: 0, directed: false, age_s: null, results: [] });
+    var age = nowMs - sc.atMs, run = age < SCAN_MS;
+    return r(200, { state: run ? 'running' : 'ok', owner: 'web', gen: sc.gen, directed: false,
+                    age_s: Math.floor((run ? age : age - SCAN_MS) / 1000), results: run ? [] : halowRows(M, true) });
   };
 
   HLR.scanWifi = function (cfg, board) {
@@ -1386,6 +1518,49 @@
       r.then = sw;
     }
     return r;
+  };
+
+  // ------------------------------------------------------------------ POST /api/halow/switch
+
+  // baseSelSwitch(): to = 1-4, a BSSID, next or auto. Returns {ok:false, status, error}, or {ok:true,
+  // reply, manual, log} plus, for a move, {pin, moveAt, bl, move}: the new rt.basePin / rt.baseMoveAt /
+  // rt.baseBl and the last_move record.
+  HLR.halowSwitch = function (cfg, board, rt, to) {
+    rt = rt || {};
+    var M = model(cfg, board, rt), c = M.c, s = M.halow.sel, t = String(to == null ? '' : to).trim(), k = lc(t), up = M.up;
+    function no(status, error) { return { ok: false, status: status, error: error }; }
+    var mac = /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/.test(t) && !(parseInt(t, 16) & 1) && /[1-9A-Fa-f]/.test(t);
+    if (!/^[1-4]$/.test(t) && !mac && k !== 'next' && k !== 'auto') return no(400, 'to must be 1-4, a BSSID, next or auto');
+    var lb = (c.halow.bases || []).map(function (x) { return String(x || '').toUpperCase(); });
+    if (!(M.halow.isSta || c.halow.mode === 'sta') || !lb.some(Boolean)) return no(409, 'no BASEs are listed (halow.bases)');
+    if (k === 'auto') return { ok: true, reply: { ok: true, manual: false }, manual: false,
+                               log: rt.baseManual ? ['halow: BASE selection automatic again'] : [] };
+    if (!s) return no(409, 'HaLow is not running');
+    if (s.state === 'pinned_wait' || s.state === 'assoc_wait') return no(409, 'a BASE move is in progress, try again in ' + Math.max(1, s.busy) + ' s');
+    var dst, cur = s.assoc || s.pin;
+    if (/^[1-4]$/.test(t)) {
+      dst = lb[Number(t) - 1];
+      if (!dst) return no(409, 'BASE ' + t + ' is empty');
+    } else if (mac) {
+      dst = t.toUpperCase();
+      if (!has(lb, dst) && c.halow.bases_only) return no(409, dst + ' is not a listed BASE (listed BASEs only is on)');
+      if (!has(lb, dst) && !s.air[dst]) return no(409, dst + ' has not been seen recently; scan first');
+    } else {
+      var nx = lb.filter(function (b) { return b && s.air[b]; }).concat(c.halow.bases_only ? [] : Object.keys(s.air), lb)
+        .filter(function (b) { return b && b !== cur && !s.bl[b]; });
+      if (!nx.length) return no(409, 'no other BASE is available');
+      dst = nx[0];
+    }
+    if (k !== 'next' && dst === s.pin && s.state === 'on_base') return { ok: true, reply: { ok: true, state: 'on_base', note: 'already on this BASE' }, manual: s.manual, log: [] };
+    var bl = {};
+    Object.keys(s.bl).forEach(function (b) { if (b !== dst) bl[b] = s.bl[b]; });
+    if (k === 'next') bl[cur] = { until: up + BS_K.bl_short_s, why: 'manual' };
+    var li = lb.indexOf(dst), name = li >= 0 ? String((c.halow.base_names || [])[li] || '') : '';
+    return { ok: true, reply: { ok: true, state: 'pinned_wait', pin: dst, name: name, manual: true }, manual: true,
+             pin: dst, moveAt: up, bl: bl,
+             move: { from: cur, to: dst, why: 'manual', reason: 'moved by hand', at_s: up, fail_at_s: null, detect_ms: 0,
+                     scans: 0, scan_ms: 0, apply_ms: 180, assoc_ms: MOVE_PIN_S * 1000, took_ms: (MOVE_PIN_S + MOVE_ASSOC_S) * 1000 },
+             log: ['halow: moving to ' + (li >= 0 ? 'BASE ' + (li + 1) + ' ' + name : 'BSSID') + ' ' + dst + ' (by hand)'] };
   };
 
   // for tests / other demo files

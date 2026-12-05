@@ -93,6 +93,8 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <h2>Overview</h2>
  <div class="card hide" id="cfgWarn" style="border-color:var(--warn)"><b class="warn">Settings were repaired at boot.</b> <span id="cfgWarnTxt"></span> Review the pages and Save &amp; Apply.</div>
  <div class="card hide" id="stUplCard"><h3>Uplinks</h3><div id="stUplMsg"></div><div class="tw"><table id="stUpl"></table></div></div>
+ <div class="card hide" id="stBaseCard"><h3>BASEs</h3><div class="tw"><table id="stBases"></table></div>
+  <div class="bar" style="margin-top:10px"><button class="btn" onclick="baseSw('next')">Next BASE</button><button class="btn hide" id="baseAuto" onclick="baseSw('auto')">Automatic</button></div></div>
  <div class="grid">
   <div class="card"><h3>System</h3><div class="kv" id="stSys"></div></div>
   <div class="card"><h3>WAN / Uplinks</h3><div class="kv" id="stWan"></div></div>
@@ -122,6 +124,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <p>Pick a role for this unit. This only fills in the forms; review the other pages and press <b>Save &amp; Apply</b>.</p>
   <div class="presets">
    <button class="btn" data-preset="base" onclick="preset('base')"><b>Base station</b><br><span class="mut">Ethernet uplink &rarr; HaLow AP + Wi-Fi AP</span></button>
+   <button class="btn" data-preset="base2" onclick="preset('base2')"><b>Second BASE station</b><br><span class="mut">Base station on its own channel, for several BASEs</span></button>
    <button class="btn" data-preset="remote" onclick="preset('remote')"><b>Remote / client</b><br><span class="mut">HaLow client uplink &rarr; Ethernet LAN + Wi-Fi AP</span></button>
    <button class="btn hide" data-preset="remotebk" onclick="preset('remotebk')"><b>Remote with Wi-Fi backup</b><br><span class="mut">HaLow client uplink, 2.4 GHz client backup &rarr; Ethernet LAN + Wi-Fi AP</span></button>
    <button class="btn" data-preset="wifiext" onclick="preset('wifiext')"><b>Wi-Fi uplink</b><br><span class="mut">2.4 GHz client uplink &rarr; HaLow AP + Ethernet LAN</span></button>
@@ -171,6 +174,19 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
    </div>
   </div>
  </div>
+ <div id="baseCap"><div class="card" data-show="halow.mode==sta">
+  <h3>Several BASEs</h3>
+  <p class="mut">Every BASE uses the same SSID, password and 192.168.150.0/24, each on its own channel (US 8 MHz: 12, 28, 44). Give each BASE its own DHCP pool (2 BASEs: .100-.149 and .150-.199). Port-forward targets need static addresses in .2-.99. Needs the DNS proxy; the WAN watchdog must be off or long enough for a move.</p>
+  <div class="row"><label>BASE 1 BSSID / name</label><div class="bar"><input type="text" style="max-width:170px" data-k="halow.bases.0" placeholder="AA:BB:CC:DD:EE:FF"><input type="text" style="max-width:120px" maxlength="15" data-k="halow.base_names.0"><button class="btn" onclick="basePick(0)">Pick</button></div></div>
+  <div class="row"><label>BASE 2 BSSID / name</label><div class="bar"><input type="text" style="max-width:170px" data-k="halow.bases.1"><input type="text" style="max-width:120px" maxlength="15" data-k="halow.base_names.1"><button class="btn" onclick="basePick(1)">Pick</button></div></div>
+  <div class="row"><label>BASE 3 BSSID / name</label><div class="bar"><input type="text" style="max-width:170px" data-k="halow.bases.2"><input type="text" style="max-width:120px" maxlength="15" data-k="halow.base_names.2"><button class="btn" onclick="basePick(2)">Pick</button></div></div>
+  <div class="row"><label>BASE 4 BSSID / name</label><div class="bar"><input type="text" style="max-width:170px" data-k="halow.bases.3"><input type="text" style="max-width:120px" maxlength="15" data-k="halow.base_names.3"><button class="btn" onclick="basePick(3)">Pick</button></div></div>
+  <div class="tw"><table id="basePick"></table></div>
+  <div class="row"><label>Use listed BASEs only</label><input type="checkbox" data-k="halow.bases_only"></div>
+  <div class="row"><label>Move back to an earlier BASE when it is healthy again</label><input type="checkbox" data-k="halow.failback"></div>
+  <div class="row"><label>Move after (s)</label><input type="number" min="20" max="600" style="width:100px" data-k="halow.fail_s"></div>
+  <p class="warn" data-show="#creds">Any HaLow AP using the factory SSID/password could capture this remote: change them on every BASE, or turn on Use listed BASEs only</p>
+ </div></div>
  <div class="card" data-show="halow.mode==ap|halow.mode==mesh_gw"><h3>HaLow LAN</h3><div data-lan="halow"></div></div>
  <div class="card" data-show="halow.mode==sta|halow.mode==mesh_point"><p>This interface is an <b>uplink</b> (WAN). Its IP settings are on the <a href="#" onclick="go('wan');return false">WAN / Uplinks</a> page.</p></div>
 </section>
@@ -262,13 +278,13 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <p class="mut" id="ulHelp"></p>
   <div id="ulList"></div>
  </div>
- <div class="card" data-show="#multi">
+ <div class="card" data-show="#multi|#bases">
   <h3>Health check</h3>
   <div class="row"><label>Internet probe</label><select data-k="wan.inet_probe"><option value="auto">Automatic: on with 2+ uplinks</option><option value="on">On</option><option value="off">Off</option></select><div class="help">Pings the hosts below through every uplink, so one whose link is up but that has no internet counts as failed. Off = only each uplink's gateway is pinged.</div></div>
   <div class="row"><label>Probe hosts</label><div class="bar"><input type="text" style="max-width:170px" data-k="wan.probe.0" data-ip><input type="text" style="max-width:170px" data-k="wan.probe.1" data-ip></div><div class="help">Public addresses. 0.0.0.0 = unused.</div></div>
   <div class="row"><label>Probe every</label><div class="bar"><input type="number" min="2" max="10" style="width:100px" data-k="wan.probe_s"> seconds</div></div>
-  <div class="row"><label>Failed / healthy after</label><div class="bar"><input type="number" min="1" max="10" style="width:80px" data-k="wan.fail_n"><input type="number" min="1" max="10" style="width:80px" data-k="wan.ok_n"> rounds in a row</div></div>
-  <div class="row"><label>Fail back after</label><div class="bar"><input type="number" min="0" max="3600" style="width:100px" data-k="wan.failback_s"> seconds healthy</div><div class="help">0 = stay on the backup until it fails.</div></div>
+  <div class="row" data-show="#multi"><label>Failed / healthy after</label><div class="bar"><input type="number" min="1" max="10" style="width:80px" data-k="wan.fail_n"><input type="number" min="1" max="10" style="width:80px" data-k="wan.ok_n"> rounds in a row</div></div>
+  <div class="row" data-show="#multi"><label>Fail back after</label><div class="bar"><input type="number" min="0" max="3600" style="width:100px" data-k="wan.failback_s"> seconds healthy</div><div class="help">0 = stay on the backup until it fails.</div></div>
   <div class="row" data-show="#wifibackup"><label>Wi-Fi backup</label><select data-k="wan.wifi_standby"><option value="hot">Hot: stays connected</option><option value="cold">Cold: connects only when needed</option></select><div class="help">Cold keeps the 2.4 GHz client off while the uplinks ahead of it work; switching to it then takes a few seconds longer.</div></div>
  </div>
  <div class="card">
@@ -413,7 +429,9 @@ function readField(i){const k=i.dataset.k;let v;if(i.type==='checkbox')v=i.check
 document.addEventListener('change',e=>{const i=e.target;if(!i.dataset||!i.dataset.k||!C)return;readField(i);markDirty();updateVis();if(i.dataset.k==='halow.channel'||i.dataset.k==='halow.bw')syncChanSel()});
 document.addEventListener('input',e=>{const i=e.target;if(i.dataset&&i.dataset.k&&C&&i.type!=='checkbox'&&i.tagName!=='SELECT'){readField(i);markDirty()}});
 function markDirty(){dirty=true;$('#saveBar').classList.remove('hide')}
-function cond(c){return c.split('|').some(t=>{const u=upl(C);if(t==='#multi')return u.length>1;if(t==='#wifibackup')return u.length>1&&u.indexOf('wifi')>0;let m;if(m=t.match(/^(.+?)(==|!=|~)(.*)$/)){const v=String(getP(C,m[1]));return m[2]==='=='?v===m[3]:m[2]==='!='?v!==m[3]:v.includes(m[3])}return false})}
+// #bases: a client listing BASEs (probed like an uplink); #creds: one the factory HaLow network could capture
+function cond(c){return c.split('|').some(t=>{const u=upl(C),h=C.halow,b=h.mode==='sta'&&h.bases.some(x=>x);if(t==='#multi')return u.length>1;if(t==='#wifibackup')return u.length>1&&u.indexOf('wifi')>0;
+ if(t==='#bases')return b;if(t==='#creds')return b&&!h.bases_only&&(h.ssid==='HaLowRouter'||h.pass==='halowrouter');let m;if(m=t.match(/^(.+?)(==|!=|~)(.*)$/)){const v=String(getP(C,m[1]));return m[2]==='=='?v===m[3]:m[2]==='!='?v!==m[3]:v.includes(m[3])}return false})}
 function updateVis(){renderUplinks();$$('[data-show]').forEach(e=>e.classList.toggle('hide',!cond(e.dataset.show)));$('#hlSsidLbl').textContent=C.halow.mode.startsWith('mesh')?'Mesh ID':'SSID';const w=wanIf(C);$('#wanIfName').innerHTML=w==='none'?'<span class="warn">none configured</span>':'<b>'+ifName[w]+'</b>';wanLive()}
 // WAN page: a row per interface in wan.order, with its own addressing (where one uplink is the limit:
 // the primary's fields only). Rebuilt only when the rows change, so a field being typed in keeps its focus.
@@ -436,11 +454,21 @@ function wanLive(){if(!S)return;const w=S.wan,u=upl(C);$$('.wanAct').forEach(e=>
  $('#ulAbsent').innerHTML=ab.map(i=>ifName[i]+' is set as an uplink but was not found on this unit; it is ignored. Set it to Off on its page.').join('<br>');$('#ulAbsent').classList.toggle('hide',!ab.length)}
 async function loadCfg(){if(!S)try{S=await api('/api/status')}catch(e){}C=await api('/api/config');if(!C.usb)C.usb={mode:'off',offer_gateway:true,lan:{ip:'192.168.170.1',mask:'255.255.255.0',dhcp:true,dhcp_start:'192.168.170.100',dhcp_end:'192.168.170.199',lease_min:120,nat:true}};
  if(!C.wan.ifs){const a=()=>({dhcp:C.wan.dhcp,ip:C.wan.ip,mask:C.wan.mask,gw:C.wan.gw,dns1:C.wan.dns1,dns2:C.wan.dns2});Object.assign(C.wan,{order:['eth','halow','wifi'],ifs:{eth:a(),halow:a(),wifi:a()},inet_probe:'auto',probe:['1.1.1.1','8.8.8.8'],probe_s:5,fail_n:3,ok_n:3,failback_s:60,wifi_standby:'hot'})}
+ if(!C.halow.bases)Object.assign(C.halow,{bases:['','','',''],base_names:['','','',''],bases_only:false,failback:false,fail_s:40});
  buildLans();applyCaps();fill();dirty=false;$('#saveBar').classList.add('hide');if(page==='fw')renderPf();if(page==='dhcp')renderDhcp();if(page==='wizard')renderWizard()}
 // false = the user cancelled a warning
 function validate(){capsCheck();const bad=$$('[data-ip]').filter(i=>!i.closest('.hide')&&i.value&&!ipOk(i.value));if(bad.length){bad[0].focus();throw new Error('Invalid IP address: '+bad[0].value)}
- const ul=upl(C),mx=maxUl(),n=s=>s.split('.').reduce((a,b)=>a*256+Number(b),0);if(ul.length>mx)throw new Error(mx===1?'Only one interface can be the WAN uplink.':'At most '+mx+' uplinks.');
+ const ul=upl(C),mx=maxUl(),n=s=>s.split('.').reduce((a,b)=>a*256+Number(b),0);
+ // BASE list: the router's rules and texts, in its order
+ const h=C.halow,B=h.bases.map(b=>b.toUpperCase()),nb=B.filter(b=>b).length,N=Math.max(5,Math.ceil((h.fail_s+110)/60)),wd=C.sys.wan_watchdog_min;
+ B.forEach((b,i)=>{if(b&&(!/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(b)||parseInt(b,16)&1||!/[1-9A-F]/.test(b)))throw new Error('HaLow BASE '+(i+1)+': BSSID must look like AA:BB:CC:DD:EE:FF (unicast, not all zero)')});
+ if(!Number.isInteger(h.fail_s)||h.fail_s<20||h.fail_s>600)throw new Error('fail_s must be a whole number between 20 and 600');
+ if(ul.length>mx)throw new Error(mx===1?'Only one interface can be the WAN uplink.':'At most '+mx+' uplinks.');
  if(ul.length>1&&!C.sys.dns_proxy)throw new Error('Several uplinks need the DNS proxy (DHCP & DNS page).');
+ if(h.mode!=='off')B.forEach((b,i)=>B.slice(0,i).forEach((a,j)=>{if(b&&a===b)throw new Error('HaLow BASE '+(j+1)+' and BASE '+(i+1)+' have the same BSSID')}));
+ if(h.mode==='sta'){if(h.bases_only&&!nb)throw new Error('Listed BASEs only needs at least one BASE BSSID (halow.bases)');
+  if(nb&&!C.sys.dns_proxy)throw new Error('Several BASEs need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the upstream DNS can change with the BASE');
+  if(nb&&wd>=1&&wd<N)throw new Error('WAN watchdog (sys.wan_watchdog_min) must be off or at least '+N+' minutes with BASEs listed: a move between BASEs can take fail_s + 110 s')}
  // an uplink still missing a valid address or netmask is left to the router, whose answer names it
  const st=ul.map(i=>C.wan.ifs[i]).filter(a=>!a.dhcp&&ipOk(a.ip)&&ipOk(a.mask)&&n(a.ip)&&n(a.mask)),net=a=>Math.floor(n(a.ip)/(2**32-n(a.mask)));
  st.forEach((a,i)=>{if(st.slice(0,i).some(b=>n(b.ip)===n(a.ip)))throw new Error('Two uplinks use the same static IP '+a.ip+'.')});
@@ -464,12 +492,12 @@ function chanPicked(){const v=$('#hlChan').value;if(!v)return;const[ch,bw]=v.spl
 // sys.caps in /api/status says what this firmware/board supports (XIAO / Morse backend:
 // HaLow off or client only, US/CA/AU, no 2.4 GHz Wi-Fi or Ethernet). The server validates
 // the same rules; this only hides what cannot be used.
-const presetNeeds={base:['ap',1,1],remote:['sta',1,1],remotebk:['sta',1,1],wifiext:['ap',1,1],meshgw:['mesh_gw',1,1],meshpt:['mesh_point',1,1],xiaousb:['sta',0,0]};
+const presetNeeds={base:['ap',1,1],base2:['ap',1,1],remote:['sta',1,1],remotebk:['sta',1,1],wifiext:['ap',1,1],meshgw:['mesh_gw',1,1],meshpt:['mesh_point',1,1],xiaousb:['sta',0,0]};
 function caps(){return S&&S.sys&&S.sys.caps}
 function applyCaps(){const c=caps();if(!c)return;
  const keep=(sel,list)=>{const e=$(sel);[...e.options].filter(o=>!list.includes(o.value)).forEach(o=>e.removeChild(o))};
  keep('[data-k="halow.mode"]',c.halow_modes);if(c.regions)keep('[data-k="halow.region"]',c.regions);
- const lan=c.halow_modes.some(x=>x==='ap'||x==='mesh_gw');
+ const lan=c.halow_modes.some(x=>x==='ap'||x==='mesh_gw');$('#baseCap').classList.toggle('hide',!c.halow_bases);
  $$('[data-cap]').forEach(e=>e.classList.toggle('hide',e.dataset.cap==='halowlan'?!lan:c[e.dataset.cap]===false));
  $$('[data-preset]').forEach(b=>{const k=b.dataset.preset,n=presetNeeds[k];const ok=c.halow_modes.includes(n[0])&&(!n[1]||c.wifi!==false)&&(!n[2]||c.eth!==false)&&(k!=='xiaousb'||c.wifi===false)&&(k!=='remotebk'||c.max_uplinks>1);b.classList.toggle('hide',!ok)})}
 function capsCheck(){const c=caps();if(!c)return;
@@ -487,9 +515,10 @@ function applyPreset(k){const h=C.halow,w=C.wifi,e=C.eth;
  if(k==='xiaousb'){e.mode='off';h.mode='sta';w.mode='off';C.usb.mode='lan'}
  if(k==='meshpt'){e.mode='lan';h.mode='mesh_point';w.mode='ap';e.lan.ip='192.168.120.1';e.lan.dhcp_start='192.168.120.100';e.lan.dhcp_end='192.168.120.199';w.lan.ip='192.168.105.1';w.lan.dhcp_start='192.168.105.100';w.lan.dhcp_end='192.168.105.150'}
  // on remote's LAN addresses: the backup network cannot overlap a base unit's AP subnet, and Ethernet is a LAN, not a missing uplink
- if(k==='remotebk'){applyPreset('remote');w.mode='apsta';C.sys.dns_proxy=true;C.wan.order=['eth','halow','wifi'];C.wan.wifi_standby='hot'}}
+ if(k==='remotebk'){applyPreset('remote');w.mode='apsta';C.sys.dns_proxy=true;C.wan.order=['eth','halow','wifi'];C.wan.wifi_standby='hot'}
+ if(k==='base2'){applyPreset('base');if(h.region==='US'){h.channel=44;h.bw=8}h.lan.dhcp_start='192.168.150.150';h.lan.dhcp_end='192.168.150.199'}}
 function preset(k){applyPreset(k);C.wan.dhcp=true;Object.values(C.wan.ifs).forEach(i=>i.dhcp=true);fill();markDirty();renderWizard();
- toast(k==='remotebk'?'Pick the backup Wi-Fi network on the Wi-Fi page (Scan): its channel becomes the AP channel.':'Preset applied to the forms. Review, then Save & Apply.')}
+ toast(k==='remotebk'?'Pick the backup Wi-Fi network on the Wi-Fi page (Scan): its channel becomes the AP channel.':k==='base2'?'Use the same HaLow SSID and password as BASE 1, on its own channel. Set BASE 1\'s HaLow pool to .100-.149.':'Preset applied to the forms. Review, then Save & Apply.')}
 function renderWizard(){if(!C)return;const u=upl(C);const lans=[];if(C.eth.mode==='lan')lans.push('Ethernet '+C.eth.lan.ip);if(['ap','apsta'].includes(C.wifi.mode))lans.push('Wi-Fi "'+esc(C.wifi.ap_ssid)+'" '+C.wifi.lan.ip);if(['ap','mesh_gw'].includes(C.halow.mode))lans.push('HaLow "'+esc(C.halow.ssid)+'" '+C.halow.lan.ip);if(C.usb.mode==='lan')lans.push('USB '+C.usb.lan.ip);
  kv('#wzSummary',[u.length>1?['Uplinks',u.map(i=>ifShort[i]).join(' &gt; ')]:['Uplink (WAN)',ifName[wanIf(C)]],['HaLow',C.halow.mode+' — '+esc(C.halow.ssid)+' ('+C.halow.region+')'],['LAN segments',lans.join('<br>')||'none']])}
 
@@ -511,11 +540,13 @@ async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=
  const w=S.wan,m=w.multi;kv('#stWan',[['Interface',ifName[w.iface]],m&&w.iface!==w.primary&&['','<span class="warn">Running on backup uplink '+ifName[w.iface]+'</span>'],['Status',w.iface==='none'?'<span class="mut">no uplink configured</span>':yes(w.up,'connected','down'+(w.down_s?' for '+dur(w.down_s):''))],
   m&&['Health',{ok:yes(true,'ok'),checking:'<span class="mut">checking</span>',failed:yes(false,'','failed'),down:yes(false)}[w.health]+' <span class="mut">('+(w.inet_probe?'gateway and internet':'gateway')+' probe)</span>'],['Protocol',w.proto],['Address',w.ip+' / '+w.mask],['Gateway',w.gw],['DNS',w.dns1+', '+w.dns2]]);
  $('#stUplCard').classList.toggle('hide',!m);if(m)renderUpl();if(C)updateVis();
- const h=S.halow;kv('#stHalow',[['Mode','<span class="pill">'+h.mode+'</span>'],h.backend_state&&h.backend_state!=='running'&&['Backend','<span class="'+(h.backend_state==='starting'?'mut':'down')+'">'+esc(h.backend_state)+'</span>'+(h.error?' — '+esc(h.error):'')],h.started&&['Status',yes(h.connected,h.mode==='ap'?'running':'connected','not connected')],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)],h.bcf&&['BCF',esc(h.bcf)]]);
+ const h=S.halow,b=h.base;kv('#stHalow',[['Mode','<span class="pill">'+h.mode+'</span>'],h.backend_state&&h.backend_state!=='running'&&['Backend','<span class="'+(h.backend_state==='starting'?'mut':'down')+'">'+esc(h.backend_state)+'</span>'+(h.error?' — '+esc(h.error):'')],h.started&&['Status',yes(h.connected,h.mode==='ap'?'running':'connected','not connected')],
+  b&&['BASE',baseLine(b)],b&&(b.paused_by||b.error)&&['','<span class="warn">'+(b.paused_by==='crash_guard'?'BASE selector paused until restart (crash guard): any AP with this SSID may be used.':b.paused_by==='flap'?'BASE moves paused: too many in 10 min.':esc(b.error))+'</span>'],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)],h.bcf&&['BCF',esc(h.bcf)]]);
  const f=S.wifi;kv('#stWifi',[['Mode','<span class="pill">'+f.mode+'</span>'],f.ap_ssid&&['AP SSID',esc(f.ap_ssid)],f.ap_ip&&['AP address',f.ap_ip+' (ch '+f.ap_channel+')'],f.clients&&['AP clients',f.clients.length],f.sta_ssid&&['Uplink',esc(f.sta_ssid)+' — '+yes(f.sta_connected,'connected','not connected')],f.sta_rssi!=null&&['Uplink signal',f.sta_rssi+' dBm, ch '+f.sta_channel]]);
  const e=S.eth;kv('#stEth',[['Mode','<span class="pill">'+e.mode+'</span>'],e.mode!=='off'&&['Chip',e.present?esc((e.chip||'').toUpperCase())+' detected':'<span class="down">not detected</span>'],e.present&&['Link',e.link_detect===false?(e.w5100&&!e.w5100.alive?yes(false,'','chip not answering'):'not reported by the W5100'):yes(e.link,e.speed+' Mbps '+(e.full_duplex?'full':'half')+' duplex')],e.w5100&&['Frames',e.w5100.rx_frames+' in / '+e.w5100.tx_frames+' out'+(e.w5100.rx_errors+e.w5100.tx_errors?', '+(e.w5100.rx_errors+e.w5100.tx_errors)+' errors':'')],e.present&&['IP',e.ip],e.mac&&['MAC',e.mac]]);
  const u=S.usb||{mode:'off'};kv('#stUsb',[['Mode','<span class="pill">'+esc(u.mode)+'</span>'],u.paused&&['Paused',(u.paused==='safe_mode'?'safe mode after repeated crashes':'reboot for flashing')+' <span class="mut">(USB-Serial/JTAG port active; the next reset turns USB networking back on)</span>'],u.mode==='lan'&&!u.paused&&['Host',u.error?'<span class="down">'+esc(u.error)+'</span>':!u.started?'<span class="mut">starting</span>':yes(u.link,'connected',u.suspended?'suspended':u.mounted?'attached, interface not active':'not connected')],u.mode==='lan'&&['Address',esc(u.ip)+(u.offer_gateway===false?' <span class="mut">(no gateway offered)</span>':'')],u.mode==='lan'&&['Frames',u.rx_frames+' in / '+u.tx_frames+' out'+(u.tx_drops||u.rx_drops?', '+(u.tx_drops+u.rx_drops)+' dropped':'')],u.stall_resets&&['Stall resets',u.stall_resets],u.host_mac&&['Host MAC',esc(u.host_mac)],u.mac&&['Router MAC',esc(u.mac)]]);
  if(page==='usb'){$('#usbLive').innerHTML=$('#stUsb').innerHTML;table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
+ $('#stBaseCard').classList.toggle('hide',!b);if(b)renderBases(b);
  table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
  if(page==='clients'){try{K=await api('/api/clients')}catch(e){K=null}renderClients()}}
 // Overview with several uplinks in use: their states and probe results, and "Use now" (until the next restart)
@@ -527,6 +558,12 @@ function renderUpl(){const w=S.wan,ul=S.uplinks||[];
    [x.state==='absent'?'interface not found':x.state==='cold'?'connects only when needed':esc(x.reason),x.overlap&&'subnet overlaps the '+x.overlap,ok('gw',x.gw_ok,x.gw_rtt_ms),ok('internet',x.inet_ok,x.inet_rtt_ms),x.failback_in_s!=null&&'failback in '+x.failback_in_s+' s',x.fault&&x.fault!=='none'&&'test fault: '+x.fault].filter(s=>s).join(' · ')||'—',
    ago(x.since_s),!x.active&&['healthy','checking'].includes(x.state)?`<button class="btn" onclick="useUl('${x.iface}')">Use now</button>`:'']}))}
 async function useUl(i){try{await post('/api/uplink/use?iface='+i);toast(i==='auto'?'Back to automatic uplink selection.':'Using '+ifName[i]+' until the next restart.');refresh()}catch(e){toast(e.message,true)}}
+// several BASEs (halow.base): one chosen by hand is kept until Automatic, a failure there or a restart
+function baseLine(b){return(b.name?esc(b.name)+' ':b.idx?'BASE '+b.idx+' ':'')+'<span class="mut">'+esc(b.bssid!=='00:00:00:00:00:00'?b.bssid:b.pin)+'</span> <span class="pill '+(b.state==='on_base'&&b.health==='ok'?'ok':['paused','no_candidate'].includes(b.state)?'bad':'')+'">'+b.state.replace(/_/g,' ')+'</span> '+yes(b.health==='ok',b.health,b.health)+(b.manual?' <span class="mut">(chosen by hand)</span>':'')}
+function renderBases(b){table('#stBases',['BASE','BSSID','Ch','Signal','State',''],(b.cands||[]).map(c=>[c.name?esc(c.name):c.idx?'BASE '+c.idx:'<span class="mut">not listed</span>',esc(c.bssid),c.chan||'—',c.rssi!=null?c.rssi+' dBm':'—',
+  c.current?'<span class="pill ok">current</span>':c.bl_s?'<span class="pill bad">blacklisted '+c.bl_s+' s ('+esc(c.bl_why)+')</span>':c.seen==='absent'?'<span class="pill off">absent</span>':c.seen==='unknown'?'<span class="pill off">not seen</span>':'<span class="pill">standby</span>',
+  c.current?'':`<button class="btn" onclick="baseSw('${c.idx||esc(c.bssid)}')">Use</button>`]));$('#baseAuto').classList.toggle('hide',!b.manual)}
+async function baseSw(t){try{const r=await post('/api/halow/switch?to='+encodeURIComponent(t));toast(r.note||(r.manual?'Moving to '+(r.name||r.pin)+'.':'Back to automatic BASE selection.'));refresh()}catch(e){toast(e.message,true)}}
 
 // ---------- clients ----------
 // Same shape as /api/clients, built from /api/status (older firmware, or the request failed)
@@ -564,7 +601,19 @@ function renderClients(){if(!S)return;const k=K&&Array.isArray(K.devices)?K:clie
  table('#clLeases',['Interface','Hostname','MAC','IP','Connected through','Last DHCP'],dv.filter(d=>d.dhcp).map(d=>[esc(ifName[d.iface]||d.iface),hostCell(d),esc(d.mac),esc(d.ip)||'—',through(k,d),d.lease_s!=null?ago(d.lease_s):'—']),'No leases yet')}
 
 // ---------- tools ----------
-async function scanHalow(){table('#halowScan',[],[],'Scanning...');try{const r=await api('/api/scan/halow');if(r.error)throw new Error(r.error);table('#halowScan',['SSID','BSSID','Ch','RSSI','Noise','Security',''],r.results.map(n=>[esc(n.ssid),n.bssid,n.channel||'—',n.rssi+' dBm',n.noise+' dBm',n.security,`<button class="btn" data-s="${esc(n.ssid)}" onclick="useHalow(this.dataset.s)">Use</button>`]),'No networks found')}catch(e){table('#halowScan',[],[],esc(e.message))}}
+// a client's background scan: poll every 2 s for up to 70 s; a busy start (409 ending in "try again", not "try again later") is retried in 3 s
+async function scanHalowAsync(){const t=Date.now(),w=s=>new Promise(f=>setTimeout(f,s));let g=0;
+ while(Date.now()-t<7e4){let r;try{r=await api('/api/scan/halow?async=1'+(g?'':'&start=1'))}catch(e){if(g||!/try again$/.test(e.message))throw e;await w(3000);continue}
+  if(r.state==='failed'||r.state==='idle'||!g&&r.error)throw new Error(r.error||'scan failed');if(!g)g=r.gen;else if(r.gen>=g&&(r.state==='ok'||r.state==='terminated')){if(!r.results.length&&r.state==='terminated')throw new Error('scan rejected (radio busy, try again)');return r.results}await w(2000)}
+ throw new Error('scan timed out')}
+async function scanHalow(){pickRow=-1;table('#halowScan',[],[],'Scanning...');try{const a=(caps()||{}).halow_scan_async&&C.halow.mode==='sta',r=a?{results:await scanHalowAsync()}:await api('/api/scan/halow');if(r.error)throw new Error(r.error);table('#halowScan',['SSID','BSSID','Ch','RSSI','Noise','Security',''],r.results.map(n=>[esc(n.ssid),n.bssid,n.channel||'—',n.rssi+' dBm',n.noise+' dBm',n.security,`<button class="btn" data-s="${esc(n.ssid)}" onclick="useHalow(this.dataset.s)">Use</button>`+(a&&n.ssid===C.halow.ssid?' '+baseBtn(n,'Add as BASE'):'')]),'No networks found')}catch(e){table('#halowScan',[],[],esc(e.message))}}
+// Add fills BASE row pickRow (Diagnostics: the first empty one)
+let pickRow=-1;
+async function basePick(i){pickRow=i;table('#basePick',[],[],'Scanning...');try{const r=await scanHalowAsync();table('#basePick',['SSID','BSSID','Ch','RSSI',''],r.map(n=>[esc(n.ssid),esc(n.bssid),n.channel||'—',n.rssi+' dBm',baseBtn(n,'Add')]),'No networks found')}catch(e){table('#basePick',[],[],esc(e.message))}}
+function baseBtn(n,l){return`<button class="btn"${n.ssid===C.halow.ssid?'':' style="opacity:.5"'} data-b="${esc(n.bssid)}" data-c="${+n.channel||0}" data-s="${esc(n.ssid)}" onclick="baseAdd(this.dataset)">${l}</button>`}
+function baseAdd(d){const h=C.halow,b=d.b.toUpperCase(),i=pickRow>=0?pickRow:h.bases.findIndex(x=>!x);if(d.s!==h.ssid)return toast('This BASE uses SSID '+d.s+'; set the HaLow SSID first',true);
+ if(h.bases.some((x,j)=>j!==i&&x.toUpperCase()===b))return toast('Already listed.',true);if(i<0)return toast('No empty BASE row.',true);
+ h.bases[i]=b;h.base_names[i]=+d.c?'ch '+d.c:'';fill();markDirty();if(page!=='halow')go('halow');toast('Review, then Save & Apply.')}
 function useHalow(s){C.halow.ssid=s;C.halow.mode='sta';fill();markDirty();go('halow');toast('HaLow set to client of "'+s+'". Enter the password, then Save.')}
 async function scanWifi(){table('#wifiScan',[],[],'Scanning...');try{const r=await api('/api/scan/wifi');if(r.error)throw new Error(r.error);table('#wifiScan',['SSID','Ch','RSSI','Security',''],r.results.sort((a,b)=>b.rssi-a.rssi).map(n=>[esc(n.ssid),n.channel,n.rssi+' dBm',n.open?'open':'secured',`<button class="btn" onclick="useWifi(this.dataset.s,${+n.channel})" data-s="${esc(n.ssid)}">Use</button>`]),'No networks found')}catch(e){table('#wifiScan',[],[],esc(e.message))}}
 // AP + client: the radio is shared and the client looks for its network on the AP's channel only, so the AP follows it

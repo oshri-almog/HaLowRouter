@@ -20,6 +20,9 @@
  *   loadSavedConfig(text, board, backend)   configLoad(): {cfg, warning} for a saved JSON text (repairs it)
  *   wanIf(cfg)                   the configured primary uplink: 'eth' | 'wifi' | 'halow' | 'none' (configWanIf)
  *   uplinks(cfg)                 the configured uplinks in wan.order (configUplinks)
+ *   halowBases(cfg)              how many BSSIDs halow.bases lists (configHalowBases)
+ *   halowDefaultCreds(cfg)       the HaLow SSID or password is the factory one (configHalowDefaultCreds)
+ *   baseWdMinMinutes(cfg)        the shortest WAN watchdog other than off with BASEs listed (configBaseWdMinMinutes)
  * board is 'rc32' (all features) or 'xiao' (HaLow off/sta, US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet,
  * USB LAN). backend is the HaLow backend: 'heltec' (default; up to 3 uplinks) or 'morse' (HaLow off/sta,
  * one uplink); the XIAO always runs 'morse'.
@@ -29,6 +32,8 @@
   var HLR = window.HLR = window.HLR || {};
 
   var MAX_PORT_FORWARDS = 16;
+  var HLR_BASES = 4;   // BASEs a HaLow client can list (halow.bases)
+  var HALOW_DEFAULT_SSID = 'HaLowRouter', HALOW_DEFAULT_PASS = 'halowrouter';   // the factory HaLow network
   var WIFI_MAX_CHANNEL = 11;   // no Wi-Fi country set: the driver's world-safe default allows 1-11
   var MAC_SUFFIX = { rc32: 'DDC4', xiao: '5E10' };   // sample MAC suffixes (hostname / AP SSID)
 
@@ -278,6 +283,24 @@
   function sameField(k, a, b) { return k === 'dhcp' ? a === b : ipNorm(a) === ipNorm(b); }   // one UL_KEYS field
   function sameAddr(a, b) { return UL_KEYS.every(function (k) { return sameField(k, a[k], b[k]); }); }
 
+  // ---- several BASEs (configHalowBases / configHalowDefaultCreds / configBaseWdMinMinutes) ----
+
+  // A BSSID as the firmware keeps it (6 bytes) and prints it: upper case, '' when empty or all zero
+  function bssidStr(s) {
+    s = typeof s === 'string' ? cstr(s) : '';
+    return /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/.test(s) && /[1-9A-Fa-f]/.test(s) ? asciiUpper(s) : '';
+  }
+  function halowBases(c) {
+    var n = 0, b = c.halow.bases || [];
+    for (var i = 0; i < HLR_BASES; i++) if (bssidStr(b[i])) n++;
+    return n;
+  }
+  // Any AP with these could capture a remote that does not keep to its listed BASEs.
+  function halowDefaultCreds(c) { return c.halow.ssid === HALOW_DEFAULT_SSID || c.halow.pass === HALOW_DEFAULT_PASS; }
+  // A move takes at most fail_s, the pin wait (50 s) and 60 s of association slack. The WAN
+  // watchdog (WAN down for N minutes) must not restart a remote in the middle of one.
+  function baseWdMinMinutes(c) { var m = Math.floor((c.halow.fail_s + 110 + 59) / 60); return m < 5 ? 5 : m; }
+
   // ---- defaults (configDefaults) ----
 
   function lanDefaults(third) {
@@ -308,8 +331,10 @@
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20 },
       wifi: { mode: 'ap', ap_ssid: 'HaLowRouter-' + suffix, ap_pass: 'halowsetup', ap_channel: 6, ap_hidden: false,
               ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0 },
-      halow: { mode: 'ap', region: 'US', ssid: 'HaLowRouter', pass: 'halowrouter', channel: 28, bw: 8, max_stas: 8,
-               tx_power_dbm: 0, beacon_tu: 0, dtim: 0, lan: lanDefaults(150), mesh_peers: ['', '', '', ''] },
+      halow: { mode: 'ap', region: 'US', ssid: HALOW_DEFAULT_SSID, pass: HALOW_DEFAULT_PASS, channel: 28, bw: 8, max_stas: 8,
+               tx_power_dbm: 0, beacon_tu: 0, dtim: 0, lan: lanDefaults(150), mesh_peers: ['', '', '', ''],
+               // no BASEs listed: the BASE selector stays off (the same on every board and backend)
+               bases: ['', '', '', ''], base_names: ['', '', '', ''], bases_only: false, failback: false, fail_s: 40 },
       usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(170) },
       port_forwards: []
     };
@@ -401,8 +426,12 @@
   function toJson(cin, includeSecrets) {
     var c = canon(cin, looksXiao(cin) ? 'xiao' : 'rc32');
     var s = c.sys, e = c.eth, f = c.wifi, h = c.halow, u = c.usb;
-    var peers = [];
+    var peers = [], bases = [], names = [];
     for (var i = 0; i < 4; i++) peers.push(h.mesh_peers && typeof h.mesh_peers[i] === 'string' ? h.mesh_peers[i] : '');
+    for (i = 0; i < HLR_BASES; i++) {
+      bases.push(bssidStr(h.bases && h.bases[i]));
+      names.push(h.base_names && typeof h.base_names[i] === 'string' ? h.base_names[i] : '');
+    }
     return {
       sys: { hostname: s.hostname, admin_user: s.admin_user, admin_pass: includeSecrets ? s.admin_pass : '', ntp: s.ntp,
              tz: s.tz, remote_admin: !!s.remote_admin, dns_proxy: !!s.dns_proxy, dns1: ipNorm(s.dns1), dns2: ipNorm(s.dns2),
@@ -416,7 +445,8 @@
               tx_power_qdbm: f.tx_power_qdbm },
       halow: { mode: h.mode, region: h.region, ssid: h.ssid, pass: h.pass, channel: h.channel, bw: h.bw,
                max_stas: h.max_stas, tx_power_dbm: h.tx_power_dbm, beacon_tu: h.beacon_tu, dtim: h.dtim,
-               lan: lanToJson(h.lan), mesh_peers: peers },
+               lan: lanToJson(h.lan), mesh_peers: peers, bases: bases, base_names: names, bases_only: !!h.bases_only,
+               failback: !!h.failback, fail_s: h.fail_s },
       usb: { mode: u.mode, offer_gateway: !!u.offer_gateway, lan: lanToJson(u.lan) },
       port_forwards: (c.port_forwards || []).map(function (p) {
         return { enabled: !!p.enabled, name: p.name, proto: p.proto === 'udp' ? 'udp' : 'tcp', ext_port: p.ext_port,
@@ -580,6 +610,21 @@
         var m = h.mesh_peers[i] || '';
         if (m && !isMac(m)) return 'mesh peer ' + (i + 1) + ': MAC must look like AA:BB:CC:DD:EE:FF (unicast)';
       }
+      // Several BASEs: no BSSID twice in any HaLow mode, but only a station uses the list (an AP or
+      // a mesh node ignores it), so the BASE selector's own rules apply to a station only
+      for (i = 0; i < HLR_BASES; i++)
+        for (j = 0; j < i; j++)
+          if (bssidStr(h.bases[i]) && bssidStr(h.bases[i]) === bssidStr(h.bases[j]))
+            return 'HaLow BASE ' + (j + 1) + ' and BASE ' + (i + 1) + ' have the same BSSID';
+      if (h.mode === 'sta') {
+        var nb = halowBases(c), wdMin = baseWdMinMinutes(c);
+        if (h.bases_only && !nb) return 'Listed BASEs only needs at least one BASE BSSID (halow.bases)';
+        if (nb && !s.dns_proxy)
+          return 'Several BASEs need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the upstream DNS can change with the BASE';
+        if (nb && s.wan_watchdog_min && s.wan_watchdog_min < wdMin)
+          return 'WAN watchdog (sys.wan_watchdog_min) must be off or at least ' + wdMin +
+                 ' minutes with BASEs listed: a move between BASEs can take fail_s + 110 s';
+      }
     }
     if (e.mode !== 'off') {
       if (e.spi_mhz < 1 || e.spi_mhz > 40) return 'Ethernet SPI clock must be 1-40 MHz (the W5100 is capped at 13 MHz)';
@@ -631,6 +676,20 @@
   var USB_MODES = ['off', 'lan'];
   var ETH_CHIPS = ['auto', 'w5500', 'w5100'];
   function modeFrom(list, s) { var l = asciiLower(s); return list.indexOf(l) >= 0 ? l : null; }
+  // halow.bases / halow.base_names: an array of at most HLR_BASES strings
+  function baseList(a) { return a.t === 'a' && a.v.length <= HLR_BASES && a.v.every(function (x) { return x.t === 's'; }); }
+  // A BASE label (baseNameCpy): control characters dropped, then cut to 15 bytes without splitting
+  // a UTF-8 character.
+  function baseName(s) {
+    s = cstr(s).replace(/[\x01-\x1f\x7f]/g, '');
+    var out = '', n = 0;
+    for (var i = 0; i < s.length;) {
+      var w = charBytes(s, i);
+      if (n + w[0] > 15) break;
+      out += s.substr(i, w[1]); n += w[0]; i += w[1];
+    }
+    return out;
+  }
 
   // Every section of root on top of base: type and range checks only (parseInto), then -> {cfg, blen} | {err}.
   // posted: a user's change on top of the running config (POST /api/config), not a saved config.
@@ -808,6 +867,28 @@
           c.halow.mesh_peers[i] = pv && pv.t === 's' ? scpy(pv.v, 18) : '';
         }
       }
+      // Several BASEs: a list replaces all its entries, the missing ones become empty
+      var bl = item(o, 'bases'), nl = item(o, 'base_names'), b, list;
+      if (ok && bl) {
+        if (!baseList(bl)) { err = 'halow.bases must be an array of up to ' + HLR_BASES + ' BSSID strings'; ok = false; }
+        for (b = 0, list = []; ok && b < HLR_BASES; b++) {
+          var bs = bl.v[b] ? cstr(bl.v[b].v) : '';
+          if (bs && (!isMac(bs) || !bssidStr(bs))) {
+            err = 'HaLow BASE ' + (b + 1) + ': BSSID must look like AA:BB:CC:DD:EE:FF (unicast, not all zero)';
+            ok = false;
+          }
+          list.push(bssidStr(bs));
+        }
+        if (ok) c.halow.bases = list;
+      }
+      if (ok && nl) {
+        if (!baseList(nl)) { err = 'halow.base_names must be an array of up to ' + HLR_BASES + ' strings'; ok = false; }
+        for (b = 0, list = []; ok && b < HLR_BASES; b++) list.push(baseName(nl.v[b] ? nl.v[b].v : ''));
+        if (ok) c.halow.base_names = list;
+      }
+      getBool(o, 'bases_only', c.halow, 'bases_only');
+      getBool(o, 'failback', c.halow, 'failback');
+      ok = ok && getNum(o, 'fail_s', c.halow, 'fail_s', 20, 600);
     }
     if (ok && (o = item(root, 'usb'))) {
       if (!isObj(o)) { err = 'usb must be an object'; ok = false; }
@@ -949,6 +1030,21 @@
             if (fixed) fixed += ', ';
             fixed += 'DNS proxy turned on (needed with several uplinks)';
           }
+          // A HaLow client with BASEs listed: the DNS proxy (unless the rule above already turned it
+          // on) and a WAN watchdog long enough for a move between BASEs
+          if (t.halow.mode === 'sta' && halowBases(t)) {
+            var wdMin = baseWdMinMinutes(t);
+            if (!t.sys.dns_proxy && wans <= 1) {
+              jsonSet(jsonSection(root, 'sys'), 'dns_proxy', { t: 'b', v: true });
+              if (fixed) fixed += ', ';
+              fixed += 'DNS proxy turned on (needed with several BASEs)';
+            }
+            if (t.sys.wan_watchdog_min && t.sys.wan_watchdog_min < wdMin) {
+              jsonSet(jsonSection(root, 'sys'), 'wan_watchdog_min', { t: 'n', v: wdMin });
+              if (fixed) fixed += ', ';
+              fixed += 'WAN watchdog raised to ' + wdMin + ' min (needed with several BASEs)';
+            }
+          }
         }
         if (!fixed) continue;
       }
@@ -967,6 +1063,18 @@
         if (h) {
           var hk = addItem(keep, 'halow', { t: 'o', k: [], v: [] });
           ['mode', 'region', 'ssid', 'pass', 'channel', 'bw'].forEach(function (k) { if ((x = item(h, k))) addItem(hk, k, dup(x)); });
+          // the BASE list too, so a remote keeps to its BASEs: an invalid, zero or repeated entry
+          // becomes empty (the names, bases_only, failback and fail_s go back to their defaults)
+          var bl = item(h, 'bases');
+          if (bl && bl.t === 'a') {
+            var bk = addItem(hk, 'bases', { t: 'a', v: [] }), kept = [];
+            for (var b = 0; b < HLR_BASES; b++) {
+              var bv = bl.v[b], bs = bv && bv.t === 's' ? cstr(bv.v) : '';
+              bs = isMac(bs) && kept.indexOf(bssidStr(bs)) < 0 ? bssidStr(bs) : '';
+              if (bs) kept.push(bs);
+              bk.v.push({ t: 's', v: bs });
+            }
+          }
         }
         if (w) {
           var wk = addItem(keep, 'wifi', { t: 'o', k: [], v: [] });
@@ -1056,4 +1164,7 @@
 
   HLR.wanIf = function (c) { return primaryOf(c); };
   HLR.uplinks = function (c) { return uplinksOf(c); };
+  HLR.halowBases = function (c) { return halowBases(c); };
+  HLR.halowDefaultCreds = function (c) { return halowDefaultCreds(c); };
+  HLR.baseWdMinMinutes = function (c) { return baseWdMinMinutes(c); };
 })();

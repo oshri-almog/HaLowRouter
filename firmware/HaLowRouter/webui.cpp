@@ -14,6 +14,7 @@
 #include "usbnet.h"
 #include "imgtag.h"
 #include "uplinks.h"
+#include "basesel.h"
 
 static WebServer server(80);
 static uint32_t s_rebootAt = 0;
@@ -372,7 +373,18 @@ void webBegin() {
   server.on("/api/config", HTTP_GET, handleConfigGet);
   server.on("/api/config", HTTP_POST, handleConfigPost);
   server.on("/api/channels", HTTP_GET, [] { if (checkAuth()) sendJson(netChannelsJson(server.arg("region").c_str())); });
-  server.on("/api/scan/halow", HTTP_GET, [] { if (checkPost()) sendJson(netHalowScanJson()); });
+  // async=1: the scan engine without blocking (start=1 starts a web scan, else the latest scan's
+  // state and results); without it the blocking scan
+  server.on("/api/scan/halow", HTTP_GET, [] {
+    if (!checkPost()) return;
+    if (server.arg("async") != "1") {
+      sendJson(netHalowScanJson());
+      return;
+    }
+    int code = 200;
+    String body = netHalowScanAsyncJson(server.arg("start") == "1", code);
+    sendJson(body, code);
+  });
   server.on("/api/scan/wifi", HTTP_GET, [] { if (checkPost()) sendJson(netWifiScanJson()); });
   server.on("/api/ping", HTTP_GET, handlePing);
   // "Use now": pins the active uplink until the next restart; "auto" clears the pin
@@ -390,6 +402,18 @@ void webBegin() {
     }
     // a pin takes over on the next loop pass; after "auto" the engine decides there too
     sendJson(String("{\"ok\":true,\"active\":\"") + wanIfName(w != WAN_NONE ? w : netActiveWan()) + "\"}");
+  });
+  // BASE selector: move to a listed BASE (1-4), a BSSID seen recently or the next BASE, or back
+  // to automatic selection (to=auto); 400 for a bad `to`, 409 when the state refuses it
+  server.on("/api/halow/switch", HTTP_POST, [] {
+    if (!checkPost()) return;
+    String err, ok;
+    int code = 200;
+    if (!baseSelSwitch(server.arg("to").c_str(), err, code, &ok)) {
+      sendErr(err, code);
+      return;
+    }
+    sendJson(ok);
   });
   server.on("/api/log", HTTP_GET, [] {
     if (!checkAuth()) return;

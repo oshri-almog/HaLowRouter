@@ -27,6 +27,7 @@
 struct cJSON;
 
 void memguardHalowUp();           // the HaLow chip booted: its UMAC stats can be read
+void memguardTxHold(bool on);     // while on, new HaLow TX data frames are refused (station restart)
 void memguardJson(cJSON *obj);    // fills the status "mem" object
 bool memguardChanged();           // counters changed since the last call (debug logging)
 void memguardLog();               // one log line with the counters

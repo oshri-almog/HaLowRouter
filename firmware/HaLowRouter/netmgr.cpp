@@ -36,6 +36,8 @@
 #include "dnsproxy.h"
 #include "uplink_wrap.h"
 #include "uplinks.h"
+#include "ulprobe.h"
+#include "basesel.h"
 #include <esp_heap_caps.h>
 #if HLR_HALOW_MORSE
 #include <bootloader_random.h>
@@ -892,6 +894,7 @@ static void halowBegin() {
   p.dns1 = wan.dns1;
   p.dns2 = wan.dns2;
   p.txPowerDbm = h.txPowerDbm;
+  p.pinned = baseSelBootPin(p.bssid);   // the BASE selector's boot pin (false: any AP with the SSID)
   HalowM.beginSta(p, halowEvent, 10000);   // <= 10 s, then setup() continues regardless
   memset(p.pass, 0, sizeof(p.pass));
   logf("halow: STA '%s' region %s (%s), Morse backend %s", h.ssid, h.region, wan.dhcp ? "DHCP" : "static",
@@ -992,7 +995,9 @@ static void halowBegin() {
       if (esp_event_handler_register(HLR_STA_EVENTS, 0, halowReconcile, nullptr) != ESP_OK)
         logf("halow: STA reconcile handler not registered");
       halowStaSetChannelList(mmwlan_lookup_regulatory_domain(get_regulatory_db(), h.region));
-      enum mmwlan_status st = halowStaStart(h.ssid, h.pass, nullptr, heltecStaSink);
+      uint8_t pin[6];   // the BASE selector's boot pin (false: any AP with the SSID)
+      bool pinned = baseSelBootPin(pin);
+      enum mmwlan_status st = halowStaStart(h.ssid, h.pass, pinned ? pin : nullptr, heltecStaSink);
       ok = true;   // a failed enable is retried by halowStaService()
       logf("halow: STA connecting to '%s' region %s (%s), scan back-off <= %u s%s", h.ssid, h.region,
            wan.dhcp ? "DHCP" : "static", (unsigned)HLR_HALOW_SCAN_LIMIT_S, st == MMWLAN_SUCCESS ? "" : ", enable FAILED");
@@ -1082,7 +1087,7 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
 RTC_NOINIT_ATTR static uint32_t s_rstMagic;
 RTC_NOINIT_ATTR static uint32_t s_rstCause;
 RTC_NOINIT_ATTR static uint32_t s_rstUptime;
-static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota"};
+static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota", "dfu"};
 static uint8_t s_lastRstCause = RST_NONE;   // the record this boot started from (RST_NONE = none)
 static uint32_t s_lastRstUptime = 0;
 
@@ -1096,10 +1101,18 @@ static void restartRecordTake() {
   s_rstMagic = 0;
 }
 
-void netRestart(uint8_t cause) {
+// The record alone. Every deliberate restart writes one, so a software reset without a record
+// is an MMOSAL assert (or `halowtest guard`).
+void netRestartRecord(uint8_t cause) {
   s_rstMagic = RST_MAGIC;
   s_rstCause = cause;
   s_rstUptime = millis() / 1000;
+}
+
+uint8_t netLastRestartCause() { return s_lastRstCause; }
+
+void netRestart(uint8_t cause) {
+  netRestartRecord(cause);
   delay(200);   // let the last log line / serial reply / HTTP response out
   ESP.restart();
 }
@@ -1166,6 +1179,7 @@ static uint32_t halowStuckMs() {
 // Several uplinks with another one healthy (halowWdEscalate): HaLow stuck this long restarts
 // the unit if HaLow is the uplink to use; a backup HaLow is re-associated this often instead.
 static const uint32_t WD_STUCK_RESTART_MS = 600000;
+static_assert(BS_STUCK_REBOOT_S * 1000UL == WD_STUCK_RESTART_MS, "the BASE selector's stuck restart is this one");
 static uint32_t s_halowLastReassoc = 0;   // millis() of the last re-association attempt
 static uint8_t s_wdEscLogged = 0;         // the escalation line logged this episode: 1 restart planned, 2 backup
 
@@ -1183,12 +1197,56 @@ static void halowWdRestart(const char *why) {
   }
 }
 
-// owner of the STA calls: the loop task on Heltec, the halow task (queued) on Morse
-static bool halowReassociate() {
+// The STA driver calls of the watchdog and the BASE selector (basesel.cpp has no backend #if):
+// made here in the loop task on Heltec (its owner), queued to the halow task on Morse.
+bool netHalowRunning() {
 #if HLR_HALOW_MORSE
-  return HalowM.reassociate();
+  return HalowM.state() == HalowMorseClass::RUNNING;
 #else
-  return halowStaReassociate("watchdog") == MMWLAN_SUCCESS;
+  return s_halowStarted && cfg.halow.mode == HALOW_STA && halowStaRunning();
+#endif
+}
+
+bool netHalowRetarget(const uint8_t b[6]) {
+#if HLR_HALOW_MORSE
+  return HalowM.retarget(b);   // queued (MSG_TARGET); false: not running or the queue is full
+#else
+  if (!s_halowStarted) return false;
+  halowStaSetTarget(b);
+  // UNAVAILABLE = not running or held: nothing changed. Any other failure is a failed enable,
+  // which halowStaService retries with the new pin already in s_args, so it counts as accepted
+  // (as a queued Morse request does)
+  return halowStaApplyTarget() != MMWLAN_UNAVAILABLE;
+#endif
+}
+
+bool netHalowSelScan() {
+  if (!netHalowRunning() || !halowScanClaim(HSO_SEL)) return false;
+#if HLR_HALOW_MORSE
+  bool ok = HalowM.selScan();   // MSG_SCAN_SEL: the halow task starts it
+#else
+  bool ok = halowScanStart(HSO_SEL, true, BS_SCAN_DWELL_MS) == MMWLAN_SUCCESS;
+#endif
+  if (!ok) halowScanRelease(HSO_SEL);   // a claim that never started (a no-op once the engine ran it)
+  return ok;
+}
+
+bool netHalowReassociate(const char *why, bool fromSelector) {
+#if HLR_HALOW_MORSE
+  (void)why;
+  bool ok = HalowM.reassociate(fromSelector ? REASSOC_SEL : REASSOC_WD);
+#else
+  bool ok = s_halowStarted && halowStaReassociate(why) == MMWLAN_SUCCESS;
+#endif
+  if (ok && fromSelector) s_wdReassocs++;   // the watchdog's own call site counts its own
+  return ok;
+}
+
+uint32_t netHalowQueueDrops() {
+#if HLR_HALOW_MORSE
+  return HalowM.queueDrops();
+#else
+  return 0;
 #endif
 }
 
@@ -1246,7 +1304,7 @@ static void halowWdEscalate(const char *why) {
 }
 
 // One check while HaLow is watched: ok = its gateway answered the ping (several uplinks:
-// uplinksHalowDataOk). True when it started a re-association: the link is going down, so
+// ulProbeHalowDataOk). True when it started a re-association: the link is going down, so
 // no new check this tick.
 static bool halowGwResult(bool ok) {
   if (s_wdMagic != WD_MAGIC) { s_wdMagic = WD_MAGIC; s_wdRestarts = 0; }   // power-on: RTC RAM is random
@@ -1272,7 +1330,7 @@ static bool halowGwResult(bool ok) {
       s_wdReassocTried = true;
       s_gwFails = 0;
       logf("halow: %s", why);   // halow_sta.cpp logs the re-association itself
-      bool started = halowReassociate();
+      bool started = netHalowReassociate("watchdog", false);
       uint32_t t = millis();
       s_halowLastReassoc = t ? t : 1;
       if (started) {
@@ -1289,7 +1347,27 @@ static bool halowGwResult(bool ok) {
   return false;
 }
 
+// The HaLow watchdog while the BASE selector runs (every 10 s): no ping and no watchdog
+// re-association (every BASE move is a fresh association, and no_candidate re-associates); a
+// restart only after BS_STUCK_REBOOT_S associated and linked without data, judged by a working
+// probe engine, and only when HaLow is the uplink to use (still the capped restart).
+static void halowWdSelector() {
+#if HLR_HALOW_MORSE
+  (void)HalowM.takeReassocFailed();   // set only by watchdog re-associations, none of which run here
+#endif
+  s_gwFails = 0;
+  s_wdReassocAt = 0;
+  if (ulProbeEngine(WAN_HALOW) != ULP_OK) return;              // cannot judge data: never restart blind
+  if (ulProbeHalowDataOk()) { halowGwResult(true); return; }   // clears restarts, gave_up, F2's stuck clock
+  if (baseSelStuckS() >= BS_STUCK_REBOOT_S && uplinksHalowIsTop())
+    halowWdRestart("associated to BASEs for 10 min without data");
+}
+
 static void halowLinkCheck() {
+  if (baseSelActive()) {   // the BASE selector's rules instead (F2's clock stays at 0 meanwhile)
+    halowWdSelector();
+    return;
+  }
 #if HLR_HALOW_MORSE
   // the queued re-association could not enable the station: restart now, as on Heltec
   if (HalowM.takeReassocFailed() && s_wdReassocAt) {
@@ -1322,7 +1400,7 @@ static void halowLinkCheck() {
     if (watching && halowGwResult(s_gwPingOk)) return;   // re-associating: no probe this tick
   } else if (s_gwProbeDue) {
     s_gwProbeDue = false;
-    if (watching && halowGwResult(uplinksHalowDataOk())) return;
+    if (watching && halowGwResult(ulProbeHalowDataOk())) return;
   }
   if (!watching) {
     s_gwFails = 0;   // s_wdReassocTried stays set on purpose
@@ -1378,6 +1456,15 @@ static int32_t halowWdRebootIn() {
   uint32_t left = 4 - (s_gwFails < 4 ? s_gwFails : 4);   // failed checks still needed
   uint32_t checks = reassocDue ? left * 10 + 10 + 40 : (left <= 1 ? 0 : left * 10);
   return (int32_t)(clock > checks ? clock : checks);
+}
+
+// The same while the BASE selector runs (status only, halowWdSelector decides): the stuck
+// restart BS_STUCK_REBOOT_S into the selector's stuck clock, -1 while none is ahead
+static int32_t halowWdSelectorRebootIn(uint32_t stuckS) {
+  if (!stuckS || ulProbeEngine(WAN_HALOW) != ULP_OK || !uplinksHalowIsTop() ||
+      (s_wdMagic == WD_MAGIC && s_wdRestarts >= WD_MAX_RESTARTS))
+    return -1;
+  return stuckS >= BS_STUCK_REBOOT_S ? 0 : (int32_t)(BS_STUCK_REBOOT_S - stuckS);
 }
 
 // tcpip thread. Every BASE answers on the same gateway IP with its own MAC: drop the
@@ -1489,6 +1576,8 @@ void netBegin() {
   memset(s_leases, 0, sizeof(s_leases));
   Network.onEvent(onNetEvent);
   uplinksInit();
+  // the health probes' state: for the uplink engine (F2's own rule) or the BASE selector
+  if (configUplinks(cfg) >= 2 || baseSelConfigured()) ulProbeInit();
   s_activeWan = configWanIf(cfg);   // until uplinksDecide() knows which interfaces started
   {
     WanIf ul[WAN_IF_COUNT];
@@ -1512,6 +1601,7 @@ void netBegin() {
 #endif
   ulWrapBegin();   // the wrap self-test (posted once the tcpip thread exists)
   HEAPWATCH("netBegin start");
+  baseSelInit();   // the crash guard's RTC record, then (BASEs listed) the selector and the boot pin
   halowBegin();
   HEAPWATCH("after halowBegin");
   wifiBegin();
@@ -1522,7 +1612,18 @@ void netBegin() {
   if (!uplinksMulti()) logf("net: WAN=%s", wanIfName(activeWan()));
   usbnetBegin();
   HEAPWATCH("after usbnetBegin");
-  uplinksBegin();   // several uplinks: the probe socket
+  {
+    // what the health probes watch (1 << wanIdx): in multi mode the present uplinks, and HaLow
+    // for the BASE selector, by the configuration (on Morse HaLow becomes present only later,
+    // in netLoop). None: the probe state is freed, no socket and no tick.
+    uint8_t mask = 0;
+    if (uplinksMulti())
+      for (int k = 0; k < WAN_IF_COUNT; k++)
+        if (uplinksPresent((WanIf)(k + 1))) mask |= 1 << k;
+    if (baseSelActive()) mask |= 1 << wanIdx(WAN_HALOW);
+    baseSelBegin();
+    ulProbeBegin(mask);
+  }
   scheduleRouting();
 }
 
@@ -1614,8 +1715,11 @@ void netLoop() {
 
 #if !HLR_HALOW_MORSE
   // HaLow STA through halow_sta.cpp: the loop task owns its driver calls on this backend
-  // (on Morse the halow task runs this)
-  if (s_halowStarted && halowStaRunning()) halowStaService();
+  // (on Morse the halow task runs this), the scan engine's timeout included
+  if (s_halowStarted && halowStaRunning()) {
+    halowStaService();
+    halowScanService();
+  }
   // dropped STA events: re-read the state behind the queued ones; if this post fails
   // too, the next pass tries again (unsigned difference survives the counter wrapping)
   static uint32_t hevDropped = 0;
@@ -1627,6 +1731,8 @@ void netLoop() {
   }
 #endif
   halowAssocCheck();   // ARP / DNS / client list after a new association
+  ulProbeLoop(now);    // the probe tick (uplinksLoop reads it on a later pass)
+  baseSelLoop(now);    // the BASE selector, after this second's association and probe state
 
   // HaLow uplink health (every 10 s)
   static uint8_t linkTick = 0;
@@ -1779,6 +1885,7 @@ static void addUplinkStatus(cJSON *root) {
   cJSON_AddNumberToObject(routing, "cb_fail", s_cbFail);
   cJSON_AddBoolToObject(routing, "eth_parked", s_ethParkedApplied);
   cJSON_AddNumberToObject(routing, "eth_reparks", s_ethReparks);
+  cJSON_AddNumberToObject(routing, "dns_flushes", dnsProxyFlushCount());
 }
 
 String netUplinkStatusJson() {
@@ -1828,6 +1935,8 @@ String netStatusJson() {
     cJSON_AddBoolToObject(caps, "eth", configBoardHasEth());
     cJSON_AddBoolToObject(caps, "halow_scan", true);
     cJSON_AddNumberToObject(caps, "max_uplinks", configMaxUplinks());
+    cJSON_AddNumberToObject(caps, "halow_bases", HLR_BASES);   // halow.bases entries (BASE selector)
+    cJSON_AddBoolToObject(caps, "halow_scan_async", true);     // GET /api/scan/halow?async=1
   }
 
   addUplinkStatus(root);
@@ -2004,15 +2113,19 @@ String netStatusJson() {
   // Link watchdog, while HaLow is an uplink. Its restart count lives in RTC RAM, which is
   // random after power-on until the watchdog first runs. reboot_in_s is the countdown for a
   // stuck HaLow while a backup uplink carries the traffic, so null with one uplink in use.
+  // While the BASE selector runs, stuck_s and reboot_in_s are its own (halowWdSelector).
+  if (baseSelConfigured()) baseSelStatusJson(hl);   // halow.base (it reads hl.rssi)
   if (configIsUplink(cfg, WAN_HALOW)) {
+    bool sel = baseSelActive();
+    uint32_t stuckS = sel ? baseSelStuckS() : halowStuckMs() / 1000;
     cJSON *wd = cJSON_AddObjectToObject(hl, "wd");
-    cJSON_AddNumberToObject(wd, "fails", s_gwFails);
+    cJSON_AddNumberToObject(wd, "fails", sel ? 0 : s_gwFails);
     cJSON_AddBoolToObject(wd, "reassoc_tried", s_wdReassocTried);
     cJSON_AddNumberToObject(wd, "reassocs", s_wdReassocs);
-    cJSON_AddNumberToObject(wd, "stuck_s", halowStuckMs() / 1000);
+    cJSON_AddNumberToObject(wd, "stuck_s", stuckS);
     cJSON_AddNumberToObject(wd, "restarts", s_wdMagic == WD_MAGIC ? s_wdRestarts : 0);
     cJSON_AddBoolToObject(wd, "gave_up", s_wdGaveUp);
-    int32_t ri = halowWdRebootIn();
+    int32_t ri = sel ? halowWdSelectorRebootIn(stuckS) : halowWdRebootIn();
     if (ri >= 0) cJSON_AddNumberToObject(wd, "reboot_in_s", ri);
     else cJSON_AddNullToObject(wd, "reboot_in_s");
   }
@@ -2084,35 +2197,47 @@ String netStatusJson() {
   return printAndFree(root);
 }
 
+// One scan engine entry: the legacy keys plus bw and freq_khz (the Morse scan's list)
+static void addHalowScanEntry(cJSON *arr, const HalowScanEntry &e) {
+  cJSON *o = cJSON_CreateObject();
+  cJSON_AddStringToObject(o, "ssid", e.ssid);
+  cJSON_AddStringToObject(o, "bssid", macStr(e.bssid).c_str());
+  cJSON_AddNumberToObject(o, "rssi", e.rssi);
+  cJSON_AddNumberToObject(o, "noise", e.noise);
+  cJSON_AddNumberToObject(o, "channel", e.chan);
+  cJSON_AddNumberToObject(o, "bw", e.opBw);
+  cJSON_AddNumberToObject(o, "freq_khz", e.freqHz / 1000);
+  cJSON_AddStringToObject(o, "security", e.sec);
+  cJSON_AddItemToArray(arr, o);
+}
+
+static const int HALOW_SCAN_MAXN = 32;   // the engine's buffer
+
+static HalowScanEntry *halowScanAlloc() {
+  size_t sz = sizeof(HalowScanEntry) * HALOW_SCAN_MAXN;
+  return (HalowScanEntry *)(psramFound() ? ps_malloc(sz) : malloc(sz));
+}
+
+// a move between BASEs owns the station: a web scan now would end its association attempt
+static String halowScanMoveBusy() { return "{\"results\":[],\"error\":\"a BASE move is in progress, try again\"}"; }
+
 #if HLR_HALOW_MORSE
 String netHalowScanJson() {
+  if (baseSelBusy()) return halowScanMoveBusy();
   cJSON *root = cJSON_CreateObject();
   if (!s_halowStarted) {
     cJSON_AddStringToObject(root, "error", "HaLow is not running");
     return printAndFree(root);
   }
-  static const int MAXN = 32;
-  HalowScanEntry *res = (HalowScanEntry *)(psramFound() ? ps_malloc(sizeof(HalowScanEntry) * MAXN)
-                                                        : malloc(sizeof(HalowScanEntry) * MAXN));
+  HalowScanEntry *res = halowScanAlloc();
   if (!res) {
     cJSON_AddStringToObject(root, "error", "out of memory");
     return printAndFree(root);
   }
   String err;
-  int n = HalowM.scan(res, MAXN, 60000, err);
+  int n = HalowM.scan(res, HALOW_SCAN_MAXN, 60000, err);
   cJSON *arr = cJSON_AddArrayToObject(root, "results");
-  for (int i = 0; i < n; i++) {
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "ssid", res[i].ssid);
-    cJSON_AddStringToObject(o, "bssid", macStr(res[i].bssid).c_str());
-    cJSON_AddNumberToObject(o, "rssi", res[i].rssi);
-    cJSON_AddNumberToObject(o, "noise", res[i].noise);
-    cJSON_AddNumberToObject(o, "channel", res[i].chan);
-    cJSON_AddNumberToObject(o, "bw", res[i].opBw);
-    cJSON_AddNumberToObject(o, "freq_khz", res[i].freqHz / 1000);
-    cJSON_AddStringToObject(o, "security", res[i].sec);
-    cJSON_AddItemToArray(arr, o);
-  }
+  for (int i = 0; i < n; i++) addHalowScanEntry(arr, res[i]);
   if (n < 0) cJSON_AddStringToObject(root, "error", err.c_str());
   free(res);
   return printAndFree(root);
@@ -2127,7 +2252,11 @@ struct HalowScanKnobs : public HalowScanClass {
   static void set(bool async, uint32_t timeoutMs) { _scanAsync = async; _scanTimeout = timeoutMs; }
 };
 
+static String halowScanEngineJson();
+static const char *halowScanStateName(HalowScanState st);
+
 String netHalowScanJson() {
+  if (baseSelBusy()) return halowScanMoveBusy();
   cJSON *root = cJSON_CreateObject();
   if (!s_halowStarted) {
     cJSON_AddStringToObject(root, "error", "HaLow is not running");
@@ -2137,6 +2266,17 @@ String netHalowScanJson() {
     // the MM6108 does not scan while it is running an AP / mesh gateway
     cJSON_AddArrayToObject(root, "results");
     cJSON_AddStringToObject(root, "error", "HaLow scanning works in client (STA) or mesh-point mode only");
+    return printAndFree(root);
+  }
+  if (baseSelActive()) {   // the selector scans through the engine: so does the web scan
+    cJSON_Delete(root);
+    return halowScanEngineJson();
+  }
+  if (halowScanBusy()) {
+    // a scan engine scan (async API) owns the radio's scan: a library scan now would hit an
+    // MMOSAL_ASSERT in HalowScan.cpp
+    cJSON_AddArrayToObject(root, "results");
+    cJSON_AddStringToObject(root, "error", "a HaLow scan is already running, try again");
     return printAndFree(root);
   }
   HalowScanKnobs::set(true, 60000);
@@ -2161,7 +2301,134 @@ String netHalowScanJson() {
   HaLow.scanDelete();
   return printAndFree(root);
 }
+
+// A blocking web scan through the scan engine, for when the engine scans on its own (BASE
+// selector): a library scan would then collide with its scans in the driver. Same texts and
+// keys as the Morse scan.
+static String halowScanEngineJson() {
+  cJSON *root = cJSON_CreateObject();
+  cJSON *arr = cJSON_AddArrayToObject(root, "results");
+  const char *err = nullptr;
+  if (halowStaHeld()) {
+    err = "HaLow is held off by an uplink test fault, try again later";
+  } else if (!halowScanClaim(HSO_WEB)) {
+    err = halowScanInfo().owner == HSO_SEL ? "a HaLow scan is already running (BASE selector), try again"
+                                           : "a HaLow scan is already running, try again";
+  } else {
+    enum mmwlan_status st = halowScanStart(HSO_WEB, false, 0);
+    HalowScanInfo si = halowScanInfo();
+    uint32_t t0 = millis();
+    while (si.st == HSS_RUNNING && millis() - t0 < 60000) {
+      delay(200);
+      halowScanService();
+      si = halowScanInfo();
+    }
+    int n = 0;
+    if (si.st == HSS_OK || si.st == HSS_TERMINATED) {
+      HalowScanEntry *res = halowScanAlloc();
+      if (res) {
+        n = halowScanCopy(res, HALOW_SCAN_MAXN);
+        for (int i = 0; i < n; i++) addHalowScanEntry(arr, res[i]);
+        free(res);
+      } else {
+        err = "out of memory";
+      }
+    }
+    if (si.st == HSS_RUNNING) err = "scan timed out";   // the engine aborts it at 90 s
+    else if (si.st == HSS_FAILED) err = st == MMWLAN_NO_MEM ? "out of memory" : "scan request rejected by the driver";
+    else if (si.st == HSS_TERMINATED && !n && !err) err = "scan rejected (radio busy, try again)";
+    logf("halow: web scan gen %u start %d, ended %s n %d after %u ms", (unsigned)si.gen, (int)st,
+         halowScanStateName(si.st), n, (unsigned)(si.st == HSS_RUNNING ? millis() - t0 : si.endMs - si.startMs));
+  }
+  if (err) cJSON_AddStringToObject(root, "error", err);
+  return printAndFree(root);
+}
 #endif
+
+// The async API's names: a claim whose start is still queued (Morse) is already "running", as
+// the generation it will get
+static const char *halowScanStateName(HalowScanState st) {
+  static const char *const k[] = {"idle", "running", "running", "ok", "terminated", "failed"};
+  return st <= HSS_FAILED ? k[st] : "idle";
+}
+static uint32_t halowScanShownGen(const HalowScanInfo &si) { return si.st == HSS_CLAIMED ? si.gen + 1 : si.gen; }
+
+String netHalowScanAsyncJson(bool start, int &code) {
+  code = 200;
+  cJSON *root = cJSON_CreateObject();
+  if (start) {
+    const char *fail = !s_halowStarted                ? "HaLow is not running"
+                       : cfg.halow.mode != HALOW_STA ? "the background HaLow scan works in client (STA) mode only"
+                                                     : nullptr;
+    if (fail) {
+      cJSON_AddStringToObject(root, "state", "failed");
+      cJSON_AddArrayToObject(root, "results");
+      cJSON_AddStringToObject(root, "error", fail);
+      return printAndFree(root);
+    }
+    const char *refuse = nullptr;   // 409: the caller tries again later
+    if (baseSelBusy()) {
+      refuse = "a BASE move is in progress, try again";
+    } else if (halowStaHeld()) {
+      refuse = "HaLow is held off by an uplink test fault, try again later";
+    } else if (!halowScanClaim(HSO_WEB)) {
+      // a web scan claimed or running already: the reply below reports it
+      if (halowScanInfo().owner == HSO_SEL) refuse = "a HaLow scan is already running (BASE selector), try again";
+    } else {
+#if HLR_HALOW_MORSE
+      if (!HalowM.scanStart()) {   // the halow task starts it
+        halowScanRelease(HSO_WEB);
+        refuse = "HaLow task busy, try again";
+      }
+#else
+      enum mmwlan_status st = halowScanStart(HSO_WEB, false, 0);   // the loop task owns the driver here
+      HalowScanInfo s0 = halowScanInfo();
+      logf("halow: web scan gen %u start %d, %s (async)", (unsigned)s0.gen, (int)st, halowScanStateName(s0.st));
+      if (st != MMWLAN_SUCCESS) fail = st == MMWLAN_NO_MEM ? "out of memory" : "scan request rejected by the driver";
+#endif
+    }
+    if (refuse) {
+      code = 409;
+      cJSON_AddBoolToObject(root, "ok", false);
+      cJSON_AddStringToObject(root, "error", refuse);
+      return printAndFree(root);
+    }
+    HalowScanInfo si = halowScanInfo();
+    cJSON_AddStringToObject(root, "state", halowScanStateName(si.st));
+    cJSON_AddNumberToObject(root, "gen", halowScanShownGen(si));
+    if (fail) {
+      cJSON_AddArrayToObject(root, "results");
+      cJSON_AddStringToObject(root, "error", fail);
+    }
+    return printAndFree(root);
+  }
+
+  // the latest engine scan (a web or a selector one); results once it ended OK or TERMINATED
+  HalowScanInfo si = halowScanInfo();
+  HalowScanEntry *res = nullptr;
+  int n = 0;
+  if (si.st == HSS_OK || si.st == HSS_TERMINATED) {
+    res = halowScanAlloc();
+    if (res) n = halowScanCopy(res, HALOW_SCAN_MAXN);
+    HalowScanInfo cur = halowScanInfo();
+    if (cur.gen != si.gen || cur.st != si.st) {   // a new scan started meanwhile: report that one
+      si = cur;
+      n = 0;
+    }
+  }
+  bool claimed = si.st == HSS_CLAIMED, running = claimed || si.st == HSS_RUNNING;
+  static const char *const kOwner[] = {"none", "web", "sel"};
+  cJSON_AddStringToObject(root, "state", halowScanStateName(si.st));
+  cJSON_AddStringToObject(root, "owner", si.owner <= HSO_SEL ? kOwner[si.owner] : "none");
+  cJSON_AddNumberToObject(root, "gen", halowScanShownGen(si));
+  cJSON_AddBoolToObject(root, "directed", claimed ? si.owner == HSO_SEL : si.directed);
+  if (si.st == HSS_IDLE) cJSON_AddNullToObject(root, "age_s");
+  else cJSON_AddNumberToObject(root, "age_s", claimed ? 0 : (millis() - (running ? si.startMs : si.endMs)) / 1000);
+  cJSON *arr = cJSON_AddArrayToObject(root, "results");
+  for (int i = 0; i < n; i++) addHalowScanEntry(arr, res[i]);
+  free(res);
+  return printAndFree(root);
+}
 
 String netWifiScanJson() {
   cJSON *root = cJSON_CreateObject();

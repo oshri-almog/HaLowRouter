@@ -1,0 +1,19 @@
+[
+  "state",
+  "paused_by",
+  "pin",
+  "bssid",
+  "name",
+  "idx",
+  "health",
+  "manual",
+  "cands[].idx",
+  "cands[].bssid",
+  "cands[].name",
+  "cands[].chan",
+  "cands[].rssi",
+  "cands[].current",
+  "cands[].seen",
+  "cands[].bl_s",
+  "cands[].bl_why"
+]

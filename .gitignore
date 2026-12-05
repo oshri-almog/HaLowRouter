@@ -9,6 +9,9 @@ __pycache__/
 # hardware-in-the-loop run log (firmware/tests/hil.py appends to it)
 firmware/tests/results.jsonl
 
+# the RAM baseline the multibase group records (HIL_MB_TIER=baseline): per bench, never committed
+firmware/tests/ram_baseline.json
+
 # KiCad local/cache files
 *.kicad_prl
 *-backups/

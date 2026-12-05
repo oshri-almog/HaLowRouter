@@ -411,6 +411,10 @@ is allowed.
 - Power the XIAO from USB: the module's PA is fed from the 5 V pin, so on battery only it transmits
   far too weakly. Never transmit without an antenna on the U.FL connector.
 - GPIO 1-5 and 7-9 belong to the module (GPIO3 is its IRQ line); GPIO 6, 43 and 44 are free.
+- **Elecrow module.** Elecrow's *Wireless Module for Wi-Fi HaLow V1.0* (same Quectel FGH100M /
+  MM6108, sold for CrowPanel screens) fits the XIAO but wires its signals to other pins (IRQ and CS
+  on GPIO43 / 44). Build it with `.\build.ps1 -Board xiao -XiaoModule elecrow`
+  (`build\xiao-elecrow\`, board tag `xiaoe`); see [boards/xiao-elecrow](boards/xiao-elecrow/README.md).
 - The first flash is done with esptool over the XIAO's USB-Serial/JTAG port: write the release's
   `HaLowRouter-xiao-vX.Y.Z-merged.bin` (or the build's `build\xiao\HaLowRouter-xiao-merged.bin`) at
   `0x0`. The web flasher installs the RC32 image only.

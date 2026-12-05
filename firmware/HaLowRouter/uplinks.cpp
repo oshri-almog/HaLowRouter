@@ -2,6 +2,7 @@
 // halow_if.h must come first: it sets LWIP_NETIF_LINK_CALLBACK before lwIP headers.
 #include "halow_if.h"
 #include "uplinks.h"
+#include "ulprobe.h"
 #include "uplink_wrap.h"
 #include "netmgr.h"
 #include "logbuf.h"
@@ -12,46 +13,19 @@ static_assert(LWIP_NETIF_LINK_CALLBACK == 1, "struct netif layout must match the
 
 #if !HLR_HALOW_MORSE
 #include <lwip/tcpip.h>
-#include <lwip/raw.h>
 #include <lwip/ip.h>
-#include <lwip/inet_chksum.h>
-#include <lwip/prot/icmp.h>
 #include <esp_heap_caps.h>
-#include <esp_random.h>
 #include "cJSON.h"
 #include "clients.h"
 
-static const uint16_t PROBE_DATA = 16;
 static const uint32_t ANTIFLAP_MS = 10000;        // at most one automatic switch per 10 s
 static const uint32_t BOOT_FAILBACK_MS = 90000;   // failback without a hold this long after the start
 static const uint32_t COLD_BOOT_MS = 30000;       // cold Wi-Fi: not wanted while the uplinks ahead still start
 static const uint32_t COLD_PARK_MS = 10000;       // cold Wi-Fi: parked once not wanted for this long
 static const uint32_t REFUSE_MS = 600000;         // a refused Wi-Fi uplink stays parked this long
 static const uint32_t FAULT_DEFAULT_S = 300, FAULT_MAX_S = 3600;
-enum : uint8_t { K_GW = 0, K_P0 = 1, K_P1 = 2 };   // probe kinds, also their bits in want / got
 static const char *const kFaultName[] = {"none", "link", "gw", "inet"};
 
-// tcpip thread only, per uplink (wanIdx)
-struct UlT {
-  struct netif *nif;      // the open round went out on this netif
-  uint32_t dst[3];        // the open round's targets by kind (0 = not asked)
-  uint32_t roundAt;       // millis() the open round was sent, 0 = none open
-  uint32_t gwOkAt, inOkAt;   // millis() of the last reply from the gateway / an internet host, 0 = never
-  uint32_t sent, ok;
-  uint16_t round;         // its low 12 bits travel in the ICMP sequence number
-  uint16_t id;            // the open round's echo id base: probe kind n goes out with id + n
-  uint16_t gwRtt, inRtt;  // ms
-  uint8_t want, got;      // kinds asked / answered in the open round
-};
-// published by the tcpip tick every second (s_mux)
-struct UlSnap {
-  uint32_t ip, mask, gw;
-  uint32_t rounds;        // closed rounds
-  uint32_t sent, ok;
-  uint32_t gwAge, inAge;  // ms since the last gateway / internet reply as of the tick, UINT32_MAX = never
-  uint16_t gwRtt, inRtt;
-  int8_t gwOk, inOk;      // the last closed round: -1 not asked, 0 no reply, 1 reply
-};
 // loop task only
 struct UlS {
   uint32_t sinceMs;       // in this state since
@@ -65,8 +39,6 @@ struct UlS {
   int8_t overlap;         // LAN its subnet overlaps (netLanOverlap), -1 none
 };
 struct UlEngine {
-  UlT t[WAN_IF_COUNT];
-  UlSnap snap[WAN_IF_COUNT];
   UlS s[WAN_IF_COUNT];
   uint32_t switches, lastSwitchMs, bootMs, lastTick, unwantSince;
   struct { uint32_t atMs; WanIf from, to; char reason[48]; } last;   // atMs 0 = no switch yet
@@ -77,11 +49,10 @@ struct UlEngine {
 // Allocated (PSRAM first) only with 2+ configured uplinks and kept only in multi mode, so a
 // single-uplink unit pays a pointer.
 static UlEngine *s_eng = nullptr;
-static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;   // s_eng->snap
-static struct raw_pcb *s_pcb = nullptr;                     // tcpip: the probes' ICMP socket
-static volatile bool s_pcbPending = false, s_filterPending = false, s_kick = false;
-// Per uplink (wanIdx). The test fault is read by the tcpip thread (probes) and by the
-// interface drivers' threads (__wrap_tcpip_input), which also count the frames they drop.
+static volatile bool s_filterPending = false, s_kick = false;
+// Per uplink (wanIdx). The test fault is read by the interface drivers' threads
+// (__wrap_tcpip_input), which also count the frames they drop; ulprobe.cpp keeps a mirror
+// for the probes (faultApply).
 static volatile uint8_t s_fault[WAN_IF_COUNT];
 static volatile uint32_t s_drops[WAN_IF_COUNT];
 static volatile uint8_t s_filterWant = 0;                   // bit per uplink that had a gw / inet fault
@@ -89,138 +60,9 @@ static struct netif *volatile s_filterNif[WAN_IF_COUNT];    // that uplink's net
 
 static WanIf ulOf(int k) { return (WanIf)(k + 1); }   // inverse of wanIdx()
 
-// ---------------------------------------------------------------------------
-// Probes (tcpip thread)
-// ---------------------------------------------------------------------------
-
-static void probeSend(struct netif *n, int k, UlT &t, uint8_t kind, uint32_t dst) {
-  t.dst[kind] = dst;
-  t.want |= 1 << kind;   // asked, even if it cannot be sent: no answer then
-  t.sent++;
-  struct pbuf *p = pbuf_alloc(PBUF_IP, sizeof(struct icmp_echo_hdr) + PROBE_DATA, PBUF_RAM);
-  if (!p) return;
-  struct icmp_echo_hdr *h = (struct icmp_echo_hdr *)p->payload;
-  memset(h, 0, p->len);
-  ICMPH_TYPE_SET(h, ICMP_ECHO);
-  // Each probe gets its own echo id, random per round. esp-lwip's NAPT keeps echo ids: it files
-  // a forwarded echo under (source, id), re-aims that entry at the next host the source sends
-  // the id to, and hands a reply from (host, id) to the newest matching entry before it checks
-  // whether the reply is its own. So behind an upstream unit (a HaLowRouter BASE) a fixed id
-  // would lose the first target's reply, and two uplinks (or units) would take each other's. A
-  // chance match with another echo (also a LAN host's, through our own NAPT) spoils one round,
-  // never fail_n in a row.
-  h->id = lwip_htons((uint16_t)(t.id + kind));
-  h->seqno = lwip_htons((uint16_t)(k << 14 | kind << 12 | (t.round & 0xFFF)));
-  h->chksum = inet_chksum(h, p->len);
-  ip_addr_t d;
-  ip_addr_set_ip4_u32(&d, dst);
-  // out of this uplink with its own address, whatever the routing table says: a standby is
-  // probed through itself
-  raw_sendto_if_src(s_pcb, p, &d, n, netif_ip_addr4(n));
-  pbuf_free(p);
-}
-
-// Raw input runs before ip4_input strips the IP header: p starts at it.
-static u8_t probeRecv(void *, struct raw_pcb *, struct pbuf *p, const ip_addr_t *src) {
-  UlEngine *e = s_eng;
-  uint8_t vhl;
-  if (!e || !IP_IS_V4(src) || pbuf_copy_partial(p, &vhl, 1, 0) != 1) return 0;
-  struct icmp_echo_hdr h;
-  if (pbuf_copy_partial(p, &h, sizeof(h), (vhl & 0x0F) * 4) != sizeof(h)) return 0;
-  if (ICMPH_TYPE(&h) != ICMP_ER) return 0;
-  uint16_t seq = lwip_ntohs(h.seqno);
-  int k = seq >> 14, kind = seq >> 12 & 3;
-  if (k >= WAN_IF_COUNT || kind > K_P1) return 0;
-  UlT &t = e->t[k];
-  uint8_t bit = 1 << kind;
-  // a late answer to an older round, someone else's echo, or not from the host asked over that
-  // uplink: lwIP's ICMP code (and any ping socket) gets it as before
-  if (!t.roundAt || lwip_ntohs(h.id) != (uint16_t)(t.id + kind) || (seq & 0xFFF) != (t.round & 0xFFF) ||
-      !(t.want & bit) || ip_current_input_netif() != t.nif || ip4_addr_get_u32(ip_2_ip4(src)) != t.dst[kind])
-    return 0;
-  pbuf_free(p);
-  uint8_t f = s_fault[k];
-  if (f == ULF_GW || (f == ULF_INET && kind != K_GW) || (t.got & bit)) return 1;   // a test fault swallows it
-  uint32_t now = millis(), rtt = now - t.roundAt;
-  uint16_t ms = rtt > 0xFFFF ? 0xFFFF : rtt;
-  t.got |= bit;
-  t.ok++;
-  if (!now) now = 1;
-  if (kind == K_GW) {
-    t.gwRtt = ms;
-    t.gwOkAt = now;
-  } else {
-    t.inRtt = ms;
-    t.inOkAt = now;
-  }
-  return 1;
-}
-
-// tcpip: a reply stamp is never later than the tick reading it (both run in this thread)
-static uint32_t ageOf(uint32_t at, uint32_t now) { return at ? now - at : UINT32_MAX; }
-
-static void pcbCb(void *) {
-  if (s_pcb) return;
-  s_pcb = raw_new_ip_type(IPADDR_TYPE_V4, IP_PROTO_ICMP);
-  if (s_pcb) raw_recv(s_pcb, probeRecv, nullptr);
-  else logf("uplinks: no raw socket for the health probes; uplinks are judged by their link only");
-}
-
-// Every second (posted by uplinksLoop): close a round that is probe_s old, open the next one
-// on every uplink that can send, publish the snapshot.
-extern "C" void uplinksTickT(void *) {
-  UlEngine *e = s_eng;
-  if (!e) return;
-  uint32_t now = millis(), per = (uint32_t)cfg.ul.probeS * 1000;
-  bool inet = configInetProbeOn(cfg);
-  for (int k = 0; k < WAN_IF_COUNT; k++) {
-    WanIf w = ulOf(k);
-    if (!uplinksPresent(w)) continue;
-    UlT &t = e->t[k];
-    struct netif *n = netUplinkNetif(w);
-    bool up = n && netif_is_up(n);
-    uint32_t ip = up ? ip4_addr_get_u32(netif_ip4_addr(n)) : 0;
-    bool closed = false;
-    int8_t gwOk = -1, inOk = -1;
-    if (t.roundAt && now - t.roundAt >= per) {   // what answered within probe_s
-      if (t.want & 1 << K_GW) gwOk = (t.got & 1 << K_GW) ? 1 : 0;
-      if (t.want & (1 << K_P0 | 1 << K_P1)) inOk = (t.got & (1 << K_P0 | 1 << K_P1)) ? 1 : 0;
-      t.roundAt = 0;
-      closed = true;
-    }
-    // a link we parked ourselves is down only to routing: its probes keep going out, so the
-    // uplink can show it is back
-    if (!t.roundAt && s_pcb && ip && (netif_is_link_up(n) || netParkedByUs(w)) && s_fault[k] != ULF_LINK) {
-      t.round++;
-      t.id = (uint16_t)esp_random();   // see probeSend
-      t.want = t.got = 0;
-      t.nif = n;
-      memset(t.dst, 0, sizeof(t.dst));
-      t.roundAt = now ? now : 1;
-      uint32_t gw = ip4_addr_get_u32(netif_ip4_gw(n));
-      if (gw) probeSend(n, k, t, K_GW, gw);
-      for (int i = 0; inet && i < 2; i++)
-        if (cfg.ul.probe[i]) probeSend(n, k, t, K_P0 + i, cfg.ul.probe[i]);
-    }
-    portENTER_CRITICAL(&s_mux);
-    UlSnap &s = e->snap[k];
-    s.ip = ip;
-    s.mask = up ? ip4_addr_get_u32(netif_ip4_netmask(n)) : 0;
-    s.gw = up ? ip4_addr_get_u32(netif_ip4_gw(n)) : 0;
-    if (closed) {
-      s.gwOk = gwOk;
-      s.inOk = inOk;
-      s.rounds++;
-    }
-    s.gwRtt = t.gwRtt;
-    s.inRtt = t.inRtt;
-    s.gwAge = ageOf(t.gwOkAt, now);
-    s.inAge = ageOf(t.inOkAt, now);
-    s.sent = t.sent;
-    s.ok = t.ok;
-    portEXIT_CRITICAL(&s_mux);
-  }
-}
+// what the probes report for an uplink they do not probe (or before the first tick): no reply
+// yet (ages UINT32_MAX), no round closed yet (gwOk / inOk -1); in UlProbeSnap's member order
+static const UlProbeSnap kNoSnap = {0, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, 0, 0, 0, 0, -1, -1};
 
 // ---------------------------------------------------------------------------
 // Data-plane filter for the gw / inet test faults
@@ -318,6 +160,7 @@ static void linkHold(WanIf w, bool on) {
 static void faultApply(int k, UlFault f) {
   UlFault was = (UlFault)s_fault[k];
   s_fault[k] = f;
+  ulProbeSetFault(ulOf(k), f);   // the probes' swallow; LINK also stops HaLow's rounds
   if ((was == ULF_LINK) != (f == ULF_LINK)) linkHold(ulOf(k), f == ULF_LINK);
   if (f == ULF_GW || f == ULF_INET) {   // the probes only see the fault; the data needs the filter
     s_filterWant = s_filterWant | 1 << k;
@@ -325,7 +168,7 @@ static void faultApply(int k, UlFault f) {
   }
 }
 
-static void stateStep(UlEngine *e, int k, const UlSnap &sn, uint32_t now) {
+static void stateStep(UlEngine *e, int k, const UlProbeSnap &sn, uint32_t now) {
   WanIf w = ulOf(k);
   UlS &s = e->s[k];
   uint8_t st = s.st;
@@ -522,8 +365,6 @@ void uplinksInit() {
     return;
   }
   for (int k = 0; k < WAN_IF_COUNT; k++) {
-    s_eng->snap[k].gwOk = s_eng->snap[k].inOk = -1;   // no round closed yet
-    s_eng->snap[k].gwAge = s_eng->snap[k].inAge = UINT32_MAX;   // no reply yet
     s_eng->s[k].overlap = -1;
     s_eng->s[k].failbackIn = -1;
   }
@@ -532,14 +373,14 @@ void uplinksInit() {
 
 // All three interfaces have started (or failed to) by now. The first configured uplink in
 // wan.order whose interface started is the active one; with two or more present, the engine
-// switches between them from now on.
+// switches between them from now on (its probes too: without their state, one uplink).
 void uplinksDecide() {
   WanIf conf[WAN_IF_COUNT], pres[WAN_IF_COUNT];
   int nc = configUplinks(cfg, conf), np = 0;
   for (int i = 0; i < nc; i++)
     if (netUplinkPresent(conf[i])) pres[np++] = conf[i];
   netSetActiveWan(np ? pres[0] : configWanIf(cfg));
-  g_ulMulti = s_eng && np >= 2;
+  g_ulMulti = s_eng && ulProbeReady() && np >= 2;
   if (g_ulMulti) {
     uint32_t now = millis();
     s_eng->bootMs = now;
@@ -571,10 +412,6 @@ void uplinksDecide() {
     else
       logf("uplinks: %s is set as an uplink but its interface did not start; ignored", wanIfLabel(conf[i]));
   }
-}
-
-void uplinksBegin() {
-  if (g_ulMulti) s_pcbPending = tcpip_try_callback(pcbCb, nullptr) != ERR_OK;
 }
 
 bool uplinksMulti() { return g_ulMulti; }
@@ -612,20 +449,7 @@ bool uplinksHalowIsTop() {
   return true;
 }
 
-// From the snapshot the 1 s tick publishes. A gateway that drops pings while the internet
-// probe gets through still counts as passing data.
-bool uplinksHalowDataOk() {
-  UlEngine *e = s_eng;
-  if (!e || !s_pcb) return true;   // no probe socket: uplinks are judged by their link only
-  uint32_t lim = (uint32_t)cfg.ul.probeS * 1000 + 2000, gw, in;
-  portENTER_CRITICAL(&s_mux);
-  gw = e->snap[wanIdx(WAN_HALOW)].gwAge;
-  in = e->snap[wanIdx(WAN_HALOW)].inAge;
-  portEXIT_CRITICAL(&s_mux);
-  return gw <= lim || (configInetProbeOn(cfg) && in <= lim);
-}
-
-void uplinksLoop(uint32_t now) {
+extern "C" void uplinksLoop(uint32_t now) {
   UlEngine *e = s_eng;
   if (!e) return;
   bool tick = now - e->lastTick >= 1000;
@@ -633,21 +457,18 @@ void uplinksLoop(uint32_t now) {
   s_kick = false;
   if (tick) e->lastTick = now;
   if (e->booting && now - e->bootMs >= BOOT_FAILBACK_MS) e->booting = false;
-  if (s_pcbPending) uplinksBegin();
   if (s_filterPending) filterPost();
   for (int k = 0; k < WAN_IF_COUNT; k++) {   // test faults are RAM-only and expire
     if (!s_fault[k] || (int32_t)(now - e->s[k].faultUntil) < 0) continue;
     logf("uplink: test fault %s on %s ended", kFaultName[s_fault[k]], wanIfName(ulOf(k)));
     faultApply(k, ULF_NONE);
   }
-  UlSnap sn[WAN_IF_COUNT];
-  portENTER_CRITICAL(&s_mux);
-  memcpy(sn, e->snap, sizeof(sn));
-  portEXIT_CRITICAL(&s_mux);
+  UlProbeSnap sn[WAN_IF_COUNT];   // published by the probe tick (ulProbeLoop posts it)
+  for (int k = 0; k < WAN_IF_COUNT; k++)
+    if (!ulProbeSnap(ulOf(k), sn[k])) sn[k] = kNoSnap;
   for (int k = 0; k < WAN_IF_COUNT; k++) stateStep(e, k, sn[k], now);
   selectActive(e, now);
   coldStandby(e, now);
-  if (tick && tcpip_try_callback(uplinksTickT, nullptr) != ERR_OK) netCountCbFail();
 }
 
 static bool parseUplink(const char *s, WanIf &w, String &err) {
@@ -771,10 +592,9 @@ void uplinksStatusJson(cJSON *wan, cJSON *ups) {
   UlEngine *e = s_eng;
   if (!e) return;
   uint32_t now = millis();
-  UlSnap sn[WAN_IF_COUNT];
-  portENTER_CRITICAL(&s_mux);
-  memcpy(sn, e->snap, sizeof(sn));
-  portEXIT_CRITICAL(&s_mux);
+  UlProbeSnap sn[WAN_IF_COUNT];
+  for (int k = 0; k < WAN_IF_COUNT; k++)
+    if (!ulProbeSnap(ulOf(k), sn[k])) sn[k] = kNoSnap;
   WanIf act = netActiveWan();
   uint8_t ast = act == WAN_NONE ? ULS_OFF : e->s[wanIdx(act)].st;
   cJSON_AddStringToObject(wan, "primary", wanIfName(firstPresent()));
@@ -806,7 +626,7 @@ void uplinksStatusJson(cJSON *wan, cJSON *ups) {
     WanIf w = ord[i];
     int k = wanIdx(w);
     const UlS &s = e->s[k];
-    const UlSnap &p = sn[k];
+    const UlProbeSnap &p = sn[k];
     bool probing = s.st == ULS_CHECKING || s.st == ULS_HEALTHY || s.st == ULS_FAILED;   // linked, results current
     uint8_t f = s_fault[k];
     cJSON *o = cJSON_CreateObject();

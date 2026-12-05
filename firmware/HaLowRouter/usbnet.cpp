@@ -638,6 +638,7 @@ static void rebootForFlashing() {
   s_phyActive = false;
   if (s_phy) usb_del_phy(s_phy);
   s_phy = nullptr;
+  netRestartRecord(RST_DFU);   // sys.last_restart "dfu": a deliberate restart, not an assert
   esp_restart();   // shutdown handler: PHY -> USJ
 }
 

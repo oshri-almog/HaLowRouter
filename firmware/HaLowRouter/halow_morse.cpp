@@ -4,8 +4,8 @@
 // license check and with every error checked instead of asserted):
 //   mmhal_init -> mmwlan_init -> regulatory channel list -> power save off ->
 //   mmwlan_boot -> [TX power override] -> mmipal_init -> link callback -> mmwlan_sta_enable
-// The STA association args and re-association / retarget live in halow_sta.cpp (shared
-// with the Heltec backend); this task is their owner on this backend.
+// The STA association args, re-association / retarget and the scan engine live in
+// halow_sta.cpp (shared with the Heltec backend); this task is their owner on this backend.
 // The event loop / tcpip thread are created by netmgr (Network.begin()) before this runs.
 //
 // This translation unit is empty unless the firmware is built with HLR_HALOW_MORSE=1.
@@ -24,6 +24,7 @@
 #include "logbuf.h"
 #include "memguard.h"
 #include "halow_sta.h"
+#include "basesel.h"   // BS_SCAN_DWELL_MS, the selector scan dwell per channel
 
 #ifndef HLR_HALOW_SUBBANDS
 #define HLR_HALOW_SUBBANDS 1   // 0: mmwlan_set_subbands_enabled(false) (fallback for some BCFs)
@@ -98,24 +99,45 @@ static void guardArm(bool on) {
 // Events: driver callbacks only queue a message; the halow task handles them
 // ---------------------------------------------------------------------------
 
-enum : uint32_t { MSG_STA = 1, MSG_LINK = 2, MSG_SCAN = 3, MSG_REASSOC = 4, MSG_TARGET = 5 };
+enum : uint32_t { MSG_STA = 1, MSG_LINK = 2, MSG_SCAN = 3, MSG_REASSOC = 4, MSG_TARGET = 5, MSG_SCAN_SEL = 6 };
 static inline uint32_t msg(uint32_t type, uint32_t val) { return (type << 24) | (val & 0xFFFFFF); }
 // at most one request of each kind waits in the queue, so requests cannot crowd out driver events
-static volatile bool s_reassocQueued = false, s_targetQueued = false;
-// the last queued re-association could not enable the station (halow_sta.cpp then retries
-// every 10 s); netmgr's watchdog takes this and restarts instead of waiting
+static volatile bool s_reassocQueued = false, s_targetQueued = false, s_selScanQueued = false;
+// a watchdog re-association asked for while a selector one waits: the waiting one runs as a
+// watchdog one (s_mux, with s_reassocQueued)
+static volatile bool s_reassocWd = false;
+// the last queued watchdog re-association could not enable the station (halow_sta.cpp then
+// retries every 10 s); netmgr's watchdog takes this and restarts instead of waiting
 static volatile bool s_reassocFailed = false;
+// Events that did not fit in the queue. The halow task then re-reads the state from the driver,
+// so a lost CONNECTED or GOT_IP cannot leave the status stale. Written by the driver thread,
+// tcpip and (halowtest qdrop) the loop task, hence the atomic add.
+static volatile uint32_t s_qDrops = 0;
+static volatile uint8_t s_testDrop = 0;    // halowtest qdrop: event posts still to drop (s_mux)
+static volatile bool s_linkUp = false;     // the last link state linkCb saw, for that re-read
+
+// driver thread and tcpip: never blocks
+static void postEvent(uint32_t m) {
+  bool drop = false;
+  portENTER_CRITICAL(&s_mux);
+  if (s_testDrop) {
+    s_testDrop = s_testDrop - 1;
+    drop = true;
+  }
+  portEXIT_CRITICAL(&s_mux);
+  if (drop || xQueueSend(s_q, &m, 0) != pdTRUE) __atomic_fetch_add(&s_qDrops, 1, __ATOMIC_RELAXED);
+}
 
 // morse thread: must not block or call mmwlan
 static void staCb(enum mmwlan_sta_state st) {
-  uint32_t m = msg(MSG_STA, (uint32_t)st);
-  xQueueSend(s_q, &m, 0);
+  postEvent(msg(MSG_STA, (uint32_t)st));
 }
 
 // tcpip thread: capture the DNS servers DHCP just set, before anything else can
 // overwrite lwIP's global DNS list (netmgr points it at the upstream later)
 static void linkCb(const struct mmipal_link_status *ls) {
   bool up = ls->link_state == MMIPAL_LINK_UP;
+  s_linkUp = up;
   if (up) {
     uint32_t d[2] = {0, 0};
     for (int i = 0; i < 2; i++) {
@@ -127,100 +149,11 @@ static void linkCb(const struct mmipal_link_status *ls) {
     s_snap.dns[1] = d[1];
     portEXIT_CRITICAL(&s_mux);
   }
-  uint32_t m = msg(MSG_LINK, up ? 1 : 0);
-  xQueueSend(s_q, &m, 0);
+  postEvent(msg(MSG_LINK, up ? 1 : 0));
 }
 
-// ---------------------------------------------------------------------------
-// Scan (requested by the loop task, run by the halow task)
-// ---------------------------------------------------------------------------
-
-static const int SCAN_MAX = 32;
-static HalowScanEntry s_scan[SCAN_MAX];
-static int s_scanN = 0;
-static volatile uint32_t s_scanGen = 0;
-static volatile int s_scanState = 0;   // 0 idle, 1 running, 2 done ok, 3 terminated, 4 request failed
-static SemaphoreHandle_t s_scanSem = nullptr;
-
-// AKM suite selector from the RSN element (id 48): 00-0F-AC:<type>
-static const char *rsnSecurity(const uint8_t *ies, uint16_t len) {
-  uint16_t off = 0;
-  while (off + 2 <= len) {
-    uint8_t id = ies[off], l = ies[off + 1];
-    if (off + 2 + l > len) return "UNKNOWN";
-    if (id == 48) {
-      const uint8_t *p = ies + off + 2;
-      // version(2) group cipher(4) pairwise count(2) + 4*n, AKM count(2) + 4*m
-      if (l < 8) return "UNKNOWN";
-      uint16_t np = p[6] | (p[7] << 8);
-      uint32_t a = 8 + 4u * np;
-      if (l < a + 2) return "UNKNOWN";
-      uint16_t na = p[a] | (p[a + 1] << 8);
-      if (!na) return "OPEN";
-      if (l < a + 2 + 4) return "UNKNOWN";
-      const uint8_t *s = p + a + 2;
-      if (s[0] == 0x00 && s[1] == 0x0F && s[2] == 0xAC) {
-        switch (s[3]) {
-          case 8: return "SAE";
-          case 18: return "OWE";
-          case 2:
-          case 6: return "PSK";
-        }
-      }
-      return "UNKNOWN";
-    }
-    off += 2 + l;
-  }
-  return "OPEN";
-}
-
-// morse thread: copy only, never block
-static void scanRxCb(const struct mmwlan_scan_result *r, void *arg) {
-  if ((uint32_t)(uintptr_t)arg != s_scanGen) return;
-  HalowScanEntry e;
-  memset(&e, 0, sizeof(e));
-  uint8_t sl = r->ssid_len > 32 ? 32 : r->ssid_len;
-  if (r->ssid && sl) memcpy(e.ssid, r->ssid, sl);
-  if (r->bssid) memcpy(e.bssid, r->bssid, 6);
-  e.rssi = r->rssi;
-  e.noise = r->noise_dbm;
-  e.freqHz = r->channel_freq_hz;
-  e.bw = r->bw_mhz;
-  e.opBw = r->op_bw_mhz;
-  e.chan = halowChanOf(s_chanList, r->channel_freq_hz, r->bw_mhz, r->op_bw_mhz);
-  strlcpy(e.sec, r->ies ? rsnSecurity(r->ies, r->ies_len) : "OPEN", sizeof(e.sec));
-  portENTER_CRITICAL(&s_mux);
-  int k = 0;
-  for (; k < s_scanN; k++)
-    if (!memcmp(s_scan[k].bssid, e.bssid, 6)) break;
-  if (k < s_scanN) {
-    if (e.rssi > s_scan[k].rssi) s_scan[k] = e;
-  } else if (s_scanN < SCAN_MAX) {
-    s_scan[s_scanN++] = e;
-  }
-  portEXIT_CRITICAL(&s_mux);
-}
-
-static void scanDoneCb(enum mmwlan_scan_state st, void *arg) {
-  if ((uint32_t)(uintptr_t)arg != s_scanGen) return;   // a scan the caller gave up on
-  s_scanState = st == MMWLAN_SCAN_SUCCESSFUL ? 2 : 3;
-  xSemaphoreGive(s_scanSem);
-}
-
-static void startScan() {
-  portENTER_CRITICAL(&s_mux);
-  s_scanN = 0;
-  portEXIT_CRITICAL(&s_mux);
-  struct mmwlan_scan_req req = MMWLAN_SCAN_REQ_INIT;
-  req.scan_rx_cb = scanRxCb;
-  req.scan_complete_cb = scanDoneCb;
-  req.scan_cb_arg = (void *)(uintptr_t)s_scanGen;
-  enum mmwlan_status st = mmwlan_scan_request(&req);
-  if (st != MMWLAN_SUCCESS) {
-    s_scanState = 4;
-    xSemaphoreGive(s_scanSem);
-  }
-}
+// Scans: the engine in halow_sta.cpp; this task starts them (MSG_SCAN, MSG_SCAN_SEL) and
+// runs halowScanService().
 
 // ---------------------------------------------------------------------------
 // halow task
@@ -367,7 +300,7 @@ static bool bringUp() {
   if (!s_snap.nif) logf("halow: warning: MM netif not found after mmipal_init");
 
   s_status = WL_DISCONNECTED;
-  st = halowStaStart(p.ssid, p.pass, nullptr, staCb);
+  st = halowStaStart(p.ssid, p.pass, p.pinned ? p.bssid : nullptr, staCb);
   memset(s_p.pass, 0, sizeof(s_p.pass));   // halow_sta keeps the one copy re-association needs
   if (st != MMWLAN_SUCCESS) {
     s_status = WL_STOPPED;
@@ -380,6 +313,14 @@ static bool bringUp() {
   return true;
 }
 
+static void fireEvent(HlrHalowEvent ev) {
+  HEAPWATCH(HalowM.eventName(ev));
+  refreshSnapshot();
+  if (s_cb) s_cb(ev);
+}
+
+static bool scanEnded(HalowScanState st) { return st == HSS_OK || st == HSS_TERMINATED || st == HSS_FAILED; }
+
 static void halowTask(void *) {
   bool ok = bringUp();
   uint32_t disarmAt = ok ? millis() + GUARD_DISARM_MS : 0;
@@ -389,6 +330,7 @@ static void halowTask(void *) {
     vTaskDelete(nullptr);
     return;
   }
+  uint32_t dropsSeen = 0;
   for (;;) {
     uint32_t m;
     if (xQueueReceive(s_q, &m, pdMS_TO_TICKS(2000)) == pdTRUE) {
@@ -414,26 +356,65 @@ static void halowTask(void *) {
         else if (s_status == WL_CONNECTED) s_status = WL_IDLE_STATUS;
         ev = val ? HLR_HEV_GOT_IP : HLR_HEV_LOST_IP;
       } else if (type == MSG_SCAN) {
-        startScan();
+        halowScanStart(HSO_WEB, false, 0);   // a failure ends the scan FAILED, which wakes scan()
+      } else if (type == MSG_SCAN_SEL) {
+        s_selScanQueued = false;
+        // no bring-up guard here: the selector's own crash guard covers its scans
+        halowScanStart(HSO_SEL, true, BS_SCAN_DWELL_MS);
       } else if (type == MSG_REASSOC || type == MSG_TARGET) {
-        if (type == MSG_REASSOC) s_reassocQueued = false;
-        else s_targetQueued = false;
+        bool wd = false;
+        if (type == MSG_REASSOC) {
+          portENTER_CRITICAL(&s_mux);
+          s_reassocQueued = false;
+          wd = val == REASSOC_WD || s_reassocWd;
+          s_reassocWd = false;
+          portEXIT_CRITICAL(&s_mux);
+        } else {
+          s_targetQueued = false;
+        }
         // a reset inside the driver calls counts toward the bring-up guard (3 in a row -> PAUSED)
         bool arm = !disarmAt;
         if (arm) guardArm(true);
-        if (type == MSG_REASSOC) s_reassocFailed = halowStaReassociate("watchdog") != MMWLAN_SUCCESS;
-        else halowStaApplyTarget();
+        if (type == MSG_REASSOC) {
+          bool done = halowStaReassociate(wd ? "watchdog" : "BASE selector") == MMWLAN_SUCCESS;
+          if (wd) s_reassocFailed = !done;   // the selector watches the association itself
+        } else {
+          halowStaApplyTarget();
+        }
         if (arm) guardArm(false);
       }
-      if (ev >= 0) {
-        HEAPWATCH(HalowM.eventName((HlrHalowEvent)ev));
-        refreshSnapshot();
-        if (s_cb) s_cb((HlrHalowEvent)ev);
-      }
+      if (ev >= 0) fireEvent((HlrHalowEvent)ev);
       if (type == MSG_STA) halowStaService();   // association change (BSSID read right after CONNECTED)
     } else {
       refreshSnapshot();
       halowStaService();   // enable retries, a BSSID that was not readable yet
+    }
+    halowScanService();
+    // Events were dropped: re-read the state from the driver and fire the event the lost
+    // messages would have fired. Not while messages wait: they bring the state up to date anyway.
+    uint32_t d = s_qDrops;
+    if (d != dropsSeen && uxQueueMessagesWaiting(s_q) == 0) {
+      logf("halow: %u event(s) dropped; status re-read from the driver", (unsigned)(d - dropsSeen));
+      dropsSeen = d;
+      enum mmwlan_sta_state st = halowStaState();
+      // CONNECTING leaves the status as the event path does: link down has already made it
+      // idle, or STA_DISABLED made it disconnected
+      wl_status_t want = st == MMWLAN_STA_CONNECTED    ? (s_linkUp ? WL_CONNECTED : WL_IDLE_STATUS)
+                         : st == MMWLAN_STA_CONNECTING ? (s_status == WL_DISCONNECTED ? WL_DISCONNECTED : WL_IDLE_STATUS)
+                                                       : WL_DISCONNECTED;
+      if (st == MMWLAN_STA_CONNECTED && disarmAt) {   // a lost CONNECTED still ends the bring-up
+        guardArm(false);
+        disarmAt = 0;
+      }
+      if (want != s_status) {
+        HlrHalowEvent ev = want == WL_CONNECTED    ? HLR_HEV_GOT_IP
+                           : want == WL_DISCONNECTED ? HLR_HEV_STA_DISCONNECTED
+                           : s_status == WL_CONNECTED ? HLR_HEV_LOST_IP
+                                                      : HLR_HEV_STA_CONNECTED;
+        s_status = want;
+        fireEvent(ev);
+      }
+      halowStaService();
     }
     if (disarmAt && (int32_t)(millis() - disarmAt) >= 0) {
       guardArm(false);
@@ -474,8 +455,7 @@ void HalowMorseClass::beginSta(const HalowMorseParams &p, HlrHalowEventCb cb, ui
   s_cb = cb;
   s_q = xQueueCreate(16, sizeof(uint32_t));
   s_done = xSemaphoreCreateBinary();
-  s_scanSem = xSemaphoreCreateBinary();
-  if (!s_q || !s_done || !s_scanSem) {
+  if (!s_q || !s_done) {
     s_state = FAILED;
     s_error = "out of memory";
     return;
@@ -610,32 +590,50 @@ const char *HalowMorseClass::eventName(HlrHalowEvent ev) {
 
 int HalowMorseClass::scan(HalowScanEntry *out, int max, uint32_t timeoutMs, String &err) {
   if (s_state != RUNNING) { err = "HaLow is not running"; return -1; }
-  xSemaphoreTake(s_scanSem, 0);   // drop a late completion of an abandoned scan
-  s_scanGen = s_scanGen + 1;
-  s_scanState = 1;
-  uint32_t m = msg(MSG_SCAN, 0);
-  if (xQueueSend(s_q, &m, pdMS_TO_TICKS(1000)) != pdTRUE) { err = "HaLow task busy, try again"; return -1; }
-  if (xSemaphoreTake(s_scanSem, pdMS_TO_TICKS(timeoutMs + 5000)) != pdTRUE) {
-    s_scanGen = s_scanGen + 1;   // ignore whatever this scan still reports
-    err = "scan timed out";
+  if (!halowScanClaim(HSO_WEB)) {
+    err = halowScanInfo().owner == HSO_SEL ? "a HaLow scan is already running (BASE selector), try again"
+                                           : "a HaLow scan is already running, try again";
     return -1;
   }
-  int st = s_scanState;
-  int n = 0;
-  portENTER_CRITICAL(&s_mux);
-  n = s_scanN < max ? s_scanN : max;
-  memcpy(out, s_scan, sizeof(HalowScanEntry) * n);
-  portEXIT_CRITICAL(&s_mux);
-  if (st == 4) { err = "scan request rejected by the driver"; return -1; }
-  if (st == 3 && n == 0) { err = "scan rejected (radio busy, try again)"; return -1; }
+  uint32_t g0 = halowScanInfo().gen;
+  (void)halowScanWait(0);   // drop the end of an earlier scan that nobody waited for
+  uint32_t m = msg(MSG_SCAN, 0);
+  if (xQueueSend(s_q, &m, pdMS_TO_TICKS(1000)) != pdTRUE) {
+    halowScanRelease(HSO_WEB);
+    err = "HaLow task busy, try again";
+    return -1;
+  }
+  // the next generation is ours; a wake-up for any other scan's end keeps waiting
+  uint32_t t0 = millis(), lim = timeoutMs + 5000;
+  HalowScanInfo si;
+  for (;;) {
+    uint32_t el = millis() - t0;
+    bool woke = el < lim && halowScanWait(lim - el);
+    si = halowScanInfo();
+    if (si.gen != g0 && si.owner == HSO_WEB && scanEnded(si.st)) break;
+    if (!woke) {
+      halowScanRelease(HSO_WEB);   // if it never started, a late MSG_SCAN then starts nothing
+      err = "scan timed out";
+      return -1;
+    }
+  }
+  int n = halowScanCopy(out, max);
+  if (si.st == HSS_FAILED) { err = "scan request rejected by the driver"; return -1; }
+  if (si.st == HSS_TERMINATED && n == 0) { err = "scan rejected (radio busy, try again)"; return -1; }
   return n;
 }
 
-static bool postRequest(volatile bool &queued, uint32_t type) {
+bool HalowMorseClass::scanStart() {
+  if (s_state != RUNNING) return false;
+  uint32_t m = msg(MSG_SCAN, 0);
+  return xQueueSend(s_q, &m, 0) == pdTRUE;
+}
+
+static bool postRequest(volatile bool &queued, uint32_t type, uint32_t val = 0) {
   if (s_state != HalowMorseClass::RUNNING) return false;
   if (queued) return true;
   queued = true;
-  uint32_t m = msg(type, 0);
+  uint32_t m = msg(type, val);
   if (xQueueSend(s_q, &m, 0) != pdTRUE) {
     queued = false;
     return false;
@@ -643,7 +641,19 @@ static bool postRequest(volatile bool &queued, uint32_t type) {
   return true;
 }
 
-bool HalowMorseClass::reassociate() { return postRequest(s_reassocQueued, MSG_REASSOC); }
+bool HalowMorseClass::selScan() { return postRequest(s_selScanQueued, MSG_SCAN_SEL); }
+
+bool HalowMorseClass::reassociate(uint8_t why) {
+  if (why == REASSOC_WD && s_state == RUNNING) {
+    // a selector re-association already waiting serves this one too, as a watchdog one
+    portENTER_CRITICAL(&s_mux);
+    bool waiting = s_reassocQueued;
+    if (waiting) s_reassocWd = true;
+    portEXIT_CRITICAL(&s_mux);
+    if (waiting) return true;
+  }
+  return postRequest(s_reassocQueued, MSG_REASSOC, why);
+}
 
 bool HalowMorseClass::takeReassocFailed() {
   bool f = s_reassocFailed;
@@ -654,6 +664,18 @@ bool HalowMorseClass::takeReassocFailed() {
 bool HalowMorseClass::retarget(const uint8_t bssid[6]) {
   halowStaSetTarget(bssid);
   return postRequest(s_targetQueued, MSG_TARGET);
+}
+
+uint32_t HalowMorseClass::queueDrops() { return s_qDrops; }
+
+void HalowMorseClass::testDrop(uint8_t n) {
+  if (!n) {   // as if one event had not fit: the halow task re-reads the state
+    __atomic_fetch_add(&s_qDrops, 1, __ATOMIC_RELAXED);
+    return;
+  }
+  portENTER_CRITICAL(&s_mux);
+  s_testDrop = n;
+  portEXIT_CRITICAL(&s_mux);
 }
 
 void HalowMorseClass::testArmGuardAndRestart() {

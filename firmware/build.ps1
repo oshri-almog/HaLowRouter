@@ -10,6 +10,8 @@
 #   .\build.ps1 -Board xiao            # Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (always Morse)
 #                                      #   -> build\xiao\  (board files: boards\xiao\)
 #   .\build.ps1 -Board xiao -XiaoStaging   # first XIAO flash only: USB networking off by default
+#   .\build.ps1 -Board xiao -XiaoModule elecrow   # XIAO + Elecrow Wireless Module for Wi-Fi HaLow
+#                                      #   -> build\xiao-elecrow\  (board files: boards\xiao-elecrow\)
 #   -ExtraDefines "-DHLR_HALOW_SUBBANDS=0"  # optional Morse backend knobs
 #
 # The SDK (arduino-cli + Heltec core + compiler) lives in -SdkDir, by default
@@ -25,6 +27,7 @@ param(
   [ValidateSet('rc32', 'xiao')] [string]$Board = 'rc32',
   [ValidateSet('', 'heltec', 'morse')] [string]$HalowBackend = '',
   [switch]$XiaoStaging,
+  [ValidateSet('seeed', 'elecrow')] [string]$XiaoModule = 'seeed',
   [string]$ExtraDefines = ""
 )
 $ErrorActionPreference = "Stop"
@@ -45,10 +48,13 @@ if ($Board -eq 'xiao' -and $HalowBackend -ne 'morse') {
   throw "-Board xiao needs -HalowBackend morse (Heltec's HaLow library needs a per-chip license this board does not have)"
 }
 if ($XiaoStaging -and $Board -ne 'xiao') { throw "-XiaoStaging is for -Board xiao only" }
+if ($XiaoModule -ne 'seeed' -and $Board -ne 'xiao') { throw "-XiaoModule is for -Board xiao only" }
+# board name in the OTA image tag (board.h HLR_BOARD_NAME): the Elecrow module has its own pin map
+$TagBoard = $Board; if ($XiaoModule -eq 'elecrow') { $TagBoard = 'xiaoe' }
 if ($ExtraDefines -and $ExtraDefines -notmatch '^(\s*-D[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_]+)?)+\s*$') {
   throw "-ExtraDefines takes only -DNAME or -DNAME=value flags"
 }
-$Variant   = "$Board-$HalowBackend"          # rc32-heltec (default) | rc32-morse | xiao-morse
+$Variant   = "$TagBoard-$HalowBackend"       # rc32-heltec (default) | rc32-morse | xiao-morse | xiaoe-morse
 $IsDefault = $Variant -eq 'rc32-heltec' -and -not $ExtraDefines
 
 $Here     = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -62,6 +68,7 @@ $CliCfg   = Join-Path $Ard "arduino-cli.yaml"
 $Tag      = ""                                # file name suffix of non-default variants
 if (-not $IsDefault) {
   if ($Board -eq 'xiao') { $Tag = "xiao" } else { $Tag = "rc32-$HalowBackend" }
+  if ($XiaoModule -eq 'elecrow') { $Tag += "-elecrow" }
   if ($XiaoStaging) { $Tag += "-staging" }
   if ($ExtraDefines) { $Tag += "-custom" }
   $Out = Join-Path $Here "build\$Tag"
@@ -149,8 +156,10 @@ if ($Board -eq 'xiao') {
   # take a quoted path inside build.extra_libs.
   if ($SdkDir -match '\s') { throw "SdkDir must not contain spaces for -Board xiao" }
   $XiaoSrc = Join-Path $Here "boards\xiao"
-  $XiaoDir = Join-Path $SdkDir "boards\xiao"
-  Copy-IfChanged (Join-Path $XiaoSrc "pins_arduino.h") (Join-Path $XiaoDir "variant\pins_arduino.h")
+  $Mod     = if ($XiaoModule -eq 'elecrow') { 'xiao-elecrow' } else { 'xiao' }
+  $XiaoDir = Join-Path $SdkDir "boards\$Mod"
+  # only the pin map differs between the XIAO modules: partitions and BCF come from boards\xiao
+  Copy-IfChanged (Join-Path $Here "boards\$Mod\pins_arduino.h") (Join-Path $XiaoDir "variant\pins_arduino.h")
   Copy-IfChanged (Join-Path $XiaoSrc "partitions.csv") (Join-Path $XiaoDir "variant\partitions.csv")
   Copy-IfChanged (Join-Path $XiaoSrc "libbcf_mf16858.a") (Join-Path $XiaoDir "bcf\libbcf_mf16858.a")
   if (Select-String -Quiet -CaseSensitive -Pattern '^\s*#\s*define\s+(HT_RC3268|HALOW_LDO)' (Join-Path $XiaoDir "variant\pins_arduino.h")) {
@@ -182,12 +191,14 @@ foreach ($w in '__wrap_mmwlan_alloc_mmpkt_for_tx', '__wrap_mmwlan_tx_wait_until_
 foreach ($w in '__wrap_netif_set_default', '__wrap_dns_setserver') {
   if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "uplink wrap not linked: $w missing" }
 }
+# every variant: the uplink health probes (ulprobe.cpp; its tick is extern "C" so unmangled)
+if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\bulProbeTickT\b')) { throw "probe core not linked: ulProbeTickT missing" }
 # every variant: exactly one board tag, matching the variant (OTA board marker, see HaLowRouter\imgtag.h)
 $bin = [IO.File]::ReadAllBytes($AppBin)
 $txt = [Text.Encoding]::ASCII.GetString($bin)
 $tags = [regex]::Matches($txt, 'HLRBOARD=([a-z0-9]{1,7});HLRHALOW=([a-z0-9]{1,7});')
-if ($tags.Count -ne 1 -or $tags[0].Groups[1].Value -ne $Board -or $tags[0].Groups[2].Value -ne $HalowBackend) {
-  throw "image tag check failed: expected exactly one HLRBOARD=$Board;HLRHALOW=$HalowBackend; (found $($tags.Count))"
+if ($tags.Count -ne 1 -or $tags[0].Groups[1].Value -ne $TagBoard -or $tags[0].Groups[2].Value -ne $HalowBackend) {
+  throw "image tag check failed: expected exactly one HLRBOARD=$TagBoard;HLRHALOW=$HalowBackend; (found $($tags.Count))"
 }
 if ($bin[0] -ne 0xE9 -or $bin[2] -ne 0x02 -or $bin[3] -ne 0x3F) { throw "image header is not DIO / 8MB / 80m" }
 if ($HalowBackend -eq 'morse') {
@@ -202,8 +213,8 @@ if ($HalowBackend -eq 'morse') {
   foreach ($need in 'bcf_binary_start', 'firmware_binary_start', 'mmwlan_sta_enable', 'mmipal_init') {
     if (-not ($syms | Select-String -CaseSensitive -Quiet "\b$need\b")) { throw "Morse build is missing $need" }
   }
-  # one uplink only: the multi-uplink engine (uplinks.cpp; its tick is extern "C") must not be linked
-  if ($wrapSyms | Select-String -CaseSensitive -Quiet '\buplinksTickT\b') { throw "Morse build must not link the uplink engine" }
+  # one uplink only: the multi-uplink engine (uplinks.cpp; its uplinksLoop is extern "C") must not be linked
+  if ($wrapSyms | Select-String -CaseSensitive -Quiet '\buplinksLoop\b') { throw "Morse build must not link the uplink engine" }
   $mapTxt = [IO.File]::ReadAllText($Map)
   if ($mapTxt.Contains("libheltec_halow.a(HaLow.cpp.o)")) { throw "Morse build pulled libheltec_halow.a(HaLow.cpp.o)" }
   if ($Board -eq 'xiao') {
@@ -211,12 +222,12 @@ if ($HalowBackend -eq 'morse') {
     if ($mapTxt.Contains("libbcf_HC01")) { throw "XIAO build links the RC32 (HC01) BCF" }
   }
   Write-Host "Post-link checks: no Heltec HaLow wrapper / license code linked, BCF + MM6108 firmware present"
-} elseif (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\buplinksTickT\b')) {
-  throw "uplink engine not linked: uplinksTickT missing"
+} elseif (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\buplinksLoop\b')) {
+  throw "uplink engine not linked: uplinksLoop missing"
 } elseif (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\b__wrap_tcpip_input\b')) {
   throw "uplink engine's input filter not linked: __wrap_tcpip_input missing"
 }
-Write-Host "Post-link checks: uplink wraps linked$(if ($HalowBackend -eq 'morse') { ', no uplink engine' } else { ', uplink engine linked' })"
+Write-Host "Post-link checks: uplink wraps linked, probe core linked$(if ($HalowBackend -eq 'morse') { ', no uplink engine' } else { ', uplink engine linked' })"
 
 # 5b) one image for a blank chip (web flasher / esptool at 0x0):
 #     bootloader @0x0, partition table @0x8000, boot_app0 @0xe000, app @0x10000

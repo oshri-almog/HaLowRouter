@@ -209,9 +209,15 @@ static void startCb(void *) {
   logf("dns: proxy listening on LAN addresses, port 53");
 }
 
+// every flush (any cause, proxy on or off), written only here in the tcpip thread
+static volatile uint32_t s_dnsFlushes = 0;
+
 void dnsProxyFlushT() {
   for (int i = 0; i < SLOTS; i++) s_slots[i].used = false;
+  s_dnsFlushes = s_dnsFlushes + 1;
 }
+
+uint32_t dnsProxyFlushCount() { return s_dnsFlushes; }
 
 static void flushCb(void *) { dnsProxyFlushT(); }
 
