@@ -477,11 +477,18 @@ example `CET-1CEST,M3.5.0,M10.5.0/3`), and the admin username and password.
 
 ![Backup and firmware](screenshots/11-backup-firmware.png)
 
-**Download backup** / **Restore backup** (the configuration as JSON), **Firmware upgrade** (upload
-`HaLowRouter-vX.Y.Z.bin` from a release, or `HaLowRouter-xiao-vX.Y.Z.bin` on a XIAO; the build calls
-them `build\HaLowRouter.ino.bin` and `build\xiao\HaLowRouter-xiao.bin`. From v1.2.0 on the upload
-refuses an image for another board),
+**Download backup** / **Restore backup** (the configuration as JSON), **Firmware upgrade**,
 **Reboot** and **Factory reset**.
+
+**Firmware upgrade** shows the installed version and the newest stable release on GitHub (it checks
+when you open the page, or with **Check for updates**; the unit needs internet on its uplink). When a
+newer one is out, **Install X.Y.Z** downloads the image for this board, writes it and restarts. Settings
+are kept. **Install stable releases automatically** (off by default) does the same once a day, at a
+random minute in the chosen **Update time** hour (the unit's local time, so set the time zone on the
+System page); pre-releases are never installed automatically. Under **Upload a file** you can still
+upload `HaLowRouter-vX.Y.Z.bin` from a release, or `HaLowRouter-xiao-vX.Y.Z.bin` on a XIAO (the build
+calls them `build\HaLowRouter.ino.bin` and `build\xiao\HaLowRouter-xiao.bin`). From v1.2.0 on the upload
+refuses an image for another board.
 
 ### Diagnostics
 
@@ -498,6 +505,11 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
 
 ## 7. Updating, backup and recovery
 
+- **Online update (firmware newer than v1.3.0):** **Backup & Firmware → Firmware upgrade → Install** fetches the
+  newest stable release for this board from GitHub and installs it; settings are kept. Turn on
+  **Install stable releases automatically** to have it done every night in the hour you pick. A remote
+  gets the image through its BASE, so the BASE needs internet; with automatic updates on several units,
+  each picks a random minute, and a remote whose BASE is restarting tries again 15 minutes later.
 - **Firmware update over the network:** download `HaLowRouter-vX.Y.Z.bin` from the
   [releases page](https://github.com/oshri-almog/HaLowRouter/releases) and upload it under **Backup &
   Firmware → Firmware upgrade**. Settings are kept. This also works across the HaLow link, for example

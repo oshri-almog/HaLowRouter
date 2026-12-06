@@ -126,5 +126,8 @@
   ["following point with the DNS proxy", {"halow": {"mode": "mesh_point", "mesh_select": "auto"}, "wifi": {"mode": "ap"}}, null, {"board": "rc32", "backend": "heltec", "via": "check"}],
   ["mesh gateway choice as a number", {"halow": {"mode": "mesh_point", "mesh_select": 2}, "wifi": {"mode": "ap"}}, null, {"board": "rc32", "backend": "heltec", "via": "check"}],
   ["mesh point without DNS proxy, mesh_select not given (1.2 change)", {"halow": {"mode": "mesh_point"}, "wifi": {"mode": "ap"}, "sys": {"dns_proxy": false}}, null, {"board": "rc32", "backend": "heltec", "via": "check"}],
-  ["mesh gateway with the internet probe off and no address", {"halow": {"mode": "mesh_gw", "mesh_gw_id": 1, "mesh_prio": 5, "lan": {"ip": "192.168.150.1", "mask": "255.255.255.0", "dhcp": true, "dhcp_start": "192.168.150.100", "dhcp_end": "192.168.150.124", "nat": true}}, "sys": {"dns_proxy": true}, "wan": {"inet_probe": "off", "probe": ["", ""]}}, null, {"board": "rc32", "backend": "heltec", "via": "check"}]
+  ["mesh gateway with the internet probe off and no address", {"halow": {"mode": "mesh_gw", "mesh_gw_id": 1, "mesh_prio": 5, "lan": {"ip": "192.168.150.1", "mask": "255.255.255.0", "dhcp": true, "dhcp_start": "192.168.150.100", "dhcp_end": "192.168.150.124", "nat": true}}, "sys": {"dns_proxy": true}, "wan": {"inet_probe": "off", "probe": ["", ""]}}, null, {"board": "rc32", "backend": "heltec", "via": "check"}],
+  ["update hour 24", {"sys": {"update_hour": 24}}, "update_hour must be a whole number between 0 and 23", {"board": "*", "backend": "*", "via": "check"}],
+  ["update hour 1.5", {"sys": {"update_hour": 1.5}}, "update_hour must be a whole number between 0 and 23", {"board": "*", "backend": "*", "via": "check"}],
+  ["auto update at 23:00", {"sys": {"auto_update": true, "update_hour": 23}}, null, {"board": "*", "backend": "*", "via": "check"}]
 ]

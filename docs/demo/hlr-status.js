@@ -338,7 +338,7 @@
     var c = {
       sys: { hostname: B.hostname, admin_user: 'admin', admin_pass: 'admin', ntp: 'pool.ntp.org', tz: 'UTC0',
              remote_admin: false, dns_proxy: true, dns1: ZERO, dns2: ZERO, wan_watchdog_min: 0, mdns: true,
-             share_clients: true },
+             share_clients: true, auto_update: false, update_hour: 4 },
       wan: wanDefaults(),
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20 },

@@ -33,7 +33,7 @@ segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of 
 - **mDNS** (`http://<hostname>.local/`), **NTP** with a POSIX timezone
 - **Admin**: HTTP Basic auth, CSRF protection, optional remote admin from the WAN (off by default)
 - **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.N.1/24 by default, N = 170-249 and different per unit) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). See [USB network adapter](#usb-network-adapter).
-- **Maintenance**: firmware upgrade from the web page (OTA, A/B partitions), config backup/restore as JSON, reboot, factory reset, ping, system log
+- **Maintenance**: firmware upgrade from the web page (OTA, A/B partitions), online update from the GitHub releases with optional automatic updates (see [Online firmware update](#online-firmware-update)), config backup/restore as JSON, reboot, factory reset, ping, system log
 
 ## Typical setup: two units as a long-range Ethernet link
 
@@ -477,6 +477,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/basesel.*` | BASE selector (several BASEs, every build): pinning, health, blacklist, failback, flap limiter, crash guard, the `halow base` console commands, `/api/halow/switch` |
 | `HaLowRouter/meshgw.*` | several gateways on one HaLow mesh (Heltec backend): announcements, gateway table and conflicts, the gateways' DHCP filter, a point's gateway choice, `mesh` console commands, `/api/mesh/use` |
 | `HaLowRouter/halow_relay.*` | HaLow AP (Heltec backend): relays frames between its stations, unless `halow.ap_isolate` |
+| `HaLowRouter/fwupdate.*` | online firmware update: latest stable release from GitHub, download over HTTPS into PSRAM, the nightly automatic update, `/api/fwup*`, serial `update` |
 | `HaLowRouter/imgtag.*` | OTA board tag (`HLRBOARD=...;HLRHALOW=...;`) and the upload check |
 | `HaLowRouter/usbnet.*` | USB network adapter: PHY switch, TinyUSB task, descriptors, NCM ↔ esp_netif glue, USB console |
 | `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
@@ -489,6 +490,48 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `tools/screenshots.py` | regenerates `docs/screenshots/` from the mock server (needs `pip install playwright` and Edge or Chrome) |
 | `tools/ui_smoke.py` | Playwright smoke test of the mesh gateway UI against the mock server's `--mesh` worlds (same requirements as screenshots.py) |
 | `tools/console.py` | sends one serial-console command and prints the reply |
+
+## Online firmware update
+
+**Backup & Firmware → Firmware upgrade** looks up the newest stable release of
+[oshri-almog/HaLowRouter](https://github.com/oshri-almog/HaLowRouter/releases) and installs the image
+for this board, keeping the settings like an upload does.
+
+- **Check:** `GET https://github.com/oshri-almog/HaLowRouter/releases/latest` without following the
+  redirect; its `Location` (`/releases/tag/vX.Y.Z`) names the newest stable release. GitHub leaves drafts
+  and pre-releases out of "latest", so they are never offered. No GitHub API call, so no API rate limit.
+- **Asset per board** (the image tag's `HLRBOARD`, `board.h` `HLR_BOARD_NAME`): `rc32` →
+  `HaLowRouter-vX.Y.Z.bin`, `xiao` → `HaLowRouter-xiao-vX.Y.Z.bin`, `xiaoe` →
+  `HaLowRouter-xiao-elecrow-vX.Y.Z.bin`. A release without the asset answers 404 and nothing is written.
+- **Download:** `esp_http_client` with the ESP-IDF certificate bundle (`esp_crt_bundle_attach`, already
+  in the core's prebuilt mbedTLS), following the redirect to GitHub's asset host. The whole image goes
+  into a PSRAM buffer (no flash access while it arrives), then the web OTA's writer
+  (`webui.cpp otaFlashImage`) checks it like an upload, board tag, flash header and the ESP-IDF image
+  validation, writes the other OTA slot and switches the boot partition; the unit restarts 3 s later.
+  An image for another board is refused there as well.
+- **Memory:** this SDK builds mbedTLS with `CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC`, so a TLS session would
+  take ~40 KB of internal RAM. While the update task talks to GitHub, `mbedtls_platform_set_calloc_free`
+  points mbedTLS at PSRAM (internal RAM only as a fallback); the HTTP buffers (8 KB / 6 KB) are PSRAM
+  too. The task (8 KB internal stack) exists only during a check or download. Needs PSRAM.
+- **No internet:** the check fails with a message (*cannot connect to GitHub ...*), nothing else
+  changes. Socket timeout 30 s per read, enough for a slow HaLow hop (a 2.2 MB image takes about 20-40 s
+  at 1 Mbit/s).
+- **Automatic updates** (`sys.auto_update`, off by default; `sys.update_hour` 0-23, default 4): with the
+  clock set (NTP), once a day at a random minute between `:00` and `:44` of that local hour (`sys.tz`), the
+  unit checks, and installs and restarts when a newer stable release is out. The random minute spreads
+  the units of one network, the hour keeps the restart away from the hours the link is used. A failed
+  check (no internet yet, the BASE restarting for its own update) is retried twice, 15 min apart. Before
+  restarting into an automatic update the version is noted in NVS (namespace `fwup`); if the unit then
+  comes up on another version (the new one did not start), that version is skipped by the automatic
+  update from then on (`auto.skip`); installing it by hand still works. Both settings apply without a
+  restart.
+- **API:** `GET /api/fwup` → `{installed, board, state (idle|checking|downloading|flashing|rebooting|error),
+  latest, newer, asset, checked_s, error, installing, done, total, auto: {on, hour, clock, last, skip}}`;
+  `POST /api/fwup/check`; `POST /api/fwup/install?version=X.Y.Z` (only the newest stable release found
+  by the last check, and only when newer). Both answer the status, or 409 while a job runs. The upload
+  (`/api/ota`) is refused while an online update is being installed.
+- **Serial console:** `update` (status), `update check`, `update install X.Y.Z [force]`. `force`
+  installs any published release, the same version or an older one too (for tests and downgrades).
 
 ## Stable DHCP addresses
 

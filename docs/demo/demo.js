@@ -144,6 +144,47 @@
              meshPin: st.meshPin || 0, meshSwitches: st.meshSwitches || 0, meshLast: st.meshLast || null };
   }
 
+  // ---------------------------------------------------------------- online update (fwupdate.cpp)
+  // Made up: a check takes 1.5 s and finds the next patch release; an install "downloads" for
+  // 8 s, writes for 2 s, then the unit restarts on the new version. Nothing is fetched.
+  var FWUP_BUSY = ['checking', 'downloading', 'flashing', 'rebooting'], FWUP_SIZE = 2183424;
+  function verNum(v) { var p = String(v).split('.').map(Number); return (p[0] || 0) * 1e6 + (p[1] || 0) * 1e3 + (p[2] || 0); }
+  function fwupAsset(v) { return (st.board === 'xiao' ? 'HaLowRouter-xiao-v' : 'HaLowRouter-v') + v + '.bin'; }
+  function fwupStatus() {
+    var f = st.fwup || (st.fwup = { state: 'idle', t: 0, latest: '', checked: null, ver: '' }), now = Date.now();
+    if (f.state === 'checking' && now - f.t > 1500) {
+      var p = String(st.fw).split('.').map(Number);
+      f.latest = p[0] + '.' + p[1] + '.' + (p[2] + 1);
+      f.checked = now;
+      f.state = 'idle';
+      log('fwup: latest stable release ' + f.latest + ', this unit runs ' + st.fw + ' (update available)');
+      persist();
+    }
+    if (f.state === 'downloading' && now - f.t > 8000) {
+      f.state = 'flashing';
+      f.t = now;
+      log('fwup: ' + fwupAsset(f.ver) + ' downloaded, ' + FWUP_SIZE + ' bytes in 8 s');
+      persist();
+    }
+    if (f.state === 'flashing' && now - f.t > 2000) {
+      f.state = 'rebooting';
+      f.t = now;
+      log('ota: ' + FWUP_SIZE + ' bytes erased + written to app1 in 1904 ms');
+      log('fwup: firmware ' + f.ver + ' written, restarting');
+      st.fw = f.ver;
+      reboot('software', '', 'ota');
+    }
+    if (f.state === 'rebooting' && !st.pendingBoot) f.state = 'idle';   // back up on the new version
+    var done = f.state === 'downloading' ? Math.min(FWUP_SIZE, Math.round(FWUP_SIZE * (now - f.t) / 8000))
+             : f.state === 'flashing' || f.state === 'rebooting' ? FWUP_SIZE : 0;
+    var s = st.cfg.sys;
+    return { installed: st.fw, board: st.board, state: f.state, latest: f.latest,
+             newer: !!f.latest && verNum(f.latest) > verNum(st.fw), asset: f.latest ? fwupAsset(f.latest) : '',
+             checked_s: f.checked == null ? null : Math.floor((now - f.checked) / 1000), error: '',
+             installing: FWUP_BUSY.indexOf(f.state) > 0 ? f.ver : '', done: done, total: done ? FWUP_SIZE : 0,
+             auto: { on: !!s.auto_update, hour: s.update_hour == null ? 4 : s.update_hour, clock: true, last: '', skip: '' } };
+  }
+
   // ---------------------------------------------------------------- API
   function json(obj, status) { return { status: status || 200, type: 'application/json', body: JSON.stringify(obj) }; }
   function ok(msg, rb) { return json({ ok: true, msg: msg || 'ok', reboot: !!rb }); }
@@ -181,6 +222,9 @@
           return res && res.ok === false ? err(res.error, res.status || 400) : json(res);
         });
         case '/api/log': return r({ status: 200, type: 'text/plain', body: st.log.join('\n') + '\n' });
+        case '/api/fwup':
+          if (PROV) return r(err('not available before flashing', 409));
+          return r(json(fwupStatus()));
       }
     } else if (method === 'POST') {
       switch (p) {
@@ -193,13 +237,19 @@
             notifyParent();
             return r(ok('kept for flashing'));
           }
-          // only halow.ap_isolate changed: applied at once, without the reboot (configSaveJson)
-          var was = JSON.parse(JSON.stringify(cfg));
-          was.halow.ap_isolate = !!res.cfg.halow.ap_isolate;
-          if (!!cfg.halow.ap_isolate !== !!res.cfg.halow.ap_isolate &&
-              JSON.stringify(HLR.exportConfig(was)) === JSON.stringify(HLR.exportConfig(res.cfg))) {
-            st.cfg = res.cfg;
-            log('config: halow.ap_isolate=' + !!res.cfg.halow.ap_isolate + ' applied without a restart');
+          // only live settings changed (halow.ap_isolate, sys.auto_update, sys.update_hour): applied at
+          // once, without the reboot (configSaveJson)
+          var was = JSON.parse(JSON.stringify(cfg)), n = res.cfg;
+          was.halow.ap_isolate = !!n.halow.ap_isolate;
+          was.sys.auto_update = !!n.sys.auto_update;
+          was.sys.update_hour = n.sys.update_hour;
+          var isoCh = !!cfg.halow.ap_isolate !== !!n.halow.ap_isolate,
+              updCh = !!cfg.sys.auto_update !== !!n.sys.auto_update || cfg.sys.update_hour !== n.sys.update_hour;
+          if ((isoCh || updCh) && JSON.stringify(HLR.exportConfig(was)) === JSON.stringify(HLR.exportConfig(n))) {
+            st.cfg = n;
+            if (isoCh) log('config: halow.ap_isolate=' + !!n.halow.ap_isolate + ' applied without a restart');
+            if (updCh) log('config: sys.auto_update=' + !!n.sys.auto_update + ', sys.update_hour=' + n.sys.update_hour +
+                           ' applied without a restart');
             persist();
             return r(ok('saved and applied'));
           }
@@ -266,6 +316,31 @@
           }
           persist();
           return r(json(b2.reply));
+        }
+        case '/api/fwup/check': {
+          if (PROV) return r(err('not available before flashing', 409));
+          var f0 = fwupStatus();
+          if (FWUP_BUSY.indexOf(f0.state) >= 0) return r(err('an update check or install is already running', 409));
+          st.fwup.state = 'checking';
+          st.fwup.t = Date.now();
+          persist();
+          return r(json(fwupStatus()));
+        }
+        case '/api/fwup/install': {
+          if (PROV) return r(err('not available before flashing', 409));
+          var f1 = fwupStatus(), v = q.get('version') || '';
+          if (!/^\d+\.\d+\.\d+$/.test(v)) return r(err('version must look like 1.3.1'));
+          if (!f1.latest) return r(err('check for updates first', 409));
+          if (v !== f1.latest) return r(err('v' + v + ' is not the newest stable release (' + f1.latest + ')', 409));
+          if (verNum(v) <= verNum(st.fw)) return r(err('v' + v + ' is not newer than this firmware (' + st.fw + ')', 409));
+          if (FWUP_BUSY.indexOf(f1.state) >= 0) return r(err('an update check or install is already running', 409));
+          log('web: online update to ' + v + ' requested');
+          log('fwup: downloading ' + fwupAsset(v));
+          st.fwup.state = 'downloading';
+          st.fwup.t = Date.now();
+          st.fwup.ver = v;
+          persist();
+          return r(json(fwupStatus()));
         }
         case '/api/usb/flashmode':
           if (PROV) return r(err('not available before flashing', 409));
