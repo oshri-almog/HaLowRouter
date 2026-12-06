@@ -63,8 +63,9 @@ upload firmware. Nothing leaves your browser; **Reset demo** starts over.
 The [setup guide](docs/SETUP.md) covers the hat, flashing options, every page of the UI, updates and
 troubleshooting.
 
-To update a running RC32, upload the release's `HaLowRouter-vX.Y.Z.bin` under **Backup & Firmware →
-Firmware upgrade**. Settings are kept. Never upload a `*-xiao*.bin` file to an RC32: units on v1.1.0
+To update a running unit, open **Backup & Firmware → Firmware upgrade** and press **Install** (after
+v1.3.0 the unit fetches the newest stable release for its board from GitHub, and can do it nightly by
+itself), or upload the release's `HaLowRouter-vX.Y.Z.bin` there. Settings are kept. Never upload a `*-xiao*.bin` file to an RC32: units on v1.1.0
 or older accept it and lose HaLow, Wi-Fi and Ethernet until they are reflashed over USB on site.
 
 ```

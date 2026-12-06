@@ -28,6 +28,7 @@
 #include "dnsproxy.h"
 #include "portfwd.h"
 #include "clients.h"
+#include "fwupdate.h"
 #include "uplinks.h"
 #include "basesel.h"
 #include "dhcpkeep.h"
@@ -98,7 +99,7 @@ static void serialConsole() {
     if (cmd == "help") {
       con.println("commands: status | clients | config | config set {json} | config check {json} | log | log clear | "
                   "uplink | halow base [switch|fault|clear|scan] | mesh [use|set|fault|leases|inject|poke|renew] ... | "
-                  "ping <host> [n] | halowtest selcrash [sw] | reboot | dfu | factory");
+                  "ping <host> [n] | update [check|install <ver> [force]] | halowtest selcrash [sw] | reboot | dfu | factory");
       if (usbnetActive())
         con.println("USB networking is on. To flash: `dfu` (or open this port at 1200 baud, or upload with "
                     "UploadMode=cdc) reboots once with USB networking paused; then flash on the USB-Serial/JTAG port.");
@@ -176,6 +177,8 @@ static void serialConsole() {
       else if (c < 1 || c > 10 || String(c) != (n.isEmpty() ? String("4") : n)) con.println("ERR n must be 1-10");
       else if (pingRun(host.c_str(), (int)c, json, err)) con.println("OK " + json);
       else con.println("ERR " + err);
+    } else if (cmd == "update" || cmd.startsWith("update ")) {   // online update (fwupdate.cpp)
+      con.println(fwupConsole(cmd.substring(6)));
     } else if (cmd == "halow base" || cmd.startsWith("halow base ")) {   // the BASE selector (all builds)
       con.println(baseSelCommand(cmd.c_str() + 10));
     } else if (cmd == "halowtest selcrash" || cmd == "halowtest selcrash sw") {   // tests the selector's crash guard
@@ -230,6 +233,7 @@ void setup() {
   portFwdBegin();
   clientsBegin();
   webBegin();
+  fwupBegin();
 }
 
 void loop() {
@@ -238,6 +242,7 @@ void loop() {
   clientsLoop();
   dhcpKeepLoop();
   webLoop();
+  fwupLoop();
   timeAndMdnsLoop();
   checkResetButton();
   serialConsole();

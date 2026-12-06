@@ -16,6 +16,7 @@
 #include "uplinks.h"
 #include "basesel.h"
 #include "meshgw.h"
+#include "fwupdate.h"
 
 static WebServer server(80);
 static uint32_t s_rebootAt = 0;
@@ -297,6 +298,23 @@ static bool otaWriteFlash(const uint8_t *data, size_t len) {
   return true;
 }
 
+// The online update's writer (fwupdate.cpp, loop task): the image is already in memory, so
+// the same checks and write as an upload received into PSRAM. The caller restarts.
+bool otaFlashImage(const uint8_t *data, size_t len, String &err) {
+  s_otaFailed = false;
+  s_otaDone = false;
+  s_otaErr = "";
+  otaReset();
+  s_otaPart = esp_ota_get_next_update_partition(nullptr);
+  if (!s_otaPart) { err = "no OTA partition"; return false; }
+  if (!data || len > s_otaPart->size) { err = "image larger than the OTA partition"; return false; }
+  if (len && data[0] != 0xE9) { err = "not an ESP32 firmware image (bad magic byte)"; return false; }
+  bool ok = otaWriteFlash(data, len);
+  if (!ok) err = s_otaErr.length() ? s_otaErr : String("write failed");
+  s_otaDone = false;   // the upload's "committed, client gone" path must not pick this up
+  return ok;
+}
+
 static void handleOtaUpload() {
   HTTPUpload &up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
@@ -309,6 +327,7 @@ static void handleOtaUpload() {
     s_otaAuthorized = allowedSource() && hostAllowed() && server.authenticate(cfg.sys.adminUser, cfg.sys.adminPass) &&
                       server.hasHeader("X-Requested-With");
     if (!s_otaAuthorized) { s_otaFailed = true; logf("ota: rejected (auth/CSRF)"); return; }
+    if (fwupBusy()) { otaFail("an online update is being installed"); return; }
     // The WebServer gives up on an upload after 5 s without data (the socket
     // timeout). Wireless clients pause longer than that now and then (phone
     // background scans, retransmission backoff), which aborted multi-MB uploads.
@@ -471,6 +490,23 @@ void webBegin() {
     scheduleReboot(1000, RST_FACTORY);
   });
   server.on("/api/ota", HTTP_POST, handleOtaDone, handleOtaUpload);
+  // online update from the GitHub releases (fwupdate.cpp): status, start a check, install
+  server.on("/api/fwup", HTTP_GET, [] { if (checkAuth()) sendJson(fwupStatusJson()); });
+  server.on("/api/fwup/check", HTTP_POST, [] {
+    if (!checkPost()) return;
+    String err;
+    int code = 200;
+    if (!fwupStartCheck(err, code)) { sendErr(err, code); return; }
+    sendJson(fwupStatusJson());
+  });
+  server.on("/api/fwup/install", HTTP_POST, [] {
+    if (!checkPost()) return;
+    String err;
+    int code = 200;
+    if (!fwupStartInstall(server.arg("version").c_str(), false, err, code)) { sendErr(err, code); return; }
+    logf("web: online update to %s requested", server.arg("version").c_str());
+    sendJson(fwupStatusJson());
+  });
   server.onNotFound([] {
     if (!checkAuth()) return;
     server.send(404, "text/plain", "not found");

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Online firmware update.** **Backup & Firmware → Firmware upgrade** shows the installed version
+  and the newest stable release of the GitHub project, and **Install** downloads the image for this
+  board (`HaLowRouter-vX.Y.Z.bin` on an RC32, `HaLowRouter-xiao-vX.Y.Z.bin` /
+  `HaLowRouter-xiao-elecrow-vX.Y.Z.bin` on a XIAO, chosen from the image's board tag), writes it with
+  the upload's checks (an image for another board is refused) and restarts. Settings are kept. The
+  download goes over HTTPS (the ESP-IDF certificate bundle) into PSRAM; a unit without internet shows
+  why the check failed and nothing else changes. API: `GET /api/fwup`, `POST /api/fwup/check`,
+  `POST /api/fwup/install?version=X.Y.Z`; serial `update [check | install X.Y.Z [force]]`.
+- **Automatic updates to stable releases** (`sys.auto_update`, off by default). Once a day, at a
+  random minute in the hour `sys.update_hour` (0-23, default 4, local time; needs the NTP clock), the
+  unit installs a newer stable release (never a pre-release or draft) and restarts. A failed check is
+  retried twice, 15 min apart; a version that did not come up after an automatic update is not
+  installed automatically again. Both settings apply without a restart.
+
 ## v1.3.0 (2026-12-06)
 
 > **Downgrading to 1.2.x:** first reduce the unit to one uplink (set the other interfaces back to
