@@ -31,10 +31,7 @@ code{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding
 table{border-collapse:collapse;width:100%;font-size:14px}
 td,th{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 .tw{overflow-x:auto}
-.gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
-.gal a{display:block;color:var(--fg);text-decoration:none;font-size:13px}
-.gal img{width:100%;height:170px;object-fit:cover;object-position:top left;border:1px solid var(--line);border-radius:8px;display:block;margin-bottom:5px}
-.gal a:hover img{border-color:var(--acc)}
+iframe.demo{width:100%;height:720px;border:1px solid var(--line);border-radius:8px;display:block;background:var(--bg)}
 a{color:var(--acc)}
 </style>
 </head>
@@ -90,23 +87,8 @@ a{color:var(--acc)}
 
 <div class="card">
  <h2>Web UI</h2>
- <div class="gal">
-  <a href="screenshots/01-overview.png"><img src="screenshots/01-overview.png" alt="Overview page" loading="lazy">Overview</a>
-  <a href="screenshots/02-clients.png"><img src="screenshots/02-clients.png" alt="Clients and leases page" loading="lazy">Clients &amp; Leases</a>
-  <a href="screenshots/03-quick-setup.png"><img src="screenshots/03-quick-setup.png" alt="Quick Setup page" loading="lazy">Quick Setup</a>
-  <a href="screenshots/04-halow.png"><img src="screenshots/04-halow.png" alt="Wi-Fi HaLow page" loading="lazy">Wi-Fi HaLow</a>
-  <a href="screenshots/05-wifi.png"><img src="screenshots/05-wifi.png" alt="Wi-Fi 2.4 GHz page" loading="lazy">Wi-Fi 2.4 GHz</a>
-  <a href="screenshots/06-ethernet.png"><img src="screenshots/06-ethernet.png" alt="Ethernet page" loading="lazy">Ethernet</a>
-  <a href="screenshots/07-wan.png"><img src="screenshots/07-wan.png" alt="WAN / Uplink page" loading="lazy">WAN / Uplink</a>
-  <a href="screenshots/08-dhcp-dns.png"><img src="screenshots/08-dhcp-dns.png" alt="DHCP and DNS page" loading="lazy">DHCP &amp; DNS</a>
-  <a href="screenshots/09-port-forwarding.png"><img src="screenshots/09-port-forwarding.png" alt="Port Forwarding page" loading="lazy">Port Forwarding</a>
-  <a href="screenshots/10-system.png"><img src="screenshots/10-system.png" alt="System page" loading="lazy">System</a>
-  <a href="screenshots/11-backup-firmware.png"><img src="screenshots/11-backup-firmware.png" alt="Backup and Firmware page" loading="lazy">Backup &amp; Firmware</a>
-  <a href="screenshots/12-diagnostics.png"><img src="screenshots/12-diagnostics.png" alt="Diagnostics page" loading="lazy">Diagnostics</a>
-  <a href="screenshots/13-log.png"><img src="screenshots/13-log.png" alt="System Log page" loading="lazy">System Log</a>
-  <a href="screenshots/14-usb-network.png"><img src="screenshots/14-usb-network.png" alt="USB network page" loading="lazy">USB network</a>
-  <a href="screenshots/01-overview-dark.png"><img src="screenshots/01-overview-dark.png" alt="Overview page in dark mode" loading="lazy">Overview (dark mode)</a>
- </div>
+ <p>The real web UI against a simulated router: try it here, or <a href="demo/" target="_blank" rel="noopener">open the live demo full screen</a>. Nothing leaves your browser.</p>
+ <iframe class="demo" src="demo/" title="Live demo of the HaLowRouter web UI" loading="lazy"></iframe>
 </div>
 </main>
 <script>
