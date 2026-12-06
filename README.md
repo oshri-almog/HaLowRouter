@@ -22,10 +22,18 @@ upload firmware. Nothing leaves your browser; **Reset demo** starts over.
 
 - **Any interface can be the uplink (WAN):** Ethernet, 2.4 GHz Wi-Fi client, HaLow client or HaLow
   mesh point; DHCP or static.
+- **Several uplinks with failover (RC32):** up to 3 uplinks at once (Ethernet, 2.4 GHz Wi-Fi client,
+  HaLow client) with gateway and internet probes, a priority order and failback.
+- **Several BASEs for a remote:** a HaLow client can list up to 4 base stations of the same network
+  and moves to the next one when its base loses the link, the gateway or the internet.
 - **Every other interface is a routed LAN** with its own subnet, DHCP server and NAT (NAPT).
 - **Wi-Fi HaLow:** access point, client, 802.11s mesh gateway or mesh point; 9 regions; a channel picker
   driven by the radio's regulatory database; 1/2/4/8 MHz; WPA3-SAE or open; TX power limit; mesh peer
   whitelist; scan.
+- **Several mesh gateways (RC32):** up to 4 gateways, each with its own uplink, serve one HaLow
+  mesh; mesh points use the best gateway with internet and move when it fails.
+- **HaLow stations reach each other:** the base station relays traffic between its remotes, as on a
+  normal Wi-Fi AP. *Isolate stations* keeps them apart.
 - **2.4 GHz Wi-Fi:** AP, client uplink with scan, or both at once.
 - **Ethernet on SPI3:** a W5500 (the hat) or a common W5100 module, detected automatically; WAN or LAN,
   with configurable pins.
@@ -37,7 +45,10 @@ upload firmware. Nothing leaves your browser; **Reset demo** starts over.
   `<device>.lan`), mDNS, NTP, uplink watchdog, HaLow link watchdog.
 - **Admin:** Basic auth, CSRF and DNS-rebinding protection, remote admin off by default, OTA firmware
   update, config backup/restore, factory reset (web, button or serial), system log, ping, serial console.
-- **Quick Setup presets:** base station, remote/client, Wi-Fi uplink, mesh gateway, mesh point.
+- **Quick Setup presets:** base station, second BASE station, remote/client, remote with Wi-Fi
+  backup, Wi-Fi uplink, mesh gateway, mesh point.
+- **Web flasher with settings:** pick the hardware, then keep the board's settings, flash factory
+  settings or fill in your own settings in the browser before flashing.
 
 ## Quick start
 
@@ -72,12 +83,18 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 
 | Area | Status |
 |---|---|
-| HaLow, 2.4 GHz Wi-Fi, routing, DHCP, DNS, port forwarding, OTA, web UI | Tested on two RC32 units with a hardware-in-the-loop suite (13 groups in v1.2.0, plus a XIAO as a third HaLow station). Results and known failures are in the [test report](firmware/tests/TEST_REPORT.md). |
+| HaLow, 2.4 GHz Wi-Fi, routing, DHCP, DNS, port forwarding, OTA, web UI | Tested on two RC32 units with a hardware-in-the-loop suite (13 groups in v1.2.0, plus groups for the v1.3.0 features below, and a XIAO as a third HaLow station). Results and known failures are in the [test report](firmware/tests/TEST_REPORT.md). |
 | Internet through a two-unit HaLow link | Tested: DHCP, DNS, ping and HTTP through both units' NAT. About 1 Mbit/s HTTP at 4-8 MHz on a bench. |
 | W5500 Ethernet | Firmware support complete, and absence detection tested. **Not yet verified on hardware**: the test module didn't answer on SPI. |
 | W5100 Ethernet (v1.1.0) | Tested on a red W5100 module wired to an RC32: auto-detect and forced mode, LAN and static WAN, ping, DNS, web UI, OTA update over Ethernet, 8 and 13 MHz SPI, 10/10 cold boots, 100 Mbit/s UDP floods, module power loss (recovered through /RESET) and cable unplug on the WAN (down after 30 s, up on replug), and a PC on the W5100 LAN getting a DHCP lease and reaching the internet through both units' NAT and the HaLow link (about 1.3 Mbit/s HTTPS), with no driver errors. |
 | USB network adapter (v1.2.0) | Off by default. Tested on an RC32 with Windows 11 (no driver install; DHCP, DNS, internet through the HaLow link at about 4 Mbit/s, *Offer default gateway* on and off, 15/15 HIL `usb` checks) and with an Android phone on a powered OTG cable (shown as Ethernet, used for internet). Flashing without the buttons (1200-baud touch, `dfu`, *Reboot for flashing*, `arduino-cli ... UploadMode=cdc`) and the boot-loop safe mode tested on an RC32. **Not tested:** Linux / Raspberry Pi, Windows 10, macOS. |
 | Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (v1.2.0) | Separate build (`build.ps1 -Board xiao`): a USB HaLow adapter (HaLow client uplink, USB network LAN, 2.4 GHz Wi-Fi off, regions US/CA/AU) on a license-free Morse Micro driver backend. Tested on one XIAO (region US) with an earlier 1.2.0 build, before the DHCP address memory was added: flashed with esptool without pressing the buttons, joined an RC32 base station as a HaLow client with the 2.4 GHz radio off, USB network on Windows 11 (14 `usb` checks of the hardware-in-the-loop suite passed; the internet check was skipped), *Reboot for flashing*, and recovery after the base station rebooted. **Not tested:** Android and Linux hosts, web OTA on the XIAO, the HaLow crash-loop guard. See [firmware/README.md](firmware/README.md#seeed-xiao-esp32s3--wi-fi-halow-module). |
+| Several uplinks (v1.3.0) | RC32, Heltec backend; the Morse builds keep one uplink. Tested on an RC32: a full hardware-in-the-loop run (240 checks passed) and the uplink failover tests T0-T15, slow cases included. **Not tested:** T14, which needs a PC cabled to the W5100. |
+| Several BASEs (v1.3.0) | Every build. Tested on two RC32 units and a XIAO as the remote: 150 checks passed in tiers e0, e0c and two (the 2 failures were a static USB address on the test PC) and 72 of 72 in tier f (remote on the RC32 Morse build). |
+| Several mesh gateways (v1.3.0) | RC32, Heltec backend. Tested on two RC32 units: one numbered gateway with a mesh point (tier A, final build): 35 checks passed, 2 failed (A3b: the serial test path does not cover that web route). Two numbered gateways on one mesh (tier B): 7 of 7 passed. **Not tested:** three or four gateways, a mesh with more than two units. |
+| HaLow station relay, *Isolate stations* (v1.3.0) | Heltec backend, HaLow AP mode. The hardware-in-the-loop suite has a `relay` group (one station pings another with *Isolate stations* off and on). **No recorded result yet.** |
+| Web flasher settings image (v1.3.0) | Checked by `firmware/tools/flasher_test.js` and on an RC32: settings images of one and of two chunks were written and loaded by the firmware. **Not tested:** the settings image on a XIAO. |
+| XIAO + Elecrow HaLow module (v1.3.0) | Separate build (`build.ps1 -Board xiao -XiaoModule elecrow`). Tested on one unit: HaLow client of an RC32 base station, USB network on Windows 11 (19 checks of the `validate_morse` and `usb` groups passed, internet included). **Not tested:** web OTA, Android and Linux hosts. |
 | W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
 
 ## Repository layout
@@ -88,6 +105,7 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | `firmware/web/index.html` | The web UI (single file, embedded gzipped into the firmware) |
 | `firmware/build.ps1` | Windows build/flash script: fetches arduino-cli, the Heltec core and the toolchain |
 | `firmware/boards/xiao/` | XIAO ESP32S3 board files: variant header, partition table, the module's Morse Micro BCF |
+| `firmware/boards/xiao-elecrow/` | Variant header for the XIAO with the Elecrow Wi-Fi HaLow module (its pin map) |
 | `firmware/libraries/` | Vendored, pruned TinyUSB (USB network adapter), passed to the build with `--libraries` |
 | `firmware/tools/` | UI embedder, mock API server, demo builder, web flasher staging, serial console |
 | `firmware/tests/` | Hardware-in-the-loop test suite, logs and test report |

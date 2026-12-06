@@ -111,18 +111,20 @@ image use Option B.
 
 ### Option B: esptool
 
-Download `HaLowRouter-vX.Y.Z-merged.bin` (on a XIAO: `HaLowRouter-xiao-vX.Y.Z-merged.bin`) from the
-[latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) and write it at `0x0`:
+Download `HaLowRouter-vX.Y.Z-merged.bin` from the
+[latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) and write it at `0x0`. On a
+XIAO use `HaLowRouter-xiao-vX.Y.Z-merged.bin` (Seeed HaLow module) or
+`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.3.0:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.2.0-merged.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.3.0-merged.bin
 ```
 
 The merged image also covers the settings partition, so it resets the configuration. To update and keep
 your settings, flash the separate parts from the release instead:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.2.0.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.3.0.bin
 ```
 
 ### Option C: build from source
@@ -184,12 +186,62 @@ one on the remote to the device.
 
 | Preset | Uplink (WAN) | LANs |
 |---|---|---|
+| **Second BASE station** | Ethernet | HaLow AP on its own channel (US: 44) with DHCP pool .150-.199 + Wi-Fi AP. See [Several BASE stations](#several-base-stations). |
+| **Remote with Wi-Fi backup** | HaLow client, 2.4 GHz client as backup | Ethernet LAN + Wi-Fi AP. Only on builds with several uplinks (RC32, Heltec backend). |
 | **Wi-Fi uplink** | 2.4 GHz client to an existing Wi-Fi network | HaLow AP + Ethernet LAN |
 | **Mesh gateway** | Ethernet | HaLow 802.11s mesh |
 | **Mesh point** | HaLow 802.11s mesh | Ethernet LAN + Wi-Fi AP |
+| **USB HaLow adapter** | HaLow client | USB network (XIAO only) |
 
-Rules the firmware enforces: exactly one interface is the uplink, LAN subnets can't overlap each other
-or the WAN, and you can't save a config that leaves no way to reach the admin page.
+Rules the firmware enforces: every interface in a client role (Ethernet *WAN*, HaLow *client* or
+*mesh point*, Wi-Fi *client*) is an uplink. An RC32 can have up to three uplinks (Ethernet, HaLow and
+Wi-Fi), and two or more need the DNS proxy. The XIAO and the RC32 Morse build have exactly one. LAN
+subnets can't overlap each other or the WAN, and you can't save a config that leaves no way to reach
+the admin page.
+
+### Backup uplinks
+
+An RC32 (Heltec backend) can use a second or third interface as a backup uplink and switch to it
+when the first one fails. A remote that uses its HaLow link and falls back to a 2.4 GHz Wi-Fi
+network:
+
+1. Quick Setup → **Remote with Wi-Fi backup**, then set the HaLow region, SSID and password as for a
+   normal remote.
+2. On **Wi-Fi 2.4 GHz**, press **Scan** and pick the backup network. The unit's own AP moves to that
+   network's channel.
+3. On **WAN / Uplinks**, check the order (the first healthy uplink carries the traffic) and the
+   health check. Save & Apply.
+
+For a base station with two internet connections, set Ethernet to *WAN uplink* and the 2.4 GHz Wi-Fi
+to *Access point + client uplink* (or *Client*), and order them on **WAN / Uplinks**. The Overview lists every uplink with
+its state, and **Use now** picks one by hand until the next restart.
+
+### Several BASE stations
+
+A remote can list up to 4 BASE stations of the same network and move to the next one when its BASE
+fails, without a restart. This works on every build, including the XIAO. With two BASEs:
+
+1. **BASE 1:** Quick Setup → **Base station**, as usual. On **Wi-Fi HaLow → HaLow LAN**, set its DHCP
+   pool to 192.168.150.100-149.
+2. **BASE 2:** Quick Setup → **Second BASE station**. Use the *same* region, HaLow SSID and password
+   as BASE 1. The preset picks another channel (US: 44, 8 MHz) and the pool .150-.199. Each BASE
+   needs its own channel and its own uplink.
+3. **Remote:** Quick Setup → **Remote / client**, same SSID and password. On **Wi-Fi HaLow → Several
+   BASEs**, enter both BASEs' BSSIDs (press **Pick** to choose them from a scan) and give them names.
+   Turn on **Use listed BASEs only** so the remote never joins another AP with the same SSID. Save &
+   Apply.
+
+The remote stays on one BASE and moves when that BASE loses the link, the address, the gateway or
+(with the internet probe on) the internet for **Move after** seconds (default 40). Several BASEs need
+the DNS proxy (on by default). Port forwards on the BASEs should point to static addresses in
+.2-.99, which stay the same on either BASE. With BASEs listed, the uplink watchdog (*Reboot if no
+uplink is up for*) must be off or long enough for a move: at least 5 minutes with the default
+*Move after* (more when *Move after* is above 190 s).
+
+The BASEs are separate networks: remotes on BASE 1 do not reach remotes on BASE 2 over HaLow.
+
+For a HaLow mesh with several gateways (up to 4, each with its own uplink), see
+[Mesh with several gateways](../firmware/README.md#mesh-with-several-gateways) in firmware/README.md.
 
 ### USB HaLow adapter: Seeed XIAO ESP32S3 + Wi-Fi HaLow Module
 
@@ -206,7 +258,7 @@ and give the PC (or Raspberry Pi, or phone) it is plugged into a network connect
 
 - It needs its own firmware: write `HaLowRouter-xiao-vX.Y.Z-merged.bin` from the
   [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) at `0x0` with esptool
-  (Option B above, on the XIAO's serial port), or build it with `firmware\build.ps1 -Board xiao`
+  (Option B above, on the XIAO's serial port; with the Elecrow HaLow module, see below), or build it with `firmware\build.ps1 -Board xiao`
   (`build\xiao\HaLowRouter-xiao-merged.bin`), or use the web flasher (from v1.3.0; pick the XIAO
   there). RC32 images do not run on the XIAO, and the web upload refuses them.
 - It starts as a HaLow client of SSID `HaLowRouter` / password `halowrouter`, region US, with the
@@ -224,9 +276,15 @@ and give the PC (or Raspberry Pi, or phone) it is plugged into a network connect
   After 3 crashes in a row shortly after boot it starts once without the USB network (safe mode), and
   after 3 resets in a row during the HaLow start it keeps HaLow off for one boot, so it stays
   reachable either way.
+- **Elecrow module:** a XIAO with the Elecrow *Wireless Module for Wi-Fi HaLow V1.0* needs the Elecrow
+  image instead: `HaLowRouter-xiao-elecrow-v1.3.0-merged.bin` (esptool, at `0x0`), or the XIAO +
+  Elecrow choice in the web flasher, or `firmwareuild.ps1 -Board xiao -XiaoModule elecrow`. The
+  Seeed and Elecrow images do not run on each other's module, and the web upload refuses the other
+  one's image. Tested on one unit: HaLow client of an RC32 base station and the USB network on
+  Windows 11; web OTA was not tested on it.
 - **Never upload a XIAO image (`*-xiao*.bin`) to an RC32.** RC32 units refuse it only from v1.2.0 on;
   an RC32 on v1.1.0 or older installs it and loses HaLow, Wi-Fi and Ethernet until it is reflashed over
-  USB on site. Update every RC32 to the RC32 1.2.0 image first.
+  USB on site. Update every RC32 to an RC32 image of 1.2.0 or later (for example 1.3.0) first.
 
 Details: [firmware/README.md](../firmware/README.md#seeed-xiao-esp32s3--wi-fi-halow-module).
 
@@ -276,6 +334,20 @@ Devices are kept for up to 2 hours after they were last seen.
   each other's receiver.
 - **Max stations**, **Beacon interval**, **DTIM** (limited to 1; larger values caused heavy loss).
 - **Mesh peer whitelist**: in mesh modes, only peer with these MAC addresses.
+- **Isolate stations** (AP mode, Heltec backend, off by default): off, the remotes of this base reach each other's
+  HaLow addresses, as on a normal Wi-Fi AP, so their port forwards and web UI (with remote admin on)
+  can be reached from the other remotes. Turn it on to keep the remotes apart. It applies at once,
+  without a restart.
+- **Several gateways on one mesh** (mesh gateway): **Gateway number** (*Only gateway* = 0, as before,
+  or 1-4), **Priority** (points prefer the lowest, default 5), and **Fill IP and pool**, which sets
+  this gateway's router IP and DHCP pool for its number and turns DHCP, NAT and the DNS proxy on.
+  On a mesh point: **Gateway choice** (*Automatic*, prefer 1-4, or *Off*), **Failback after** (default
+  60 s, 0 = stay) and **Leave a silent gateway after** (default 40 s). See
+  [Mesh with several gateways](../firmware/README.md#mesh-with-several-gateways).
+- **Several BASEs** (client mode): up to 4 BASE BSSIDs with names (**Pick** chooses from a scan),
+  **Use listed BASEs only** (never join another AP with the same SSID), **Move back to an earlier
+  BASE when it is healthy again** (off by default) and **Move after** (default 40 s). See
+  [Several BASE stations](#several-base-stations).
 - **HaLow LAN**: router IP, netmask, NAT, DHCP pool and lease time (AP and mesh-gateway modes).
   Remote units and other devices get the same address again after the base restarts, so port
   forwards to them keep working. (The same holds on every LAN.)
@@ -345,12 +417,23 @@ the original USB-Serial/JTAG port comes back, and you flash on that port as usua
 networking back on. Web OTA keeps working as usual. To turn USB networking off again, set Mode back to *Disabled*, or send
 `config set {"usb":{"mode":"off"}}` on the new serial port.
 
-### WAN / Uplink
+### WAN / Uplinks
 
 ![WAN](screenshots/07-wan.png)
 
-DHCP or static address for whichever interface is the uplink, DNS servers, and the **uplink watchdog**,
-which reboots the unit if the uplink stays down for the set number of minutes.
+- **Uplinks**: every interface in a client role, each with its own DHCP or static address and DNS
+  servers. With several uplinks (RC32, Heltec backend), the arrows set the order (default Ethernet,
+  HaLow, Wi-Fi): traffic uses the first healthy uplink, and the default route and DNS servers follow
+  it. On the XIAO and the RC32 Morse build there is one uplink.
+- **Health check** (with several uplinks, BASEs listed, or as a numbered mesh gateway): **Internet
+  probe** (*Automatic* = on with two or more uplinks or as a numbered mesh gateway) pings the **Probe
+  hosts** (default 1.1.1.1 and 8.8.8.8) through every uplink, every 5 s by default. An uplink counts as
+  failed or healthy after 3 rounds in a row. **Fail back after** (default 60 s, 0 = stay on the backup)
+  moves back to an earlier uplink once it has been healthy that long. **Wi-Fi backup** *Hot* keeps the
+  2.4 GHz client connected; *Cold* connects it only when needed, which makes the switch a few seconds
+  slower.
+- **Use now** on the Overview picks an uplink by hand until the next restart.
+- **Uplink watchdog**: reboots the unit if no uplink is up for the set number of minutes (0 = off).
 
 ### DHCP & DNS
 
@@ -421,7 +504,7 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
   to update the remote from the base's network. On a XIAO, upload `HaLowRouter-xiao-vX.Y.Z.bin`.
   **Never upload a `*-xiao*.bin` file to an RC32:** an RC32 on v1.1.0 or older does not check the
   board. It installs the image and loses HaLow, Wi-Fi and Ethernet until it is reflashed over USB on
-  site. Update every RC32 to the RC32 1.2.0 image first.
+  site. Update every RC32 to an RC32 image of 1.2.0 or later (for example 1.3.0) first.
 - **Updating from v1.1.0 or older:** a saved Wi-Fi AP channel 12 or 13 is moved to 11 at boot, and a
   unit with an enabled UDP 5356 port forward keeps its rules and starts with client-list sharing off.
   Both are reported as a config warning. A backup file from an older version with Wi-Fi channel 12 or

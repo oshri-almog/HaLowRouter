@@ -12,17 +12,19 @@ Each unit has three interfaces, and you set the role of each one in the web UI:
 | **Wi-Fi 2.4 GHz** (ESP32-S3) | off · Access point · Client · AP + client |
 | **Ethernet** (W5500 or W5100 on SPI3) | off · WAN (DHCP or static client) · LAN (static IP + DHCP server) |
 
-One interface in a client role is the **WAN (uplink)**. Every interface in an AP or LAN role is a
-**routed LAN segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of the WAN.
+Every interface in a client role is an **uplink (WAN)**. The default RC32 build can use several at
+once and fails over between them (see [Several uplinks](#several-uplinks)); the Morse builds (XIAO,
+RC32 with the Morse backend) allow one. Every interface in an AP or LAN role is a **routed LAN
+segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of the active uplink.
 
 ## Features
 
 - **Status dashboard**: uplink state, HaLow link (RSSI, noise, channel, frequency, BSSID, Morse FW version), Ethernet link speed and duplex, heap, temperature, uptime
 - **Clients**: HaLow stations (RSSI, noise, AID, last seen), mesh peers (RSSI, RX bytes, TX ok/fail), 2.4 GHz stations, Ethernet devices, DHCP leases, each with the device's hostname and the router unit it is connected through. Units share their lists (UDP 5356), so every unit shows every device in the network.
-- **Quick Setup presets**: Base station, Remote/client, Wi-Fi uplink, Mesh gateway, Mesh point
-- **HaLow**: region (US/EU/AU/CA/GB/IN/JP/KR/NZ); a channel picker that reads the radio's regulatory DB; bandwidth 1/2/4/8 MHz; WPA3-SAE or open; max stations; beacon interval; DTIM; stations of the AP reach each other, or are isolated (see [HaLow AP: stations reaching each other](#halow-ap-stations-reaching-each-other)); mesh peer whitelist; scan; up to 4 gateways on one mesh (see [Mesh with several gateways](#mesh-with-several-gateways))
+- **Quick Setup presets**: Base station, Second BASE station, Remote/client, Remote with Wi-Fi backup (builds with several uplinks), Wi-Fi uplink, Mesh gateway, Mesh point, USB HaLow adapter (XIAO)
+- **HaLow**: region (US/EU/AU/CA/GB/IN/JP/KR/NZ); a channel picker that reads the radio's regulatory DB; bandwidth 1/2/4/8 MHz; WPA3-SAE or open; max stations; beacon interval; DTIM; stations of the AP reach each other, or are isolated (see [HaLow AP: stations reaching each other](#halow-ap-stations-reaching-each-other)); mesh peer whitelist; scan; a remote that fails over between up to 4 BASEs (see [Several BASEs](#several-bases)); up to 4 gateways on one mesh (see [Mesh with several gateways](#mesh-with-several-gateways))
 - **Wi-Fi 2.4 GHz**: AP (SSID, WPA2 password, channel, hidden, max clients), client uplink with scan, TX power
-- **WAN**: DHCP client or static IP/gateway/DNS, uplink watchdog (reboots if the WAN stays down)
+- **WAN / Uplinks**: DHCP client or static IP/gateway/DNS for each uplink; on the RC32, Ethernet, Wi-Fi and HaLow uplinks at the same time with a priority order, health probes, failover, failback and a hot or cold Wi-Fi standby (see [Several uplinks](#several-uplinks)); uplink watchdog (reboots if no uplink is up for a set time)
 - **Per-LAN**: router IP and netmask, DHCP server on/off, pool, lease time, NAT on/off
 - **NAPT** on each LAN, and **port forwarding** (up to 16 TCP/UDP rules). The Heltec core's lwIP is built
   without NAT port mapping, so forwards are relayed by the router: the LAN device sees the router's LAN
@@ -177,6 +179,205 @@ and `mesh renew` (a point). `ping <host> [n]` pings from the unit.
 **Morse backend / XIAO:** no mesh, so none of this. The keys are accepted and kept, and
 `sys.caps.mesh_gw_max` is 0.
 
+## Several uplinks
+
+The default RC32 build (Heltec backend) can use Ethernet WAN, a 2.4 GHz Wi-Fi client and a HaLow
+client (or mesh point) as uplinks at the same time. One of them is active: the default route, the
+router's DNS servers and the *WAN* status follow it, and the unit moves to another one when it fails.
+The Morse builds (XIAO, `-HalowBackend morse`) keep one uplink: a second one is refused when you save,
+and `sys.caps.max_uplinks` is 1.
+
+**Setup** (**Network → WAN / Uplinks**)
+
+1. Put each interface in a client role on its own page: Ethernet *WAN uplink*, Wi-Fi *Client* or
+   *Access point + client uplink*, HaLow *Client / station* or *Mesh point*. A Wi-Fi backup in AP +
+   client mode must be on the AP's channel.
+2. Each uplink has its own addressing block (`wan.ifs.eth`, `wan.ifs.halow`, `wan.ifs.wifi`: DHCP or
+   static IP, netmask, gateway, DNS) and a place in the priority order (`wan.order`, default Ethernet,
+   HaLow, Wi-Fi; interfaces left out are added in that order). The first present uplink in the order
+   is the primary. Two uplinks may not use the same static address; the same subnet is allowed after a
+   warning.
+3. Several uplinks need the DNS proxy (saving without it is refused): LAN devices ask the router, and
+   the router asks the active uplink's DNS servers.
+
+**Quick Setup → Remote with Wi-Fi backup** sets up a remote with a HaLow client uplink and the 2.4 GHz
+client as a hot backup (Wi-Fi AP + client); pick the backup network on the Wi-Fi page.
+
+**Health checks** (*Health check* card): every uplink is probed each `wan.probe_s` seconds (2-10,
+default 5) from the tcpip thread: an ICMP echo to its gateway and, with the internet probe on, to the
+`wan.probe` hosts (up to 2, default 1.1.1.1 and 8.8.8.8, public addresses outside the LANs), sent out
+of that uplink with its own address. `wan.inet_probe` is `auto` (on with two or more uplinks or on a
+numbered mesh gateway, the default), `on` or `off` (gateway only). An uplink counts as failed after
+`wan.fail_n` rounds in a row without the replies it needs and as healthy after `wan.ok_n` rounds with
+them (1-10, default 3 each).
+
+**Selection**
+
+- A better uplink takes over at once (failover); at most one automatic switch per 10 s.
+- An earlier uplink in the order takes over again once it has been healthy for `wan.failback_s`
+  seconds (0-3600, default 60; 0 = stay on the backup until it fails). In the first 90 s after a
+  start it takes over without that wait.
+- With nothing usable the unit keeps the current uplink.
+- A DHCP uplink whose subnet overlaps a LAN is refused (`refused`); a Wi-Fi one is parked for 10 min.
+- An uplink whose interface did not start (no Ethernet chip, say) is `absent`: it is passed over and
+  the UI warns, but the saved config is not changed.
+- A switch moves the default route and the DNS servers. Open connections through the old uplink break
+  once.
+
+**Wi-Fi standby** (`wan.wifi_standby`, shown when the Wi-Fi client is a backup): `hot` (default) keeps
+the client connected. `cold` connects it only while it may be needed: when it is active or chosen with
+**Use now**, or when no other uplink is healthy (not in the first 30 s after a start, while the others
+still come up). It is parked again 10 s after it is no longer needed. Switching to a cold backup takes
+a few seconds longer.
+
+**Use now:** the overview's *Uplinks* card has a **Use now** button on a healthy (or checking) uplink
+that is not active. The unit then uses that uplink until **Back to automatic**, a restart, or the
+uplink stops being usable. `POST /api/uplink/use?iface=eth|halow|wifi|auto` does the same: 400 for an
+unknown name, 409 on a unit that is not switching between uplinks or for an uplink that is not usable
+now.
+
+**Routing:** esp_netif, lwIP's DHCP client and the HaLow libraries set the default route and the global
+DNS servers whenever any interface gets a lease, so a standby uplink would take them. Linker wraps on
+`netif_set_default` and `dns_setserver` (`HaLowRouter/uplink_wrap.*`, set by `build.ps1`; see
+[W5100 modules](#w5100-modules) for the Arduino IDE) keep them on the active uplink and record each
+uplink's DHCP DNS servers. Port forwards answer on every connected uplink (see
+[Limitations](#limitations)). The client list is reported to the active uplink's gateway only.
+
+**Status** (`/api/status`): `wan.multi` is true while several present uplinks are switched between;
+`wan.iface` is the active uplink, `wan.primary` the first present one, and `wan.pinned`,
+`wan.health`, `wan.switches` and `wan.last_switch` describe the selection. `uplinks[]` has one entry
+per uplink in priority order: `state` (`off`, `absent`, `cold`, `down`, `checking`, `healthy`,
+`failed`, `refused`), `active`, `link`, the gateway and internet results with their round-trip times,
+`since_s`, `standby`, `fault`, `overlap` and `same_subnet`. `routing` shows the routing layer:
+`present`, `wraps` (the wraps are linked and reached), `dns_global`, and counters of the default-route
+and DNS changes it held back.
+
+**Serial console** (test and diagnosis): `uplink` prints the uplink status; `uplink use
+<eth|halow|wifi|auto>` does what **Use now** does; `uplink fault <eth|halow|wifi> <none|link|gw|inet>
+[secs]` sets a test fault in RAM (default 300 s, at most 3600; `none` clears it). `link` takes the
+uplink's link down (HaLow station disabled, Wi-Fi client parked, Ethernet link down), `gw` drops every
+reply on it (probes and data), `inet` only the replies from hosts outside its subnet. The data part of
+`gw` and `inet` needs the `tcpip_input` wrap.
+
+**Legacy `wan` keys:** the top-level `wan.dhcp`, `wan.ip`, `wan.mask`, `wan.gw`, `wan.dns1` and
+`wan.dns2` are a copy of the primary uplink's block, for older tools. A config that sets only these
+edits the primary uplink. A whole document (a backup, `GET /api/config`) carries both: a field changed
+in one place is taken from there, and a field changed differently in both is refused. A single uplink
+moved to another interface takes its block along. At boot `wan.ifs` wins.
+
+The uplink watchdog (*Reboot if no uplink is up for*, `sys.wan_watchdog_min`) counts the time with no
+uplink up. For the HaLow link watchdog with several uplinks see [Limitations](#limitations).
+
+## Several BASEs
+
+A remote (HaLow *Client / station*) can list up to 4 BASE stations of the same network and move
+between them when its BASE fails, without a restart. This works on every build (Heltec and Morse
+backends, RC32 and XIAO). Each BASE has its own uplink.
+
+```
+ Internet ──eth── [BASE 1  ch 28  pool .100-.149] )))
+                                                       HaLow  ((( [remote] ──eth── LAN
+ Internet ──eth── [BASE 2  ch 44  pool .150-.199] )))
+```
+
+**Setup**
+
+1. Every BASE uses the same SSID, password and HaLow subnet (192.168.150.0/24 by default), each on its
+   own channel (US 8 MHz: 12, 28, 44) and with its own DHCP pool (two BASEs: .100-.149 and
+   .150-.199). **Quick Setup → Second BASE station** sets up a base station on channel 44 (US) with the
+   pool .150-.199; set BASE 1's pool to .100-.149.
+2. On the remote: **Wi-Fi HaLow → Several BASEs**, BASE 1-4 with a BSSID and an optional name of up to
+   15 characters (`halow.bases`, `halow.base_names`). **Pick** fills one in from a scan. The order is
+   the preference.
+3. The remote needs the DNS proxy (the upstream DNS can change with the BASE), and the uplink watchdog
+   must be off or at least `max(5, ceil((fail_s + 110) / 60))` minutes (`configBaseWdMinMinutes`: a
+   move takes at most `fail_s`, the 50 s pin wait and 60 s of association slack), so 5 minutes with the
+   default `fail_s`. Saving otherwise is refused; the boot repair turns the DNS proxy on and raises the
+   watchdog.
+4. A remote's HaLow address comes from the BASE it is on and changes with it. A remote that is a
+   port-forward target needs a static address in .2-.99.
+
+**Options**
+
+- **Use listed BASEs only** (`halow.bases_only`, default off): never join another AP with the same
+  SSID. With it off, up to 4 unlisted BSSIDs with the same SSID seen in scans are also candidates,
+  after the listed ones.
+- **Move back to an earlier BASE when it is healthy again** (`halow.failback`, default off): once the
+  remote has been healthy on its BASE for 60 s, it scans for an earlier listed BASE (every 5 minutes
+  while none is seen) and moves back to it.
+- **Move after (s)** (`halow.fail_s`, 20-600, default 40): how long a BASE may stay bad.
+
+**How the selector decides** (`HaLowRouter/basesel.*`)
+
+- The remote is pinned by BSSID to one BASE. The driver's own roaming is off and its reconnect scan
+  back-off is capped at 30 s (`HaLowRouter/halow_sta.*`). While the selector runs, the remote never
+  goes back to an unpinned station.
+- Health comes from the same probes as the uplinks (`HaLowRouter/ulprobe.*`): association, address,
+  gateway and, with `wan.inet_probe` on, internet replies over HaLow. With one uplink the internet
+  probe's *Automatic* setting is off, so set it to *On* to move away from a BASE that loses its
+  internet. A BASE that stays bad for `halow.fail_s` is left.
+- Losing the link or the address moves at once (the wait for the new pin is the search). A gateway or
+  internet failure moves straight to a BASE seen in the last 120 s, otherwise after up to two directed
+  scans, each followed by one probe round of the current BASE.
+- Candidates, in this order: listed BASEs seen recently, listed BASEs not seen yet, listed BASEs one
+  scan missed (each in list order), then unlisted ones by signal.
+- With nothing to move to, the remote stays and re-associates every 10 minutes; while it is not
+  associated it cycles the pin through the listed BASEs.
+- At boot it pins the last good BASE (healthy for 60 s, kept in RTC memory) or the first listed one.
+  After a watchdog restart it pins the first listed BASE other than the one it restarted on, so a dead
+  first BASE cannot loop the unit.
+
+**Blacklist and strikes:** a BASE left for its link, its address, a pin that did not associate, or by
+hand is blacklisted for 120 s. A gateway or internet failure adds a strike: 300 s, doubled per strike,
+at most 1800 s. A BASE's strikes clear after 600 s healthy on it, or 3600 s after the last one. A manual
+move to a BASE deletes its blacklist entry.
+
+**Flap limiter:** after 6 automatic moves within 600 s, moves pause for 300 s (moves after a lost link
+excepted).
+
+**Crash guard:** two crash resets in a row while a selector driver action was armed (a pin, a scan or a
+re-association, at most 70 s each) pause the selector for the next boot. That boot starts unpinned: the
+remote joins any AP with the SSID, and *Use listed BASEs only* is suspended
+(`halow.base.bases_only_suspended`). 600 s of running clears the crash count.
+
+**Manual control:** the overview lists the BASEs with **Use** buttons. A BASE chosen by hand is kept
+until **Automatic**, a failure there, or a restart. `POST /api/halow/switch?to=1-4|<BSSID>|next|auto`
+does the same: a listed BASE, a BSSID seen recently (only a listed one with *Use listed BASEs only*),
+the next candidate (the BASE left is blacklisted), or back to automatic. 400 for a bad `to`; 409 while a
+move or scan is in progress, while HaLow is not running, or while the selector is paused.
+
+**Status:** `halow.base` in `/api/status`, only on a remote with BASEs listed: `state` (`off`,
+`paused`, `held`, `pinned_wait`, `assoc_wait`, `on_base`, `probing_alt`, `no_candidate`), the current
+BASE, `health`, `manual`, `default_creds`, the probe results, move counters, `last_scan`,
+`last_fail` and `last_move`, the crash guard, and `cands` (each BASE with its channel, signal and
+blacklist time).
+
+**Serial console** (test and diagnosis): `halow base` prints `{"base":{...}}`; `halow base switch
+<1-4|BSSID|next|auto>`; `halow base fault <current|1-4|BSSID|all> <none|link|gw|inet> [secs]` (test
+faults in RAM per BSSID, default 300 s, at most 3600); `halow base clear [all]` (the blacklist and
+strikes; `all` also the test faults and the flap limiter); `halow base scan` (an informational scan,
+the state stays).
+
+**Default credentials:** with the factory HaLow SSID `HaLowRouter` or password `halowrouter`, any AP
+that uses them could capture a remote that does not keep to its listed BASEs. The HaLow page warns,
+and `halow.base.default_creds` is true, until you change them on every BASE or turn on *Use listed
+BASEs only*.
+
+**Limits:** each BASE is a network of its own, so remotes on different BASEs do not reach each other
+(see [HaLow AP: stations reaching each other](#halow-ap-stations-reaching-each-other)). A move breaks
+open connections once. A remote without BASEs listed runs none of this and joins any AP with the SSID,
+as before.
+
+## Downgrade to 1.2.x
+
+1.2 knows neither several uplinks nor BASE lists nor mesh gateway numbers. Before installing 1.2.x:
+
+- Reduce the unit to one uplink (set the other interfaces back to LAN, AP or off). 1.2 cannot read
+  several uplinks: it turns Ethernet off and may give the remaining uplink the primary uplink's static
+  address.
+- Set every mesh gateway number to 0 (see [Mesh with several gateways](#mesh-with-several-gateways)).
+- BASE lists are ignored: a remote with a BASE list joins any AP with the same SSID again.
+
 ## Default configuration (first boot / after factory reset)
 
 | | |
@@ -232,7 +433,8 @@ it with `python tools/stage_flasher.py` (after the `-Clean` builds of each varia
 
 Other builds (each in its own folder under `firmware\build`, the default build is unchanged):
 `.\build.ps1 -Board xiao` for the Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (see
-[below](#seeed-xiao-esp32s3--wi-fi-halow-module)) and `.\build.ps1 -HalowBackend morse` for an RC32
+[below](#seeed-xiao-esp32s3--wi-fi-halow-module)), `.\build.ps1 -Board xiao -XiaoModule elecrow` for the
+XIAO with Elecrow's HaLow module, and `.\build.ps1 -HalowBackend morse` for an RC32
 with the Morse backend (HaLow off / client only).
 
 Use `.\build.ps1 -Clean` for release builds. It skips arduino-cli's shared core cache, so the
@@ -268,11 +470,17 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/logbuf.*` | 8 KB ring-buffer log shown in the UI |
 | `HaLowRouter/halow_if.h`, `board.h` | selects the HaLow backend (Heltec `HaLow` or Morse `HalowM`) and the board (RC32 / XIAO); first include of every file that touches lwIP |
 | `HaLowRouter/halow_morse.*` | Morse backend: HaLow station on the Morse Micro driver libraries (`mmwlan`/`mmipal`), its own task, crash-loop guard, scan |
+| `HaLowRouter/halow_sta.*` | HaLow station control for both backends: the station's arguments, the BSSID pin, the reconnect scan back-off capped at 30 s, driver roaming off |
+| `HaLowRouter/uplinks.*` | several uplinks (Heltec backend): uplink states, failover and failback, the cold Wi-Fi standby, test faults, the `uplink` console command, `/api/uplink/use` |
+| `HaLowRouter/ulprobe.*` | uplink health probes (every build): ICMP echoes to each uplink's gateway and the internet probe hosts, from the tcpip thread; used by the uplink engine and the BASE selector |
+| `HaLowRouter/uplink_wrap.*` | linker wraps on `netif_set_default` and `dns_setserver`: only the active uplink owns the default route and the DNS servers |
+| `HaLowRouter/basesel.*` | BASE selector (several BASEs, every build): pinning, health, blacklist, failback, flap limiter, crash guard, the `halow base` console commands, `/api/halow/switch` |
 | `HaLowRouter/meshgw.*` | several gateways on one HaLow mesh (Heltec backend): announcements, gateway table and conflicts, the gateways' DHCP filter, a point's gateway choice, `mesh` console commands, `/api/mesh/use` |
 | `HaLowRouter/halow_relay.*` | HaLow AP (Heltec backend): relays frames between its stations, unless `halow.ap_isolate` |
 | `HaLowRouter/imgtag.*` | OTA board tag (`HLRBOARD=...;HLRHALOW=...;`) and the upload check |
 | `HaLowRouter/usbnet.*` | USB network adapter: PHY switch, TinyUSB task, descriptors, NCM ↔ esp_netif glue, USB console |
 | `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
+| `boards/xiao-elecrow/` | variant header (pin map) for the Elecrow HaLow module; partition table and BCF come from `boards/xiao/` (`build.ps1 -Board xiao -XiaoModule elecrow`) |
 | `libraries/TinyUSB_HaLow/` | vendored, pruned TinyUSB (pinned commit, see its README) |
 | `web/index.html` | the web UI |
 | `tools/embed_web.py` | gzips the UI into a C header |
@@ -571,7 +779,9 @@ is allowed.
   (`build\xiao-elecrow\`, board tag `xiaoe`); see [boards/xiao-elecrow](boards/xiao-elecrow/README.md).
 - The first flash is done with esptool over the XIAO's USB-Serial/JTAG port: write the release's
   `HaLowRouter-xiao-vX.Y.Z-merged.bin` (or the build's `build\xiao\HaLowRouter-xiao-merged.bin`) at
-  `0x0`, or use the web flasher (from v1.3.0).
+  `0x0`; with the Elecrow module, `HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (or
+  `build\xiao-elecrow\HaLowRouter-xiao-elecrow-merged.bin`). Or use the web flasher (from v1.3.0),
+  which asks for the HaLow module (Seeed or Elecrow).
   `.\build.ps1 -Board xiao -XiaoStaging` builds an image that starts with the USB network off and
   remote admin on (console on USB-Serial/JTAG), for bringing up a new unit before switching
   `usb.mode` to `lan`.

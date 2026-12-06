@@ -193,9 +193,96 @@ Every group passed in at least one run.
 - Not tested: Android and Linux hosts, web OTA on the XIAO, the HaLow crash-loop guard, regions CA
   and AU.
 
+## v1.3.0 runs (2026-12-04 to 2026-12-06)
+
+The same two RC32 units and the Android phone. The suite now has 18 groups (new: `validate_morse`,
+`multiwan`, `multibase`, `meshgw` and `relay`; `meshgw` and `relay` run only when named). The multi-gateway
+work was tested in three steps, one per feature.
+
+### Several uplinks (multiwan)
+
+REMOTE ran the uplink build with two uplinks: its HaLow client (first) and a 2.4 GHz Wi-Fi client on
+BASE's AP as the backup. BASE kept one uplink. The `multiwan` group injects RAM-only faults (link,
+gateway, internet) and checks the switch, the failback, the default route and DNS.
+
+| Run | Groups | Result |
+|---|---|---|
+| Full run 1 | all 15 groups of that build, multiwan without the slow cases | 214 passed, 8 failed, 1 blocked, 5 skipped (an e2e rerun right after: 8 passed) |
+| Full run 2 | all 15 groups of that build, multiwan with the slow cases | 240 passed, 3 failed, 4 skipped |
+| Rerun | e2e, multiwan | 40 passed, 0 failed, 1 skipped |
+
+- **Full run 1**, all passed in run 2: HaLow loss on the 20-ping test through BASE; no internet from
+  REMOTE's LAN at that moment (100% loss to 8.8.8.8, no DNS answer through the two proxies); T1 found
+  the RAM guard active with two hot uplinks; in T2 the reconnecting Wi-Fi standby wrote its DNS
+  servers; T4 was blocked because the gateway fault did not drop HaLow data frames; T8 timed out
+  waiting for both uplinks after BASE's reboot. T7 and T12 failed as in run 2.
+- **Full run 2**, all passed in the rerun: 15% loss on the internet ping from REMOTE's LAN (HaLow
+  loss), and two checks whose replies the suite misread (T7, the ping tool resolving a name; T12,
+  `POST /api/uplink/use` from REMOTE's LAN, which answered 200). The suite's reply parser was fixed.
+- **Measured:** a hard switch (HaLow link lost) cut the phone's internet ping for at most 1 s; a dead
+  HaLow gateway for 16-18 s (switch within the 25 s limit). Failback came after the 60 s hold. A
+  stuck HaLow as the first uplink rebooted the unit 10 min into the episode; as a backup it only
+  re-associated (no reboot in 12 min). With no uplink up the WAN watchdog rebooted after 61 s. The
+  cold Wi-Fi standby carried traffic 9 s after HaLow was lost.
+- **Skipped:** T14 (Ethernet uplink parking: needs a PC cabled to the W5100), `usb` (no unit on the
+  PC's USB), `validate_morse` (no Morse unit or XIAO attached; the rc32-morse build was validated
+  separately), and REMOTE's own devices on BASE (REMOTE had no client).
+
+### Several BASEs (multibase)
+
+The `multibase` group drives the units over their consoles only. As stated in the commit:
+- Tiers e0 (REMOTE on the rc32-heltec build, BASE as A), e0c (the same with multiwan's Wi-Fi backup)
+  and two (the XIAO as the remote between two RC32 BASEs): 150 passed, 2 failed. Both failures were
+  the USB lease check: the test PC had a static address on the USB network. The suite now reports
+  that case as BLOCKED.
+- Tier f (REMOTE on the rc32-morse build): 72 passed, 0 failed. One case (M17) passed on rerun.
+- Moving to another BASE on the Heltec backend sometimes broke the host-chip link (a reset about
+  25 s later). With a 200 ms pause after the scan abort: 0 crashes in 24 moves, against about 29%
+  without it.
+
+### Mesh gateways, station relay, web flasher
+
+1.3.0 code on both RC32 units, the XIAO and the XIAO + Elecrow (2026-12-06; the later mesh renew and
+re-peer fixes touched only the mesh gateway code, which tier A re-ran):
+
+| Run | Groups | Result |
+|---|---|---|
+| RC32 pair | validate, api, halow, sys, clients | 167 passed, 7 failed; rerun of the failures: 4 of 7 passed |
+| XIAO (Seeed module) | validate_morse, usb | 20 passed, 0 failed |
+| XIAO + Elecrow module | validate_morse, usb | 19 passed, 0 failed (internet from the USB host included) |
+| Mesh gateways, tier A (BASE numbered gateway 1, REMOTE a point), final build | meshgw | 35 passed, 2 failed, 1 blocked |
+| Mesh gateways, tier B (two numbered gateways) | meshgw | 7 passed, 0 failed |
+
+- **RC32 pair, failed after the rerun:** the open (no password) HaLow AP + station check (the remote
+  joined the open network, checked over its console, but the follow-up scan request could not reach
+  it: on this bench the PC reaches REMOTE's HaLow address through the XIAO, a station of BASE that
+  still had the password and dropped off when BASE went open); the base listing the phone on its Wi-Fi AP (the phone was not on that AP
+  at the time); the hostname change check (the status showed the new name, but the DNS answer was
+  the unit's HaLow address, not the address the check expected for the bench path).
+- **Mesh tier A:** both A3b failures are the same test limit: the suite reaches the units over their
+  serial consoles, and that path does not cover `POST /api/mesh/use`. A7b was blocked (it needs the
+  phone on the base's Wi-Fi AP). A11 (the base restarts under a point) is reported as INFO: the point
+  keeps its address and, when the stale mesh peer link stops traffic, re-peers by restarting
+  (`mesh_repeer`), as designed. A11b (a point restarting keeps its address) passed in the slow runs.
+  Earlier runs of tier B found one B3 timeout (the internet flag of gateway 2 seen late); it passed in
+  the two later runs.
+- **Web flasher settings image:** checked by `firmware/tools/flasher_test.js`, and on an RC32: images
+  with a one-chunk (75 B) and a two-chunk (6 KB) settings blob were written at `0x9000` and the
+  firmware loaded both. The `relay` group was not run for this report.
+
+### Not tested on 1.3.0
+
+- The W5500: still unverified on hardware.
+- An Ethernet uplink (multiwan T14, Ethernet uplink parking).
+- multibase tier h (a third RC32 as the remote).
+- The `usb` group on an RC32 (it ran on both XIAOs only).
+- Web OTA on the XIAOs; Android and Linux USB hosts. The XIAO + Elecrow: one unit only.
+- The `relay` group (HaLow station relay, *Isolate stations*).
+- The release images themselves were built after these runs from the same source (`build.ps1 -Clean`).
+
 ## Files
 
-- `tests/hil.py`: the hardware test suite (13 groups). `tests/stall.py`: AP-reboot recovery test.
+- `tests/hil.py`: the hardware test suite (18 groups). `tests/stall.py`: AP-reboot recovery test.
   `tests/followup.py`: isolation checks.
 - `tests/logs/`: logs of the final runs.
 - `tests/review_findings.json`: the first review's confirmed findings.

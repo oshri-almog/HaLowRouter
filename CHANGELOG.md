@@ -1,8 +1,42 @@
 # Changelog
 
-## Unreleased
+## v1.3.0 (2026-12-06)
+
+> **Downgrading to 1.2.x:** first reduce the unit to one uplink (set the other interfaces back to
+> LAN, AP or off) and set every mesh gateway number to 0. 1.2 cannot read several uplinks: it turns
+> Ethernet off and may give the remaining uplink the primary uplink's static address. A remote
+> with a BASE list joins any AP with the same SSID again on 1.2.
 
 ### Added
+- **Several uplinks on one unit** (RC32, Heltec backend). A unit can use Ethernet WAN, a 2.4 GHz
+  Wi-Fi client and a HaLow client as uplinks at the same time and fails over between them on
+  **Network → WAN / Uplinks**: one addressing block per uplink (`wan.ifs`), a priority order
+  (`wan.order`, default Ethernet, HaLow, Wi-Fi), gateway and internet probes per uplink
+  (`wan.inet_probe` *Automatic* = on with two or more uplinks; `wan.probe` hosts, default 1.1.1.1 and
+  8.8.8.8; `probe_s` 5 s, `fail_n` / `ok_n` 3 rounds), failback after `wan.failback_s` (default 60 s,
+  0 = never) and a hot or cold Wi-Fi standby (`wan.wifi_standby`). **Use now** pins an uplink until a
+  restart (`POST /api/uplink/use?iface=eth|halow|wifi|auto`, serial `uplink`). The default route and
+  the DNS servers follow the active uplink; several uplinks need the DNS proxy. Status:
+  `wan.multi`, `uplinks[]`, `routing`. The legacy `wan` block mirrors the primary uplink for older
+  tools. The Morse builds (RC32 Morse backend, XIAO) keep one uplink. New Quick Setup preset
+  **Remote with Wi-Fi backup** (HaLow client uplink, 2.4 GHz client as backup).
+- **Several BASEs with failover for a remote** (every build). A HaLow client can list up to 4 BASE
+  stations of the same network by BSSID, with names (**Wi-Fi HaLow → Several BASEs**:
+  `halow.bases`, `halow.base_names`). It stays pinned to one BASE and moves to the next when its
+  BASE loses the link, the address, the gateway or (with the internet probe on) the internet for
+  `halow.fail_s` (default 40 s), without a restart. Bad BASEs are blacklisted for a while (longer
+  after repeated failures), a flap limiter prevents ping-pong, **Use listed BASEs only**
+  (`halow.bases_only`) never joins another AP with the same SSID, and **Move back to an earlier
+  BASE** (`halow.failback`) is optional. Switch by hand with `POST /api/halow/switch?to=1-4|<BSSID>|next|auto`
+  or the serial `halow base` commands; status `halow.base`. New Quick Setup preset **Second BASE
+  station** (a base station on its own channel). With BASEs listed, the uplink watchdog
+  (*Reboot if no uplink is up for*) must be off or long enough for a move (at least 5 minutes). The HaLow
+  watchdog now re-associates once before it restarts the unit.
+- **XIAO + Elecrow "Wireless Module for Wi-Fi HaLow V1.0"** build (`build.ps1 -Board xiao
+  -XiaoModule elecrow`, image tag `xiaoe`, files `HaLowRouter-xiao-elecrow-*.bin`): the same USB
+  HaLow adapter with the Elecrow module's pin map. Tested on one unit: it joins an RC32 base station as a
+  HaLow client and its USB network works on Windows 11 (DHCP, DNS, internet). Not tested on it:
+  web OTA, Android and Linux hosts.
 - **Web flasher: hardware choice and settings before flashing.** The page now installs the RC32
   and the XIAO images (Seeed or Elecrow HaLow module), and can flash the settings with the
   firmware: *Keep the settings on the board*, *Factory settings*, or *Flash with my settings*, which
@@ -52,6 +86,8 @@
   (`sys.last_restart` cause `mesh_repeer`). Not when
   another usable gateway (the point moves there) or another healthy uplink is available. Status: `halow.mesh.path` (PREQs sent, last reason) and
   `halow.mesh.renew` (pending, last lwIP result, retried, gave up).
+- Serial console command `config check <json>`: validates a config as `config set` does, without
+  saving it.
 - Serial console command `ping <host> [n]` (n 1-10, default 4): `OK {json}` as the web UI's ping returns it, or `ERR <reason>`.
 
 ### Changed
