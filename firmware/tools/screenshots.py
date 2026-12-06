@@ -33,7 +33,7 @@ PAGES = [
     ("08-dhcp-dns", "dhcp", None),
     ("09-port-forwarding", "fw", None),
     ("10-system", "system", None),
-    ("11-backup-firmware", "maint", None),
+    ("11-backup-firmware", "maint", "fwcheck"),
     ("12-diagnostics", "tools", "ping+scan"),
     ("13-log", "log", None),
     ("14-usb-network", "usb", None),
@@ -69,6 +69,9 @@ def main():
                     pg.evaluate(f"go('{pid}')")   # the UI routes on go(), not on hashchange
                     pg.wait_for_selector(f"#p-{pid}:not(.hide)")
                     pg.wait_for_timeout(900)
+                    if action == "fwcheck":   # the page checks for updates when it opens (mock: 1.5 s)
+                        pg.wait_for_selector("#fwInstB:not(.hide)")
+                        pg.wait_for_timeout(300)
                     if action == "ping+scan":
                         pg.click("button[onclick='doPing()']")
                         pg.click("button[onclick='scanHalow()']")

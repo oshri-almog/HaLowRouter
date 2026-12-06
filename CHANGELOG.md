@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.4.0 (2026-12-06)
 
 ### Added
 - **Online firmware update.** **Backup & Firmware → Firmware upgrade** shows the installed version

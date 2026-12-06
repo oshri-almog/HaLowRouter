@@ -20,7 +20,7 @@
   var PROV = QS.get('provision') === '1';
   var PROV_BOARD = QS.get('board') === 'xiao' ? 'xiao' : 'rc32';
   var KEY = PROV ? 'hlr-prov-v1-' + PROV_BOARD : 'hlr-demo-v1';
-  var FW = '1.3.0';             // the simulated firmware (hlr-config.js / hlr-status.js)
+  var FW = '1.4.0';             // the simulated firmware (hlr-config.js / hlr-status.js)
   var DOWN_MS = 7000;           // simulated reboot: no answers for this long
   var BOOT_AT = Date.now();     // page load, for counters that move
   var HLR = window.HLR || {};

@@ -114,17 +114,17 @@ image use Option B.
 Download `HaLowRouter-vX.Y.Z-merged.bin` from the
 [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) and write it at `0x0`. On a
 XIAO use `HaLowRouter-xiao-vX.Y.Z-merged.bin` (Seeed HaLow module) or
-`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.3.0:
+`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.4.0:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.3.0-merged.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.4.0-merged.bin
 ```
 
 The merged image also covers the settings partition, so it resets the configuration. To update and keep
 your settings, flash the separate parts from the release instead:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.3.0.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.4.0.bin
 ```
 
 ### Option C: build from source
@@ -277,8 +277,8 @@ and give the PC (or Raspberry Pi, or phone) it is plugged into a network connect
   after 3 resets in a row during the HaLow start it keeps HaLow off for one boot, so it stays
   reachable either way.
 - **Elecrow module:** a XIAO with the Elecrow *Wireless Module for Wi-Fi HaLow V1.0* needs the Elecrow
-  image instead: `HaLowRouter-xiao-elecrow-v1.3.0-merged.bin` (esptool, at `0x0`), or the XIAO +
-  Elecrow choice in the web flasher, or `firmwareuild.ps1 -Board xiao -XiaoModule elecrow`. The
+  image instead: `HaLowRouter-xiao-elecrow-v1.4.0-merged.bin` (esptool, at `0x0`), or the XIAO +
+  Elecrow choice in the web flasher, or `firmware\build.ps1 -Board xiao -XiaoModule elecrow`. The
   Seeed and Elecrow images do not run on each other's module, and the web upload refuses the other
   one's image. Tested on one unit: HaLow client of an RC32 base station and the USB network on
   Windows 11; web OTA was not tested on it.
@@ -505,7 +505,7 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
 
 ## 7. Updating, backup and recovery
 
-- **Online update (firmware newer than v1.3.0):** **Backup & Firmware → Firmware upgrade → Install** fetches the
+- **Online update (v1.4.0 and later):** **Backup & Firmware → Firmware upgrade → Install** fetches the
   newest stable release for this board from GitHub and installs it; settings are kept. Turn on
   **Install stable releases automatically** to have it done every night in the hour you pick. A remote
   gets the image through its BASE, so the BASE needs internet; with automatic updates on several units,

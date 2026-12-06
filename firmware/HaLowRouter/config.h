@@ -5,7 +5,7 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.3.0"
+#define FW_VERSION "1.4.0"
 
 #define MAX_PORT_FORWARDS 16
 #define HLR_BASES 4                        // BASEs a HaLow client can list (halow.bases)

@@ -63,8 +63,8 @@ upload firmware. Nothing leaves your browser; **Reset demo** starts over.
 The [setup guide](docs/SETUP.md) covers the hat, flashing options, every page of the UI, updates and
 troubleshooting.
 
-To update a running unit, open **Backup & Firmware → Firmware upgrade** and press **Install** (after
-v1.3.0 the unit fetches the newest stable release for its board from GitHub, and can do it nightly by
+To update a running unit, open **Backup & Firmware → Firmware upgrade** and press **Install** (from
+v1.4.0 the unit fetches the newest stable release for its board from GitHub, and can do it nightly by
 itself), or upload the release's `HaLowRouter-vX.Y.Z.bin` there. Settings are kept. Never upload a `*-xiao*.bin` file to an RC32: units on v1.1.0
 or older accept it and lose HaLow, Wi-Fi and Ethernet until they are reflashed over USB on site.
 
@@ -96,6 +96,7 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | HaLow station relay, *Isolate stations* (v1.3.0) | Heltec backend, HaLow AP mode. The hardware-in-the-loop suite has a `relay` group (one station pings another with *Isolate stations* off and on). **No recorded result yet.** |
 | Web flasher settings image (v1.3.0) | Checked by `firmware/tools/flasher_test.js` and on an RC32: settings images of one and of two chunks were written and loaded by the firmware. **Not tested:** the settings image on a XIAO. |
 | XIAO + Elecrow HaLow module (v1.3.0) | Separate build (`build.ps1 -Board xiao -XiaoModule elecrow`). Tested on one unit: HaLow client of an RC32 base station, USB network on Windows 11 (19 checks of the `validate_morse` and `usb` groups passed, internet included). **Not tested:** web OTA, Android and Linux hosts. |
+| Online firmware update, automatic updates (v1.4.0) | Every build. Tested on an RC32 base station with a test image reporting 1.1.99: the check found the v1.3.0 release in 2 s, **Install** downloaded it (2.28 MB in 6 s) and flashed it with all 114 settings kept, and the automatic update installed it by itself inside its hour window. **Not tested on hardware:** the no-internet message (mock server only) and the rule that skips a version that did not start; on a XIAO only the build, the board tag and the status were checked. |
 | W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
 
 ## Repository layout
