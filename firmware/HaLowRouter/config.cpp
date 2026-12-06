@@ -198,7 +198,30 @@ int configMaxUplinks() {
 bool configInetProbeOn(const RouterConfig &c) {
   if (c.ul.inetProbe == INET_PROBE_ON) return true;
   if (c.ul.inetProbe == INET_PROBE_OFF) return false;
-  return configUplinks(c) >= 2;
+  return configUplinks(c) >= 2 || configMeshGwNumbered(c);   // a numbered mesh gateway announces its internet
+}
+
+int configMeshGwMax() {
+#if HLR_HALOW_MORSE
+  return 0;
+#else
+  return 4;
+#endif
+}
+
+bool configMeshGwNumbered(const RouterConfig &c) {
+  return configMeshGwMax() && c.halow.mode == HALOW_MESH_GW && c.halow.meshGwId >= 1;
+}
+
+bool configMeshPointFollows(const RouterConfig &c) {
+  return configMeshGwMax() && c.halow.mode == HALOW_MESH_POINT && c.halow.meshSelect != MESH_SEL_OFF;
+}
+
+bool configMeshUses5357(const RouterConfig &c) { return configMeshGwNumbered(c) || configMeshPointFollows(c); }
+
+void configMeshSlice(uint8_t k, uint8_t &lo, uint8_t &hi) {
+  lo = 100 + 25 * (k - 1);
+  hi = lo + 24;
 }
 
 WanIf configWanIf(const RouterConfig &c) {
@@ -263,6 +286,37 @@ static void lanDefaults(LanCfg &l, uint8_t third) {
   l.leaseMin = 120;
   l.nat = true;
 }
+
+// The USB LAN's default subnet, 192.168.N.0/24, differs per unit so that USB hosts of different
+// units (and a host plugged into two at once) do not all see 192.168.170.0/24:
+// N = 170 + (FNV-1a 32 of the 6 factory MAC bytes) % 80, i.e. 170..249, clear of the other
+// default LANs (Ethernet 110, Wi-Fi AP 4, HaLow 150). 178 becomes 179 (no default anywhere):
+// 192.168.178.0/24 is the factory LAN of AVM Fritz!Box routers, so an uplink lease may well be on
+// it. Mirrored in docs/demo/hlr-config.js (usbDefaultThird) and tools/mock_server.py
+// (usb_default_third); expected values, also asserted by tools/check_validate_parity.js:
+//   2A:84:85:9D:DD:C4 -> 222, 2A:84:85:6A:5E:10 -> 200, 02:00:00:00:00:01 -> 198, AA:BB:CC:DD:EE:FF -> 228,
+//   02:00:00:00:00:3D -> 179 (hashes to 178)
+uint8_t configUsbThirdForMac(const uint8_t mac[6]) {
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < 6; i++) {
+    h ^= mac[i];
+    h *= 16777619u;
+  }
+  uint8_t n = (uint8_t)(170 + h % 80);
+  return n == 178 ? 179 : n;   // keep clear of the Fritz!Box LAN 192.168.178.0/24
+}
+
+uint8_t configUsbDefaultThird() {
+  static uint8_t n = 0;   // the factory MAC never changes
+  if (!n) {
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    n = configUsbThirdForMac(mac);
+  }
+  return n;
+}
+
+IPAddress configUsbDefaultIp() { return IPAddress(192, 168, configUsbDefaultThird(), 1); }
 
 static void scpy(char *dst, size_t n, const char *src) {
   if (!src) src = "";
@@ -346,16 +400,25 @@ void configDefaults(RouterConfig &c) {
   c.halow.maxStas = 8;
   c.halow.beaconTU = 0;
   c.halow.dtim = 0;
+  c.halow.apIsolate = false;   // stations reach each other, as on a normal Wi-Fi AP
   lanDefaults(c.halow.lan, 150);
   // no BASEs listed (bases / baseNames all zero): the BASE selector stays off
   c.halow.basesOnly = false;
   c.halow.failback = false;
   c.halow.failS = 40;
+  // several gateways on one mesh: the only gateway (1.2 behaviour); a mesh point follows them when
+  // several announce themselves
+  c.halow.meshGwId = 0;
+  c.halow.meshPrio = 5;
+  c.halow.meshSelect = MESH_SEL_AUTO;
+  c.halow.meshFailbackS = 60;
 
-  // USB networking: off (the USB port stays the stock serial/JTAG console)
+  // USB networking: off (the USB port stays the stock serial/JTAG console). Its LAN: this unit's
+  // own subnet (configUsbDefaultThird). A stored config keeps its usb.lan; a config without
+  // usb.lan and the repair steps that drop it (they parse on top of these defaults) get this one.
   c.usb.mode = USB_OFF;
   c.usb.offerGateway = true;
-  lanDefaults(c.usb.lan, 170);
+  lanDefaults(c.usb.lan, configUsbDefaultThird());
 
   c.pfCount = 0;
 
@@ -485,6 +548,7 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddNumberToObject(hl, "tx_power_dbm", c.halow.txPowerDbm);
   cJSON_AddNumberToObject(hl, "beacon_tu", c.halow.beaconTU);
   cJSON_AddNumberToObject(hl, "dtim", c.halow.dtim);
+  cJSON_AddBoolToObject(hl, "ap_isolate", c.halow.apIsolate);
   cJSON_AddItemToObject(hl, "lan", lanToJson(c.halow.lan));
   cJSON *peers = cJSON_AddArrayToObject(hl, "mesh_peers");
   for (int i = 0; i < 4; i++) cJSON_AddItemToArray(peers, cJSON_CreateString(c.halow.meshPeers[i]));
@@ -499,6 +563,15 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddBoolToObject(hl, "bases_only", c.halow.basesOnly);
   cJSON_AddBoolToObject(hl, "failback", c.halow.failback);
   cJSON_AddNumberToObject(hl, "fail_s", c.halow.failS);
+  cJSON_AddNumberToObject(hl, "mesh_gw_id", c.halow.meshGwId);
+  cJSON_AddNumberToObject(hl, "mesh_prio", c.halow.meshPrio);
+  {
+    char ms[5] = "auto";
+    if (c.halow.meshSelect == MESH_SEL_OFF) strcpy(ms, "off");
+    else if (c.halow.meshSelect) snprintf(ms, sizeof(ms), "%u", (unsigned)c.halow.meshSelect);
+    cJSON_AddStringToObject(hl, "mesh_select", ms);
+  }
+  cJSON_AddNumberToObject(hl, "mesh_failback_s", c.halow.meshFailbackS);
 
   cJSON *usb = cJSON_AddObjectToObject(root, "usb");
   cJSON_AddStringToObject(usb, "mode", usbModeName(c.usb.mode));
@@ -596,6 +669,38 @@ static void baseNameCpy(char dst[16], const char *s) {
   dst[n] = 0;
 }
 
+// halow.mesh_select: "auto", "off" or "1"-"4" (any case), or the number 1-4
+static bool meshSelectFrom(cJSON *v, uint8_t &out) {
+  if (cJSON_IsNumber(v)) {
+    double d = v->valuedouble;
+    if (d != floor(d) || d < 1 || d > 4) return false;
+    out = (uint8_t)d;
+    return true;
+  }
+  if (!cJSON_IsString(v)) return false;
+  const char *s = v->valuestring;
+  if (!strcasecmp(s, "auto")) out = MESH_SEL_AUTO;
+  else if (!strcasecmp(s, "off")) out = MESH_SEL_OFF;
+  else if (s[0] >= '1' && s[0] <= '4' && !s[1]) out = (uint8_t)(s[0] - '0');
+  else return false;
+  return true;
+}
+
+// A JSON value as an error message quotes it: a string's text, a number as %g, else the JSON text
+// cut to 20 characters
+static String jsonValText(cJSON *v) {
+  if (cJSON_IsString(v)) return String(v->valuestring);
+  char b[32];
+  if (cJSON_IsNumber(v)) {
+    snprintf(b, sizeof(b), "%g", v->valuedouble);
+    return String(b);
+  }
+  char *p = cJSON_PrintUnformatted(v);
+  scpy(b, 21, p ? p : "");
+  if (p) cJSON_free(p);
+  return String(b);
+}
+
 // Strict MAC parser shared by validation and runtime: exactly "XX:XX:XX:XX:XX:XX",
 // hex digits only, unicast (group bit clear).
 bool configParseMac(const char *s, uint8_t out[6]) {
@@ -655,6 +760,25 @@ static bool badEthPin(int p, bool optional) {
                                     33, 34, 35, 36, 37};   // 33-37: octal PSRAM on the RC32
   for (int8_t r : reserved) if (p == r) return true;
   return false;
+}
+
+// A numbered mesh gateway's HaLow LAN: a /24 where it is .k, its DHCP server on with the pool inside
+// its share .lo-.hi, and NAT on. False with the reason in err.
+static bool meshGwLanOk(const RouterConfig &c, String &err) {
+  uint8_t k = c.halow.meshGwId, lo, hi;
+  configMeshSlice(k, lo, hi);
+  const LanCfg &l = c.halow.lan;
+  String pre = "Mesh gateway " + String(k) + ": ";
+  uint32_t ip = ipU32(l.ip), s = ipU32(l.dhcpStart), e = ipU32(l.dhcpEnd);
+  if (ipU32(l.mask) != 0xFFFFFF00) { err = pre + "the HaLow LAN must be a /24 (netmask 255.255.255.0)"; return false; }
+  if ((ip & 0xFF) != k) { err = pre + "the router IP must end in ." + String(k); return false; }
+  if (!l.dhcp) { err = pre + "the HaLow DHCP server must be on"; return false; }
+  if ((s & 0xFF) < lo || (e & 0xFF) > hi) {
+    err = pre + "the DHCP pool must lie inside ." + String(lo) + "-." + String(hi) + ", this gateway's share of the mesh subnet";
+    return false;
+  }
+  if (!l.nat) { err = pre + "NAT must be on (mesh points reach the internet through this gateway)"; return false; }
+  return true;
 }
 
 static bool validate(const RouterConfig &c, String &err) {
@@ -802,6 +926,18 @@ static bool validate(const RouterConfig &c, String &err) {
       }
     }
   }
+  // Several gateways on one mesh
+  if (configMeshGwNumbered(c)) {
+    if (!meshGwLanOk(c, err)) return false;
+    if (!c.sys.dnsProxy) {
+      err = "Several mesh gateways need the DNS proxy (sys.dns_proxy): mesh points send their DNS queries to the gateway they use";
+      return false;
+    }
+  }
+  if (configMeshPointFollows(c) && !c.sys.dnsProxy) {
+    err = "A mesh point that follows several gateways needs the DNS proxy (sys.dns_proxy), or set halow.mesh_select to off";
+    return false;
+  }
   if (c.eth.mode != ETH_OFF) {
     if (c.eth.spiMhz < 1 || c.eth.spiMhz > 40) { err = "Ethernet SPI clock must be 1-40 MHz (the W5100 is capped at 13 MHz)"; return false; }
     int8_t pins[6] = {c.eth.pinCs, c.eth.pinSck, c.eth.pinMosi, c.eth.pinMiso, c.eth.pinRst, c.eth.pinInt};
@@ -820,9 +956,9 @@ static bool validate(const RouterConfig &c, String &err) {
     if (!p.extPort || !p.dstPort) { err = "port forward: ports must be 1-65535"; return false; }
     if (!p.enabled) continue;
     if ((!p.udp && p.extPort == 80) || (p.udp && (p.extPort == 53 || p.extPort == 67 || p.extPort == 5353)) ||
-        (p.udp && p.extPort == 5356 && c.sys.shareClients)) {
+        (p.udp && p.extPort == 5356 && c.sys.shareClients) || (p.udp && p.extPort == MESHGW_PORT && configMeshUses5357(c))) {
       err = "port forward: external port " + String(p.extPort) + "/" + (p.udp ? "udp" : "tcp") +
-            " is used by the router itself (web UI, DNS, DHCP, mDNS or client-list sharing)";
+            " is used by the router itself (web UI, DNS, DHCP, mDNS, client-list sharing or mesh gateway announcements)";
       return false;
     }
     uint32_t d = ipU32(p.dstIp);
@@ -938,6 +1074,25 @@ template <typename T> static bool mergeLegacyField(T legacy, T legacyWas, T &pri
   return true;
 }
 
+// A whole exported document (GET /api/config?export=1) from firmware without F3: the four sections,
+// the HaLow keys every version exports, and none of the F3-only keys (not fail_s: F1 ships it too)
+static bool configPreF3Doc(cJSON *root) {
+  for (const char *k : {"sys", "wan", "wifi", "halow"})
+    if (!cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(root, k))) return false;
+  cJSON *h = cJSON_GetObjectItemCaseSensitive(root, "halow");
+  for (const char *k : {"mode", "lan", "mesh_peers"})
+    if (!cJSON_GetObjectItemCaseSensitive(h, k)) return false;
+  for (const char *k : {"mesh_gw_id", "mesh_prio", "mesh_select", "mesh_failback_s"})
+    if (cJSON_GetObjectItemCaseSensitive(h, k)) return false;
+  return true;
+}
+
+static bool hasEnabledUdpForward(const RouterConfig &c, uint16_t port) {
+  for (int i = 0; i < c.pfCount; i++)
+    if (c.pf[i].enabled && c.pf[i].udp && c.pf[i].extPort == port) return true;
+  return false;
+}
+
 // Every section of `root` on top of `c` (a copy of `base`): type and range checks only,
 // the cross-field rules are in validate(). posted: see configParse.
 static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, String &err, bool posted) {
@@ -945,6 +1100,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
   cJSON *o;
   const char *s;
   bool legacyGiven = false, ifsGiven[WAN_IF_COUNT] = {};
+  bool msGiven = false, failSGiven = false;   // halow.mesh_select / halow.fail_s in this document
 
   if ((o = cJSON_GetObjectItem(root, "sys"))) {
     char oldPass[64];
@@ -1001,6 +1157,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     for (char *r = c->halow.region; *r; r++) *r = toupper(*r);
     getStr(o, "ssid", c->halow.ssid, sizeof(c->halow.ssid));
     getStr(o, "pass", c->halow.pass, sizeof(c->halow.pass));
+    getBool(o, "ap_isolate", c->halow.apIsolate);
     ok = ok && getNum(o, "channel", c->halow.channel, 0, 255, err) && getNum(o, "bw", c->halow.bwMhz, 0, 8, err) &&
          getNum(o, "max_stas", c->halow.maxStas, 1, 8, err) && getNum(o, "tx_power_dbm", c->halow.txPowerDbm, 0, 36, err) &&
          getNum(o, "beacon_tu", c->halow.beaconTU, 0, 10000, err) &&
@@ -1036,6 +1193,16 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     getBool(o, "bases_only", c->halow.basesOnly);
     getBool(o, "failback", c->halow.failback);
     ok = ok && getNum(o, "fail_s", c->halow.failS, 20, 600, err);
+    failSGiven = cJSON_GetObjectItemCaseSensitive(o, "fail_s") != nullptr;
+    // Several gateways on one mesh (parsed and range-checked on every backend, inert on Morse)
+    ok = ok && getNum(o, "mesh_gw_id", c->halow.meshGwId, 0, 4, err) && getNum(o, "mesh_prio", c->halow.meshPrio, 1, 9, err) &&
+         getNum(o, "mesh_failback_s", c->halow.meshFailbackS, 0, 3600, err);
+    cJSON *ms = cJSON_GetObjectItemCaseSensitive(o, "mesh_select");
+    msGiven = ms != nullptr;
+    if (ok && ms && !meshSelectFrom(ms, c->halow.meshSelect)) {
+      err = String("halow.mesh_select: unknown value '") + jsonValText(ms) + "' (auto, off or a gateway number 1-4)";
+      ok = false;
+    }
   }
   if (ok && (o = cJSON_GetObjectItem(root, "usb"))) {
     if (!cJSON_IsObject(o)) { err = "usb must be an object"; ok = false; }
@@ -1112,6 +1279,19 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
   if (ok && p == WAN_NONE && legacyGiven && !ifsGiven[0] && !ifsGiven[1] && !ifsGiven[2])
     for (UlAddr &a : c->ul.ifs) ulFromWan(a, c->wan);   // no uplink yet: keep the block for later
   if (ok && p != WAN_NONE) ulToWan(c->wan, c->ul.ifs[wanIdx(p)]);
+  // A whole document from firmware without F3 (a 1.2 backup posted to /api/config, or a 1.2 NVS blob):
+  // every F3 key it lacks takes its default, as a factory unit would have
+  if (ok && configPreF3Doc(root)) {
+    c->halow.meshGwId = 0;
+    c->halow.meshPrio = 5;
+    c->halow.meshFailbackS = 60;
+    c->halow.meshSelect = MESH_SEL_AUTO;
+    if (!failSGiven) c->halow.failS = 40;
+  }
+  // Demote: a document that keeps or makes a mesh point and does not mention mesh_select is never
+  // rejected for it (1.2 accepted it); posted or not, judged on the resulting config
+  if (ok && !msGiven && c->halow.mode == HALOW_MESH_POINT && (!c->sys.dnsProxy || hasEnabledUdpForward(*c, MESHGW_PORT)))
+    c->halow.meshSelect = MESH_SEL_OFF;
   return ok;
 }
 
@@ -1161,23 +1341,77 @@ static void jsonSet(cJSON *o, const char *key, cJSON *v) {
   cJSON_AddItemToObject(o, key, v);
 }
 
+// The gateway number of a config tree that makes a numbered mesh gateway (Heltec only), else 0
+static int jsonMeshGwId(cJSON *root) {
+  cJSON *h = cJSON_GetObjectItem(root, "halow");
+  const char *m = cJSON_IsObject(h) ? jstr(h, "mode") : nullptr;
+  HalowMode hm;
+  cJSON *id = cJSON_IsObject(h) ? cJSON_GetObjectItemCaseSensitive(h, "mesh_gw_id") : nullptr;
+  if (!configMeshGwMax() || !m || !halowModeFrom(m, hm) || hm != HALOW_MESH_GW || !cJSON_IsNumber(id)) return 0;
+  double k = id->valuedouble;
+  return k == floor(k) && k >= 1 && k <= 4 ? (int)k : 0;
+}
+
+// Fill(k): halow.lan becomes mesh gateway k's: a.b.c.k/24, DHCP on with the pool .lo-.hi, NAT on. a.b.c
+// comes from the stored halow.lan.ip if it parses, else 192.168.150; the other lan keys stay.
+static void meshFill(cJSON *root, int k) {
+  cJSON *l = jsonSection(jsonSection(root, "halow"), "lan");
+  const char *ip = jstr(l, "ip");
+  IPAddress a(192, 168, 150, 0), t;
+  if (ip && t.fromString(ip) && t.type() == IPv4) a = t;
+  uint8_t lo, hi;
+  configMeshSlice(k, lo, hi);
+  char b[16];
+  auto host = [&](uint8_t d) {
+    snprintf(b, sizeof(b), "%u.%u.%u.%u", a[0], a[1], a[2], d);
+    return cJSON_CreateString(b);
+  };
+  jsonSet(l, "ip", host(k));
+  jsonSet(l, "mask", cJSON_CreateString("255.255.255.0"));
+  jsonSet(l, "dhcp", cJSON_CreateTrue());
+  jsonSet(l, "dhcp_start", host(lo));
+  jsonSet(l, "dhcp_end", host(hi));
+  jsonSet(l, "nat", cJSON_CreateTrue());
+}
+
+// Turns off every enabled UDP port forward of `port` in a config tree
+static void disableUdpForward(cJSON *root, uint16_t port) {
+  cJSON *pf = cJSON_GetObjectItem(root, "port_forwards"), *r;
+  if (!cJSON_IsArray(pf)) return;
+  cJSON_ArrayForEach(r, pf) {
+    cJSON *en = cJSON_GetObjectItemCaseSensitive(r, "enabled"), *ext = cJSON_GetObjectItemCaseSensitive(r, "ext_port");
+    const char *proto = jstr(r, "proto");
+    if (!cJSON_IsFalse(en) && proto && !strcasecmp(proto, "udp") && cJSON_IsNumber(ext) && ext->valuedouble == port)
+      jsonSet(r, "enabled", cJSON_CreateFalse());
+  }
+}
+
+static void addFix(String &fixed, const char *what) {
+  if (fixed.length()) fixed += ", ";
+  fixed += what;
+}
+
 // Boot-time repair of a saved config that no longer validates. Each step keeps
 // as much as possible and re-validates:
 //   0) targeted fixes, only where they apply: turn client-list sharing off if UDP 5356
 //      is port-forwarded; move a Wi-Fi AP channel of 12 or 13 to 11; keep one uplink
 //      on one-uplink firmware; turn the DNS proxy on when there are several uplinks or
-//      BASEs; raise a WAN watchdog that is too short for a move between BASEs,
+//      BASEs; raise a WAN watchdog that is too short for a move between BASEs; give a numbered
+//      mesh gateway its address, pool and the DNS proxy and disable a UDP 5357 forward on it;
+//      turn gateway selection off on a mesh point that cannot follow,
 //   1) drop the port-forward rules,
 //   2) turn off Ethernet (pins / LAN settings),
-//   3) reset each LAN segment's addressing to its default,
-//   4) factory defaults, but keep the HaLow radio settings, the BASE list, the Wi-Fi AP
-//      name/password and the admin credentials, so the unit stays reachable and on the same
-//      HaLow network.
+//   3) reset each LAN segment's addressing to its default (a numbered mesh gateway's HaLow LAN
+//      to its own address and pool),
+//   4) factory defaults, but keep the HaLow radio settings, the BASE list, the mesh gateway keys,
+//      the Wi-Fi AP name/password and the admin credentials, so the unit stays reachable and on
+//      the same HaLow network.
 static bool configRepair(const char *json, const RouterConfig &def, String &err) {
   cJSON *root = cJSON_Parse(json);
   if (!root) { err = "malformed JSON"; return false; }
   bool ok = false;
   String fixed;   // what step 0 changed; steps 1-3 build on it (step 4 starts over)
+  int gk4 = 0;    // step 4: the gateway number of a numbered mesh gateway
   for (int step = 0; step <= 4 && !ok; step++) {
     if (step == 0) {
       if (hasSharePortForward(root)) {
@@ -1231,6 +1465,33 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
             fixed += "WAN watchdog raised to " + String(wdMin) + " min (needed with several BASEs)";
           }
         }
+        // Several gateways on one mesh (Heltec only: configMeshGwMax() is 0 on Morse)
+        bool f2Proxy = wans > 1 && !t->sys.dnsProxy;   // the uplink rule above turned the proxy on
+        if (configMeshGwNumbered(*t)) {
+          int k = t->halow.meshGwId;
+          String e1;
+          if (!meshGwLanOk(*t, e1)) {
+            meshFill(root, k);
+            addFix(fixed, ("HaLow LAN set to mesh gateway " + String(k) + "'s address and pool").c_str());
+          }
+          if (!t->sys.dnsProxy && !f2Proxy) {
+            jsonSet(jsonSection(root, "sys"), "dns_proxy", cJSON_CreateTrue());
+            addFix(fixed, "DNS proxy turned on (needed by several mesh gateways)");
+          }
+          if (hasEnabledUdpForward(*t, MESHGW_PORT)) {
+            disableUdpForward(root, MESHGW_PORT);
+            addFix(fixed, "port forward on UDP 5357 disabled (mesh gateway announcements)");
+          }
+        }
+        // A following point with an explicit mesh_select (a blob without it is demoted by the parse)
+        if (configMeshPointFollows(*t)) {
+          bool fwd = hasEnabledUdpForward(*t, MESHGW_PORT), noProxy = !t->sys.dnsProxy && !f2Proxy;
+          if (fwd || noProxy) {
+            jsonSet(jsonSection(root, "halow"), "mesh_select", cJSON_CreateString("off"));
+            addFix(fixed, fwd ? "gateway selection turned off on this mesh point (UDP 5357 is port-forwarded)"
+                              : "gateway selection turned off on this mesh point (it needs the DNS proxy)");
+          }
+        }
       }
       delete t;
       if (!fixed.length()) continue;
@@ -1242,10 +1503,12 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
                cJSON_ReplaceItemInObject(e, "mode", cJSON_CreateString("off")); }
     }
     if (step == 3) {
+      int gk = jsonMeshGwId(root);   // a numbered mesh gateway gets its own address and pool instead
       for (const char *k : {"eth", "wifi", "halow", "usb"}) {
         cJSON *o = cJSON_GetObjectItem(root, k);
-        if (o) cJSON_DeleteItemFromObject(o, "lan");
+        if (o && !(gk && !strcmp(k, "halow"))) cJSON_DeleteItemFromObject(o, "lan");
       }
+      if (gk) meshFill(root, gk);
       cJSON_DeleteItemFromObject(root, "wan");
     }
     if (step == 4) {
@@ -1276,6 +1539,16 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
             cJSON_AddItemToArray(bk, cJSON_CreateString(s));
           }
         }
+        // the mesh gateway keys, each only with a valid type and range (fail_s goes back to its default)
+        struct { const char *k; double lo, hi; } nums[] = {{"mesh_gw_id", 0, 4}, {"mesh_prio", 1, 9}, {"mesh_failback_s", 0, 3600}};
+        for (auto &n : nums) {
+          cJSON *v = cJSON_GetObjectItemCaseSensitive(h, n.k);
+          if (cJSON_IsNumber(v) && v->valuedouble == floor(v->valuedouble) && v->valuedouble >= n.lo && v->valuedouble <= n.hi)
+            cJSON_AddItemToObject(hk, n.k, cJSON_Duplicate(v, 1));
+        }
+        cJSON *ms = cJSON_GetObjectItemCaseSensitive(h, "mesh_select");
+        uint8_t msv;
+        if (ms && meshSelectFrom(ms, msv)) cJSON_AddItemToObject(hk, "mesh_select", cJSON_Duplicate(ms, 1));
       }
       if (w) {
         cJSON *wk = cJSON_AddObjectToObject(keep, "wifi");
@@ -1306,6 +1579,16 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
       }
 #endif
       cJSON_AddStringToObject(ek, "mode", (!strcmp(hm, "sta") || !strcmp(hm, "mesh_point")) ? "off" : "wan");
+      // a numbered mesh gateway: its address and pool on the stored HaLow subnet (192.168.150 if
+      // that one does not validate, see below), and the DNS proxy (0 on Morse)
+      gk4 = jsonMeshGwId(keep);
+      if (gk4) {
+        cJSON *hl = h ? cJSON_GetObjectItem(h, "lan") : nullptr;
+        const char *sip = cJSON_IsObject(hl) ? jstr(hl, "ip") : nullptr;
+        if (sip) jsonSet(jsonSection(jsonSection(keep, "halow"), "lan"), "ip", cJSON_CreateString(sip));
+        meshFill(keep, gk4);
+        jsonSet(jsonSection(keep, "sys"), "dns_proxy", cJSON_CreateTrue());
+      }
 #ifdef HLR_BOARD_XIAO
       {
         cJSON *hk = cJSON_GetObjectItem(keep, "halow");
@@ -1329,6 +1612,14 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
     String e2;
     ok = txt && configParse(txt, def, cfg, e2);
     if (txt) cJSON_free(txt);
+    if (!ok && step == 4 && gk4) {
+      // the stored HaLow subnet clashes with the defaults: mesh gateway gk4's address on 192.168.150
+      cJSON_DeleteItemFromObject(jsonSection(jsonSection(root, "halow"), "lan"), "ip");
+      meshFill(root, gk4);
+      txt = cJSON_PrintUnformatted(root);
+      ok = txt && configParse(txt, def, cfg, e2);
+      if (txt) cJSON_free(txt);
+    }
     if (ok) {
       static const char *const what[] = {"", "port forwards removed", "Ethernet turned off",
                                          "LAN/WAN addressing reset to defaults",
@@ -1411,10 +1702,25 @@ bool configSave() { return saveConfig(cfg); }
 // The running config is NOT modified: the new settings take effect at the next
 // boot (callers reboot right away), so tasks reading cfg never see a half-copied
 // struct and a "save without reboot" cannot leave the device in a mixed state.
-bool configSaveJson(const char *json, String &err) {
+bool configSaveJson(const char *json, String &err, bool *live) {
+  if (live) *live = false;
   RouterConfig *n = new RouterConfig();
   bool ok = configParse(json, cfg, *n, err, true);
   if (ok && !saveConfig(*n)) { err = "saving to flash failed"; ok = false; }
+  if (ok && live && n->halow.apIsolate != cfg.halow.apIsolate) {
+    // Only halow.ap_isolate changed (the station relay reads it on every loop pass): the
+    // running config takes it now. A bool is written in one store, so readers see the old or
+    // the new value. Anything else changed too, or nothing at all: applied at the reboot, as
+    // always.
+    RouterConfig *t = new RouterConfig(cfg);
+    t->halow.apIsolate = n->halow.apIsolate;
+    if (configToJson(*t, true) == configToJson(*n, true)) {
+      *live = true;
+      cfg.halow.apIsolate = n->halow.apIsolate;
+      logf("config: halow.ap_isolate=%s applied without a restart", cfg.halow.apIsolate ? "true" : "false");
+    }
+    delete t;
+  }
   delete n;
   return ok;
 }

@@ -8,6 +8,9 @@
     python firmware/tools/mock_server.py --multiwan     ->  remote unit with a Wi-Fi backup uplink
     python firmware/tools/mock_server.py --no-eth       ->  no Ethernet chip on the board
     python firmware/tools/mock_server.py --multibase    ->  remote unit that moves between two BASEs
+    python firmware/tools/mock_server.py --bignet       ->  several routers and devices in /api/clients
+    python firmware/tools/mock_server.py --mesh gw      ->  numbered mesh gateway 1 of several
+    python firmware/tools/mock_server.py --mesh point   ->  mesh point that follows several gateways
 
 The sample data describes a "base" unit: Ethernet (W5500 hat) WAN to a home router, a 2.4 GHz
 Wi-Fi AP for phones and laptops, and a HaLow AP with one remote unit associated. The remote unit
@@ -38,6 +41,19 @@ selector moves to the other one (failback off). "Use", "Next BASE" and "Automati
 flap|none> (mock only) pauses the selector as its crash guard or flap limiter would. HaLow scans of a
 client run in the background (GET /api/scan/halow?async=1[&start=1], about 6 s). At startup the mock
 checks that its halow.base has every path of tests/halow_base_keys.json (the keys the UI reads).
+
+--bignet makes /api/clients a larger network for the Clients & Leases map and table: besides the
+remote unit, a XIAO adapter (HaLow station of this unit, a laptop on its USB network) and a HaLow
+sensor, and behind the remote unit's Ethernet LAN a third router (halow-router-a1b2) with Wi-Fi
+devices, plus a few more end devices (and one with a hostname that is not a DNS label).
+
+--mesh gw describes gateway 1 of several on one HaLow mesh (Ethernet WAN, HaLow LAN filled for
+number 1: .1, pool .100-.124, DNS proxy on). It hears gateway 2 (internet) and gateway 3 (no
+internet); its DHCP filter counters tick and its one uplink is probed (wan.probe_only). --mesh point
+describes a mesh point (Ethernet LAN + Wi-Fi AP) that follows the gateways: 1 (selected, it leased
+from it), 2 (standby) and 3 (not heard for 55 s, stale); wan.gw and the DNS follow the selection.
+"Use" / "Auto" (POST /api/mesh/use?gw=<1-4|auto>) answer as on a unit. --mesh-conflict adds a
+conflict: gateway 3 announces number 1.
 """
 import argparse
 import copy
@@ -57,14 +73,18 @@ BACKEND = "heltec"   # --backend (the XIAO is always "morse")
 MULTIWAN = False   # --multiwan
 NO_ETH = False   # --no-eth
 MULTIBASE = False   # --multibase
+BIGNET = False   # --bignet
+MESH = None   # --mesh: "gw" or "point"
+MESH_CONFLICT = False   # --mesh-conflict
 FW = "1.3.0"
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {
     "rc32": {"halow_modes": ["off", "ap", "sta", "mesh_gw", "mesh_point"], "regions": None, "wifi": True,
-             "eth": True, "halow_scan": True, "max_uplinks": 3, "halow_bases": 4, "halow_scan_async": True},
+             "eth": True, "halow_scan": True, "max_uplinks": 3, "halow_bases": 4, "halow_scan_async": True,
+             "mesh_gw_max": 4},
     "xiao": {"halow_modes": ["off", "sta"], "regions": ["US", "CA", "AU"], "wifi": False, "eth": False,
-             "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True},
+             "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True, "mesh_gw_max": 0},
 }
 
 
@@ -72,13 +92,31 @@ def caps():
     """sys.caps of this board and HaLow backend: the Morse backend is a station only, with one uplink."""
     c = dict(CAPS[BOARD])
     if BACKEND == "morse":
-        c.update({"halow_modes": ["off", "sta"], "max_uplinks": 1})
+        c.update({"halow_modes": ["off", "sta"], "max_uplinks": 1, "mesh_gw_max": 0})
     return c
 
 
 def lan(net, nat=True):
     return {"ip": f"192.168.{net}.1", "mask": "255.255.255.0", "dhcp": True, "dhcp_start": f"192.168.{net}.100",
             "dhcp_end": f"192.168.{net}.199", "lease_min": 120, "nat": nat}
+
+
+# the sample units' factory MACs (ESP_MAC_WIFI_STA, as docs/demo/hlr-status.js)
+SAMPLE_MAC = {"rc32": "2A:84:85:9D:DD:C4", "xiao": "2A:84:85:6A:5E:10"}
+
+
+def usb_default_third(mac):
+    """N of a unit's default USB LAN 192.168.N.0/24 (config.cpp configUsbThirdForMac): 170 + FNV-1a 32
+    of the 6 MAC bytes % 80, with 178 (the Fritz!Box LAN) moved to 179."""
+    h = 0x811C9DC5
+    for b in bytes.fromhex(mac.replace(":", "")):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    n = 170 + h % 80
+    return 179 if n == 178 else n
+
+
+def usb_lan_default():
+    return f"192.168.{usb_default_third(SAMPLE_MAC[BOARD])}.1"
 
 
 UL_ORDER = ["eth", "halow", "wifi"]   # the default wan.order
@@ -101,13 +139,15 @@ CFG = {
              "ap_hidden": False, "ap_max_clients": 8, "lan": lan(4), "sta_ssid": "", "sta_pass": "",
              "tx_power_qdbm": 0},
     "halow": {"mode": "ap", "region": "US", "ssid": "HaLowRouter", "pass": "halowrouter", "channel": 28, "bw": 8,
-              "max_stas": 8, "tx_power_dbm": 0, "beacon_tu": 0, "dtim": 0, "lan": lan(150),
+              "max_stas": 8, "tx_power_dbm": 0, "beacon_tu": 0, "dtim": 0, "ap_isolate": False, "lan": lan(150),
               "mesh_peers": ["", "", "", ""],
               # several BASEs (a HaLow client keeps to the BSSIDs it lists): none listed by default
               "bases": ["", "", "", ""], "base_names": ["", "", "", ""], "bases_only": False, "failback": False,
-              "fail_s": 40},
+              "fail_s": 40,
+              # several gateways on one mesh: the only gateway; a mesh point follows them when several announce
+              "mesh_gw_id": 0, "mesh_prio": 5, "mesh_select": "auto", "mesh_failback_s": 60},
     # USB network adapter (CDC-NCM); set mode to "lan" to see the connected-host sample
-    "usb": {"mode": "off", "offer_gateway": True, "lan": lan(170)},
+    "usb": {"mode": "off", "offer_gateway": True, "lan": lan(usb_default_third(SAMPLE_MAC["rc32"]))},
     "port_forwards": [
         {"enabled": True, "name": "remote-web", "proto": "tcp", "ext_port": 8081, "ip": "192.168.150.100", "port": 80},
         {"enabled": True, "name": "camera", "proto": "tcp", "ext_port": 8554, "ip": "192.168.150.100", "port": 554},
@@ -137,9 +177,11 @@ USB_HOST_MAC = "02:00:5E:10:20:30"   # sample host-side MAC (iMACAddress)
 def usb_status():
     if CFG.get("usb", {}).get("mode") != "lan":
         return {"mode": "off", "started": False, "mounted": False, "suspended": False, "link": False,
+                "lan_default": usb_lan_default(),
                 "rx_frames": 0, "tx_frames": 0, "rx_drops": 0, "tx_drops": 0, "stall_resets": 0}
     up = int(time.time() - START)
     return {"mode": "lan", "started": True, "mounted": True, "suspended": False, "link": True,
+            "lan_default": usb_lan_default(),
             "mac": "2E:84:85:9D:DD:C4", "host_mac": USB_HOST_MAC, "ip": CFG["usb"]["lan"]["ip"],
             "offer_gateway": CFG["usb"]["offer_gateway"], "rx_frames": 1200 + up, "tx_frames": 1500 + 2 * up,
             "rx_drops": 0, "tx_drops": 3, "stall_resets": 0}
@@ -154,12 +196,28 @@ def status():
         xiao_status(s)
     elif BACKEND == "morse":
         morse_status(s)
-    elif MULTIWAN or MULTIBASE:
+    elif MULTIWAN or MULTIBASE or MESH == "point":
         remote_status(s)
+    elif BIGNET:   # the extra stations and clients of /api/clients on this unit's HaLow AP and Wi-Fi AP
+        s["halow"]["clients"] += [
+            {"mac": "7A:72:64:ED:3F:10", "aid": 2, "state": "authorized", "rssi": -66, "noise": -92, "bw": 8,
+             "last_seen_ms": 120, "host": "halow-xiao-3f10"},
+            {"mac": "7A:72:64:ED:51:0E", "aid": 3, "state": "authorized", "rssi": -74, "noise": -92, "bw": 8,
+             "last_seen_ms": 900, "host": "soil-sensor"}]
+        s["wifi"]["clients"].append({"mac": "3C:22:FB:10:7A:09", "rssi": -70, "host": "Living Room TV"})
+        s["leases"] += [
+            {"iface": "halow", "mac": "7A:72:64:ED:3F:10", "ip": "192.168.150.101", "age_s": 1280, "host": "halow-xiao-3f10"},
+            {"iface": "halow", "mac": "7A:72:64:ED:51:0E", "ip": "192.168.150.102", "age_s": 402, "host": "soil-sensor"},
+            {"iface": "wifi", "mac": "3C:22:FB:10:7A:09", "ip": "192.168.4.102", "age_s": 1500, "host": "Living Room TV"}]
+    hr = s["halow"].get("relay")
+    if hr and hr["on"]:   # the relay serves every authorized station (the --bignet ones too)
+        hr["stas"] = sum(1 for c in s["halow"].get("clients", []) if c.get("state") == "authorized")
+        hr["ucast"] = 0 if hr["stas"] < 2 else 40 + s["sys"]["uptime"] // 5
     if NO_ETH:
         s["eth"] = {"mode": CFG["eth"]["mode"], "present": False, "chip": "", "link_detect": True, "link": False}
     uplinks_status(s)
     base_status(s)
+    mesh_status(s)
     return s
 
 
@@ -169,7 +227,7 @@ def xiao_config():
     CFG["eth"].update({"mode": "off", "pins": {k: -1 for k in CFG["eth"]["pins"]}})
     CFG["wifi"]["mode"] = "off"
     CFG["halow"].update({"mode": "sta", "region": "US"})
-    CFG["usb"]["mode"] = "lan"
+    CFG["usb"].update({"mode": "lan", "lan": lan(usb_default_third(SAMPLE_MAC["xiao"]))})   # its own subnet
     CFG["port_forwards"] = []
 
 
@@ -254,7 +312,13 @@ def rc32_status():
                   "ip": "192.168.150.1", "region": "US", "morselib": "2.10.4-esp32", "morse_fw": "1.17.6",
                   "ssid": "HaLowRouter", "bssid": "7A:72:64:ED:DD:C4", "channel": 28, "bw": 8, "freq_khz": 916000,
                   "clients": [{"mac": "78:72:64:ED:DD:60", "aid": 1, "state": "authorized", "rssi": -58,
-                               "noise": -91, "bw": 8, "last_seen_ms": 40, "host": "halow-router-dd60"}]},
+                               "noise": -91, "bw": 8, "last_seen_ms": 40, "host": "halow-router-dd60"}],
+                  # station-to-station relay (halow_relay.cpp): on unless halow.ap_isolate
+                  "relay": {"on": not CFG["halow"]["ap_isolate"], "isolate": CFG["halow"]["ap_isolate"],
+                            "stas": 0 if CFG["halow"]["ap_isolate"] else 1, "ucast": 0,
+                            "bcast": 0 if CFG["halow"]["ap_isolate"] else 12 + up // 30, "tx_err": 0,
+                            "drop_post": 0, "drop_nomem": 0, "drop_busy": 0, "drop_off": 0, "unknown_da": 0,
+                            "skipped": 0 if CFG["halow"]["ap_isolate"] else 2 + up // 300}},
         "lans": [{"iface": "wifi", "up": True, "ip": "192.168.4.1", "mask": "255.255.255.0", "dhcp": True,
                   "nat": True, "nat_active": True},
                  {"iface": "halow", "up": True, "ip": "192.168.150.1", "mask": "255.255.255.0", "dhcp": True,
@@ -275,7 +339,7 @@ def rc32_status():
                    {"iface": "wifi", "mac": "DA:64:0C:CC:51:6F", "ip": "192.168.4.100", "age_s": 2055, "host": "phone"},
                    {"iface": "wifi", "mac": "3C:22:FB:10:7A:02", "ip": "192.168.4.101", "age_s": 611,
                     "host": "laptop"}] +
-                  ([{"iface": "usb", "mac": USB_HOST_MAC, "ip": "192.168.170.100", "age_s": 95, "host": "usb-pc"}]
+                  ([{"iface": "usb", "mac": USB_HOST_MAC, "ip": CFG["usb"]["lan"]["dhcp_start"], "age_s": 95, "host": "usb-pc"}]
                    if usb_on else []),
     }
 
@@ -300,7 +364,7 @@ def clients():
         dev("3C:22:FB:10:7A:02", "192.168.4.101", "wifi", "laptop", me, -63, lease=611, local=True),
     ]
     if CFG.get("usb", {}).get("mode") == "lan":
-        devices.append(dev(USB_HOST_MAC, "192.168.170.100", "usb", "usb-pc", me, state="associated", lease=95,
+        devices.append(dev(USB_HOST_MAC, CFG["usb"]["lan"]["dhcp_start"], "usb", "usb-pc", me, state="associated", lease=95,
                            local=True))
     if share:
         units.append({"name": rem, "ip": "192.168.150.100", "mac": "78:72:64:ED:DD:60", "parent": me,
@@ -310,6 +374,29 @@ def clients():
             dev("02:1A:7D:30:44:11", "192.168.120.20", "eth", "nas", rem, dhcp=False, seen=4),
             dev("5E:21:9A:0B:C3:77", "192.168.105.100", "wifi", "tablet", rem, -55, seen=4),
         ]
+    if BIGNET:   # --bignet: a XIAO and a sensor on our HaLow AP, a third router behind the remote unit
+        xiao, a1b2 = "halow-xiao-3f10", "halow-router-a1b2"
+        devices += [
+            dev("7A:72:64:ED:3F:10", "192.168.150.101", "halow", xiao, me, -66, -92, "authorized", 2, kind="router",
+                lease=1280, local=True),
+            dev("7A:72:64:ED:51:0E", "192.168.150.102", "halow", "soil-sensor", me, -74, -92, "authorized", 3,
+                lease=402, local=True),
+            dev("3C:22:FB:10:7A:09", "192.168.4.102", "wifi", "Living Room TV", me, -70, lease=1500, local=True),
+        ]
+        if share:
+            units += [{"name": xiao, "ip": "192.168.150.101", "mac": "7A:72:64:ED:3F:10", "parent": me,
+                       "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 3},
+                      {"name": a1b2, "ip": "192.168.120.101", "mac": "02:1A:7D:30:A1:B2", "parent": rem,
+                       "gw": "192.168.120.1", "fw": "1.2.0", "self": False, "age_s": 7}]
+            devices += [
+                dev("02:5C:11:0A:00:01", f"192.168.{usb_default_third('7A:72:64:ED:3F:10')}.100", "usb", "field-laptop", xiao,
+                    state="associated", seen=3),   # the XIAO's own USB subnet (.191)
+                dev("02:1A:7D:30:A1:B2", "192.168.120.101", "eth", a1b2, rem, kind="router", seen=5),
+                dev("5E:21:9A:0B:C3:80", "192.168.105.101", "wifi", "doorbell", rem, -61, seen=5),
+                dev("AE:10:22:33:44:01", "192.168.106.100", "wifi", "thermostat", a1b2, -48, seen=8),
+                dev("AE:10:22:33:44:02", "192.168.106.101", "wifi", "barn-cam", a1b2, -67, seen=8),
+                dev("AE:10:22:33:44:03", "192.168.106.102", "wifi", "", a1b2, -80, dhcp=False, seen=9),
+            ]
     return {"self": me, "share": share, "units": units, "devices": devices}
 
 
@@ -394,7 +481,9 @@ def uplink_model():
     has = {"eth": caps()["eth"] and not NO_ETH, "wifi": caps()["wifi"], "halow": True}
     present = [x for x in ul if has[x]]
     multi = caps()["max_uplinks"] > 1 and len(present) >= 2
-    probe = w["inet_probe"] == "on" or w["inet_probe"] == "auto" and len(ul) >= 2   # configInetProbeOn
+    # configMeshGwNumbered: a mesh gateway with a number (halow.mesh_gw_id 1-4), Heltec only
+    numbered = caps()["max_uplinks"] > 1 and c["halow"]["mode"] == "mesh_gw" and c["halow"].get("mesh_gw_id", 0) >= 1
+    probe = w["inet_probe"] == "on" or w["inet_probe"] == "auto" and (len(ul) >= 2 or numbered)   # configInetProbeOn
     dr = drill(probe) if MULTIWAN and MW["drill"] and multi and "halow" in present and "wifi" in present else None
     fault = dr[0] if dr else MW["fault"]
     wi = c["wifi"]
@@ -402,11 +491,12 @@ def uplink_model():
     # netWifiStaReason(): the client looks for its network on the AP's channel only in AP + client mode
     reason = "" if ch and (wi["mode"] != "apsta" or ch == wi["ap_channel"]) else \
         f"not found on channel {wi['ap_channel']}" if wi["mode"] == "apsta" else "not found"
+    probe_only = numbered and not multi and len(present) >= 1   # uplinksProbeOnly
     st, linked = {}, {}
     for x in ul:
         linked[x] = x in present and fault.get(x) != "link" and not (x == "wifi" and reason)
         st[x] = "absent" if x not in present else "down" if not linked[x] else \
-            "failed" if multi and (fault.get(x) == "gw" or fault.get(x) == "inet" and probe) else "healthy"
+            "failed" if (multi or probe_only) and (fault.get(x) == "gw" or fault.get(x) == "inet" and probe) else "healthy"
     cold = multi and w["wifi_standby"] == "cold" and "wifi" in present and present[0] != "wifi"
     if cold and any(st[x] == "healthy" for x in ul[:ul.index("wifi")]):
         st["wifi"], linked["wifi"] = "cold", False   # parked while an uplink ahead of it works
@@ -420,7 +510,7 @@ def uplink_model():
         act = "wifi"
     else:
         act = max(present, key=lambda x: (TIER.get(st[x], 0), -ul.index(x)))   # the best, the earlier on a tie
-    return {"ul": ul, "present": present, "multi": multi, "probe": probe, "fault": fault, "st": st,
+    return {"ul": ul, "present": present, "multi": multi, "probe_only": probe_only, "probe": probe, "fault": fault, "st": st,
             "linked": linked, "reason": reason, "cold": cold, "act": act, "drill": dr}
 
 
@@ -466,7 +556,7 @@ def uplinks_status(s):
     wan_up = act != "none" and m["linked"][act]
     s["wan"] = {"iface": act, "up": wan_up, "proto": "dhcp" if a["dhcp"] else "static", "ip": ip, "mask": mask,
                 "gw": gw, "dns1": dns(act, 0), "dns2": dns(act, 1), "down_s": 0 if wan_up or act == "none" else up,
-                "multi": m["multi"], "default_if": act if wan_up else "none"}
+                "multi": m["multi"], "probe_only": m["probe_only"], "default_if": act if wan_up else "none"}
     fb_in = dr[2] if dr else None
     if m["multi"]:
         sw, last = (dr[3], dr[4]) if dr else (0, None)
@@ -484,7 +574,7 @@ def uplinks_status(s):
         ip, mask, gw = addr(x)
         e = {"iface": x, "prio": i + 1, "active": x == act, "state": st[x], "link": m["linked"][x],
              "proto": "dhcp" if w["ifs"][x]["dhcp"] else "static", "ip": ip, "mask": mask, "gw": gw}
-        if not m["multi"]:
+        if not (m["multi"] or m["probe_only"]):
             e.update({"dns1": dns(x, 0) if x == act else "0.0.0.0", "dns2": dns(x, 1) if x == act else "0.0.0.0",
                       "gw_ok": None, "gw_rtt_ms": None, "inet_ok": None, "inet_rtt_ms": None})
             ups.append(e)
@@ -785,6 +875,228 @@ def base_snap(now):
     return sn
 
 
+def mesh_inet():
+    """(inet, inet_basis) of a numbered gateway (meshgw.cpp mgInetEval): no WAN link -> False "link";
+    the internet probe off -> None "off"; else whether any present uplink passes its probes
+    (the probe-only engine has no other state here: an uplink `inet` or `gw` fault fails it)."""
+    m = uplink_model()
+    if not m["linked"].get(m["act"]):
+        return False, "link"
+    if not m["probe"] or not (m["multi"] or m["probe_only"]):
+        return None, "off"
+    ok = any(m["linked"][x] and m["fault"].get(x) not in ("gw", "inet") for x in m["present"])
+    return ok, "probe"
+
+
+# --mesh: the other gateways of the mesh (their announcements), as this unit hears them. Gateway 3 has no
+# internet; a mesh point has not heard it for 55 s (stale). --mesh-conflict: gateway 3 announces number 1.
+MESH_GWS = [  # id, name, MAC, prio, inet, pool, up_s at the mock's start
+    (1, "halow-router-1a20", "7A:72:64:ED:1A:20", 5, True, (100, 124), 86400),
+    (2, "halow-router-2b31", "7A:72:64:ED:2B:31", 5, True, (125, 149), 51200),
+    (3, "halow-router-3c42", "7A:72:64:ED:3C:42", 5, False, (150, 174), 7300)]
+MG = {"pin": 0, "sel": 0, "switches": 0, "last": None}   # the point's selection (RAM, as on a unit)
+CONF_KIND = ("id", "ip", "subnet", "slice")
+
+
+def mesh_heard():
+    """gws[] before states: the gateways announcing on the mesh, without this unit (--mesh only)."""
+    h, up = CFG["halow"], int(time.time() - START)
+    if not MESH or h["mode"] not in ("mesh_gw", "mesh_point"):
+        return []
+    gw, net = h["mode"] == "mesh_gw", ".".join(h["lan"]["ip"].split(".")[:3]) if h["mode"] == "mesh_gw" else "192.168.150"
+    out = []
+    for k, name, mac, prio, inet, pool, up0 in MESH_GWS:
+        aid = 1 if MESH_CONFLICT and k == 3 else k
+        if gw and k == h["mesh_gw_id"]:
+            continue
+        age = (up + k) % 5 if k != 3 else 3 if MESH_CONFLICT else 7 if gw else 55
+        out.append({"id": aid, "name": name, "ip": f"{net}.{k}", "mac": mac, "prio": prio, "inet": inet,
+                    "pool": list(pool), "age_s": age, "up_s": up0 + up, "rx": (up0 + up) // 5, "loss_pct": 0,
+                    "reboots": 0, "conf": []})
+    return out
+
+
+def mesh_conflicts(gws, gw):
+    """mgConflicts over the fresh entries (the subnet rule never fires: every gateway is in our /24)."""
+    h, fs = CFG["halow"], CFG["halow"]["fail_s"]
+    own = int(h["lan"]["ip"].split(".")[3]) if gw else 0
+    plo, phi = ip_u32(h["lan"]["dhcp_start"]) & 0xFF, ip_u32(h["lan"]["dhcp_end"]) & 0xFF
+    fresh = [e for e in gws if e["age_s"] < fs]
+    for e in fresh:
+        lo, ip8 = 100 + 25 * (e["id"] - 1), int(e["ip"].split(".")[3])
+        others = [o for o in fresh if o is not e]
+        bits = set()
+        if gw and e["id"] == h["mesh_gw_id"] or any(o["id"] == e["id"] for o in others):
+            bits.add("id")
+        if ip8 != e["id"] or ip8 == own or any(o["ip"] == e["ip"] for o in others):
+            bits.add("ip")
+        p = e["pool"]
+        if p[0] < lo or p[1] > lo + 24 or gw and p[0] <= phi and plo <= p[1] or \
+                any(p[0] <= o["pool"][1] and o["pool"][0] <= p[1] for o in others):
+            bits.add("slice")
+        e["conf"] = [k for k in CONF_KIND if k in bits]
+
+
+def mesh_conf_text(e, k):
+    """confText()."""
+    if k == "id":
+        return f"gateway number {e['id']} is also announced by {e['name']} ({e['ip']}); give every gateway its own number"
+    if k == "ip":
+        return f"gateway {e['id']} ({e['name']}) announces {e['ip']}, which does not match its number or is used by another unit"
+    return (f"gateway {e['id']} ({e['name']}) hands out .{e['pool'][0]}-.{e['pool'][1]}, which overlaps another "
+            f"gateway's pool or lies outside gateway {e['id']}'s share")
+
+
+def mesh_tier(e):
+    """mgTierOf(): 0 stale or in an id/ip conflict, 1 no internet, 2 unknown, 3 internet."""
+    if e["age_s"] >= CFG["halow"]["fail_s"] or {"id", "ip"} & set(e["conf"]):
+        return 0
+    return 3 if e["inet"] else 1 if e["inet"] is False else 2
+
+
+def mesh_rank(e):
+    """mgBetter() as a sort key (smaller ranks higher): tier, the mesh_select preference, prio, number."""
+    pref = CFG["halow"]["mesh_select"]
+    return (-mesh_tier(e), 0 if pref == str(e["id"]) else 1, e["prio"], e["id"])
+
+
+def mesh_select(gws):
+    """mgSelect() without its timers: the pinned gateway while usable, else the best usable one."""
+    up = int(time.time() - START)
+    if MG["pin"] and not any(e["id"] == MG["pin"] and mesh_tier(e) >= 2 for e in gws):
+        MG["pin"] = 0   # dropped, as the selector does
+    usable = sorted((e for e in gws if mesh_tier(e) > 0), key=mesh_rank)
+    want = next((e for e in usable if e["id"] == MG["pin"]), None) if MG["pin"] else usable[0] if usable else None
+    cur = next((e for e in gws if e["id"] == MG["sel"]), None)
+    if want and want is not cur:
+        why = f"manual choice of gw{want['id']}" if MG["pin"] else "first selection" if not cur else \
+            f"gw{cur['id']} in conflict" if mesh_tier(cur) == 0 and cur["conf"] else \
+            f"priority: gw{want['id']} preferred"
+        MG["last"] = {"from": cur["ip"] if cur else "", "to": want["ip"], "reason": why,
+                      "at_s": 41 if not cur else up}
+        MG.update(sel=want["id"], switches=MG["switches"] + 1)
+    return next((e for e in gws if e["id"] == MG["sel"]), None)
+
+
+def mesh_use(arg):
+    """POST /api/mesh/use (meshgwUse): (HTTP status, reply)."""
+    a = arg.strip().lower()
+    if a != "auto" and a not in ("1", "2", "3", "4"):
+        return 400, {"ok": False, "error": "gw must be 1-4 or auto"}
+    h = CFG["halow"]
+    if caps().get("mesh_gw_max", 0) < 1:
+        return 409, {"ok": False, "error": "not available on this firmware (no mesh)"}
+    if h["mode"] != "mesh_point" or h["mesh_select"] == "off":
+        return 409, {"ok": False, "error": "this unit is not a mesh point with gateway selection"}
+    if a == "auto":
+        MG["pin"] = 0
+        return 200, {"ok": True, "msg": "automatic gateway choice"}
+    gws = mesh_heard()
+    mesh_conflicts(gws, False)
+    e = next((x for x in gws if x["id"] == int(a)), None)
+    if not e:
+        return 409, {"ok": False, "error": f"unknown gateway {a}"}
+    t = mesh_tier(e)
+    if t < 2:
+        why = "not heard" if e["age_s"] >= h["fail_s"] else "conflict" if e["conf"] and t == 0 else "no internet"
+        return 409, {"ok": False, "error": f"gateway {a} is not usable now ({why})"}
+    MG["pin"] = int(a)
+    mesh_select(gws)
+    return 200, {"ok": True, "msg": f"using gateway {a} ({e['ip']}) until auto or a restart"}
+
+
+def mesh_halow(s):
+    """--mesh: the HaLow block of a unit in a mesh mode (the sample's is an AP), with its mesh peers."""
+    h, up, gw = CFG["halow"], int(time.time() - START), CFG["halow"]["mode"] == "mesh_gw"
+    hl = {"mode": h["mode"], "started": True, "connected": True, "mac": "7A:72:64:ED:DD:C4" if gw else "78:72:64:ED:DD:60",
+          "ip": h["lan"]["ip"] if gw else UL_LEASE["halow"], "region": h["region"], "morselib": "2.10.4-esp32",
+          "morse_fw": "1.17.6", "ssid": h["ssid"], "channel": h["channel"], "bw": h["bw"], "freq_khz": 916000}
+    peers = [(mac, name) for k, name, mac, *_r in MESH_GWS if not (gw and k == h["mesh_gw_id"])]
+    if gw:
+        peers.append(("78:72:64:ED:DD:60", "halow-router-dd60"))
+    hl["peers"] = [{"mac": m, "rssi": -58 - 4 * i, "rx_bytes": 1843200 + up * 410, "tx_ok": 9100 + up * 3,
+                    "tx_fail": 12 + up // 900, "host": n} for i, (m, n) in enumerate(peers)]
+    if "wd" in s["halow"]:
+        hl["wd"] = s["halow"]["wd"]
+    s["halow"] = hl
+    s["lans"] = [l for l in s["lans"] if l["iface"] != "halow" or gw]
+    if not gw:
+        s["leases"] = [l for l in s["leases"] if l["iface"] != "halow"]
+
+
+def mesh_status(s):
+    """halow.mesh (meshgwStatusJson) in the Heltec mesh modes. Without --mesh no other gateway is heard."""
+    h = CFG["halow"]
+    if caps().get("mesh_gw_max", 0) < 1 or h["mode"] not in ("mesh_gw", "mesh_point") or "halow" not in s:
+        return
+    if MESH:
+        mesh_halow(s)
+    gw, up = h["mode"] == "mesh_gw", int(time.time() - START)
+    fault = {"mode": "none", "arg": "", "left_s": 0}
+    if gw and h.get("mesh_gw_id", 0) < 1:
+        s["halow"]["mesh"] = {"role": "gw", "multi": False}
+        return
+    if not gw and h.get("mesh_select", "auto") == "off":
+        s["halow"]["mesh"] = {"role": "point", "multi": False, "select": "off"}
+        return
+    gws = mesh_heard()
+    mesh_conflicts(gws, gw)
+    sel = None if gw else mesh_select(gws)
+    conflicts = []
+    for k in CONF_KIND:   # most severe kind first, as mgFillTable lists them
+        conflicts += [{"kind": k, "text": mesh_conf_text(e, k), "since_s": int(time.time() - T0) + 12}
+                      for e in gws if k in e["conf"]]
+    for e in gws:
+        hard = {"id", "ip"} & set(e["conf"])
+        e["state"] = "conflict" if hard else "stale" if e["age_s"] >= h["fail_s"] else "fresh" if gw else \
+            "selected" if e is sel else "standby"
+        if not gw:
+            e["tier"] = mesh_tier(e)
+        e["conflict"] = mesh_conf_text(e, e["conf"][0]) if e["conf"] else ""
+    rows = [{k: e[k] for k in ("id", "name", "ip", "mac", "prio", "inet", "pool", "age_s", "up_s", "rx", "loss_pct",
+                               "reboots") + (() if gw else ("tier",)) + ("state", "conflict")} for e in gws]
+    table = {"gws": rows, "conflict": conflicts[0]["text"] if conflicts else "", "conflicts": conflicts, "fault": fault}
+    n = len(gws)
+    if gw:
+        k, l = h["mesh_gw_id"], h["lan"]
+        lo = 100 + 25 * (k - 1)
+        inet, basis = mesh_inet()
+        s["halow"]["mesh"] = {
+            "role": "gw", "multi": True, "gw_id": k, "prio": h.get("mesh_prio", 5), "share": [lo, lo + 24],
+            "pool": [ip_u32(l["dhcp_start"]) & 0xFF, ip_u32(l["dhcp_end"]) & 0xFF], "inet": inet,
+            "inet_basis": basis, "listening": True, "error": "",
+            "announce": {"tx": up // 5, "tx_err": 0, "rx": n * (up // 5), "bad": 0, "self": 0, "rx_drop": 0, "cb_fail": 0},
+            **table,
+            "dhcp": {"filter": True, "layout_ok": True, "nodes": 1, "offers": 3 + up // 600, "passed": 9 + up // 120,
+                     "acks": 3 + up // 600, "naks": 0, "drop_sid": n and up // 300, "drop_slice": 0,
+                     "drop_other": 0, "purged": n and up // 900, "swept": 0, "foreign": ""},
+            "report": {"rx": up // 30 if MESH else 0, "rx_nr": n and up // 60, "net_tx": 0}}
+        return
+    # a point: inactive (applied_gw = the HaLow netif's DHCP gateway) until a gateway is selected
+    hg = next((u["gw"] for u in s.get("uplinks", []) if u["iface"] == "halow"), "0.0.0.0")
+    if sel:   # the selection is the HaLow netif's gateway and its DNS (meshgwApplyGwT, meshgwDns)
+        d2 = next((e["ip"] for e in sorted(gws, key=mesh_rank) if e is not sel and mesh_tier(e) >= 2), "0.0.0.0")
+        hg = sel["ip"]
+        for u in s.get("uplinks", []):
+            if u["iface"] == "halow":
+                u["gw"], u["dns1"], u["dns2"] = hg, hg, d2 if d2 != "0.0.0.0" else u["dns2"]
+        if s["wan"]["iface"] == "halow":
+            s["wan"].update(gw=hg, dns1=hg, dns2=d2 if d2 != "0.0.0.0" else s["wan"]["dns2"])
+            s["routing"]["dns_global"] = [s["wan"]["dns1"], s["wan"]["dns2"]]
+    s["halow"]["mesh"] = {
+        "role": "point", "multi": bool(sel), "select": str(h.get("mesh_select", "auto")), "listening": True,
+        "active": bool(sel), "error": "", "failback_s": h.get("mesh_failback_s", 60), "fail_s": h.get("fail_s", 40),
+        "selected": sel["ip"] if sel else None, "selected_id": sel["id"] if sel else 0,
+        "selected_name": sel["name"] if sel else "", "pinned": MG["pin"],
+        "applied_gw": "" if hg == "0.0.0.0" else hg, "lease_from": "192.168.150.1" if gws else "",
+        "failback_in_s": None, "switches": MG["switches"] if sel else 0, "last_switch": MG["last"] if sel else None,
+        "reasserts": 0, "gw_overwrites": 0, "addr_changes": 0, "dns_reasserts": 0, "dhcp_keys_erased": 1 if sel else 0,
+        "wd": {"reselects": 0, "preqs": 0}, "path": {"preqs": 1 if sel else 0, "last_why": "gateway switch" if sel else "", "repeer_armed": False, "repeer_fails": 0},
+        "renew": {"pending": False, "last_err": 0, "retried": 0, "gave_up": 0},
+        "announce": {"rx": n * (up // 5), "bad": 0, "self": 0, "rx_drop": 0, "cb_fail": 0},
+        "report": {"tx": up // 30 if sel else 0, "tx_nr": n and up // 60}, **table}
+
+
 def base_status(s, now=None):
     """halow.base (baseSelStatusJson) of a client that lists BASEs, and the HaLow block's link to it."""
     if not bases_on() or not s["halow"].get("started"):
@@ -985,15 +1297,162 @@ def mb_keys_assert():
     return len(paths)
 
 
+# Several gateways on one mesh (config.cpp): the halow keys, the pre-F3 and demote rules, the mesh rules and texts
+MESHGW_PORT = 5357
+MESH_KEYS = ("mesh_gw_id", "mesh_prio", "mesh_select", "mesh_failback_s")
+MESH_RANGES = (("mesh_gw_id", 0, 4), ("mesh_prio", 1, 9), ("mesh_failback_s", 0, 3600))
+
+
+def whole(v, lo, hi):
+    """getNum(): a JSON number that is whole and inside [lo, hi]."""
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and float(v).is_integer() and lo <= v <= hi
+
+
+def mesh_select_from(v):
+    """meshSelectFrom(): "auto", "off" or "1"-"4" (any case), or the number 1-4 -> the stored string, or None."""
+    if not isinstance(v, bool) and isinstance(v, (int, float)):
+        return str(int(v)) if float(v).is_integer() and 1 <= v <= 4 else None
+    if not isinstance(v, str):
+        return None
+    l = v.split("\0")[0].lower()
+    return l if l in ("auto", "off", "1", "2", "3", "4") else None
+
+
+def cjson_print(v):
+    """cJSON_PrintUnformatted() of a parsed value (numbers as cJSON prints them, raw UTF-8)."""
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        d = float(v)
+        if d != d or d in (float("inf"), float("-inf")):
+            return "null"
+        if d == int(d) and abs(d) <= 2147483647:
+            return str(int(d))
+        g = "%.15g" % d
+        return g if float(g) == d else "%.17g" % d
+    if isinstance(v, str):
+        return json.dumps(v.split("\0")[0], ensure_ascii=False)
+    if isinstance(v, list):
+        return "[" + ",".join(cjson_print(x) for x in v) + "]"
+    return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + cjson_print(x) for k, x in v.items()) + "}"
+
+
+def scpy_text(s, size):
+    """scpy(dst, size, s) as the error text shows it: at most size-1 UTF-8 bytes, a split character as U+FFFD."""
+    b = s.encode("utf-8")
+    if len(b) <= size - 1:
+        return s
+    out = b[:size - 1].decode("utf-8", errors="ignore")
+    return out + "\ufffd" if len(out.encode("utf-8")) < size - 1 else out
+
+
+def json_val_text(v):
+    """jsonValText(): a string's text, a number as %g, else the JSON text cut to 20 bytes."""
+    if isinstance(v, str):
+        return v.split("\0")[0]
+    if not isinstance(v, bool) and isinstance(v, (int, float)):
+        return "%g" % v
+    return scpy_text(cjson_print(v), 21)
+
+
+def pre_f3_doc(body):
+    """configPreF3Doc(): a whole exported document from firmware without F3."""
+    if not all(isinstance(body.get(k), dict) for k in ("sys", "wan", "wifi", "halow")):
+        return False
+    h = body["halow"]
+    return all(k in h for k in ("mode", "lan", "mesh_peers")) and not any(k in h for k in MESH_KEYS)
+
+
+def udp_forward(c, port):
+    """hasEnabledUdpForward()."""
+    return any(p.get("enabled", True) and p.get("proto") == "udp" and p.get("ext_port") == port
+               for p in c.get("port_forwards") or [])
+
+
+def parse_mesh(body, new):
+    """parseInto()'s mesh keys of the halow block, then (on the result) the pre-F3 and demote rules.
+    Returns the error text, or ""."""
+    post, h = body.get("halow"), new["halow"]
+    for k in MESH_KEYS:   # the merge copied the posted values: parse them from the running config's
+        h[k] = copy.deepcopy(CFG["halow"].get(k, h.get(k)))
+    post = post if isinstance(post, dict) else {}
+    for k, lo, hi in MESH_RANGES:
+        if k in post:
+            if not whole(post[k], lo, hi):
+                return f"{k} must be a whole number between {lo} and {hi}"
+            h[k] = int(post[k])
+    if "mesh_select" in post:
+        v = mesh_select_from(post["mesh_select"])
+        if v is None:
+            return (f"halow.mesh_select: unknown value '{json_val_text(post['mesh_select'])}' "
+                    "(auto, off or a gateway number 1-4)")
+        h["mesh_select"] = v
+    if pre_f3_doc(body):
+        h.update({"mesh_gw_id": 0, "mesh_prio": 5, "mesh_failback_s": 60, "mesh_select": "auto"})
+        if "fail_s" not in post:
+            h["fail_s"] = 40
+    if "mesh_select" not in post and h["mode"] == "mesh_point" and (
+            not new["sys"]["dns_proxy"] or udp_forward(new, MESHGW_PORT)):
+        h["mesh_select"] = "off"
+    return ""
+
+
+def ip_u32(s):
+    try:
+        a = [int(x) for x in str(s).split(".")]
+        return (a[0] << 24) | (a[1] << 16) | (a[2] << 8) | a[3] if len(a) == 4 else 0
+    except ValueError:
+        return 0
+
+
+def mesh_rules(c):
+    """validate()'s mesh block and the UDP 5357 reserved port. Returns the error text, or ""."""
+    h, s = c["halow"], c["sys"]
+    heltec = caps()["max_uplinks"] > 1   # configMeshGwMax()
+    numbered = heltec and h["mode"] == "mesh_gw" and h["mesh_gw_id"] >= 1
+    follows = heltec and h["mode"] == "mesh_point" and h["mesh_select"] != "off"
+    if numbered:
+        k, l = h["mesh_gw_id"], h["lan"]
+        lo, hi, pre = 100 + 25 * (k - 1), 124 + 25 * (k - 1), f"Mesh gateway {k}: "
+        if ip_u32(l["mask"]) != 0xFFFFFF00:
+            return pre + "the HaLow LAN must be a /24 (netmask 255.255.255.0)"
+        if ip_u32(l["ip"]) & 0xFF != k:
+            return pre + f"the router IP must end in .{k}"
+        if not l["dhcp"]:
+            return pre + "the HaLow DHCP server must be on"
+        if ip_u32(l["dhcp_start"]) & 0xFF < lo or ip_u32(l["dhcp_end"]) & 0xFF > hi:
+            return pre + f"the DHCP pool must lie inside .{lo}-.{hi}, this gateway's share of the mesh subnet"
+        if not l["nat"]:
+            return pre + "NAT must be on (mesh points reach the internet through this gateway)"
+        if not s["dns_proxy"]:
+            return ("Several mesh gateways need the DNS proxy (sys.dns_proxy): mesh points send their DNS queries to "
+                    "the gateway they use")
+    if follows and not s["dns_proxy"]:
+        return ("A mesh point that follows several gateways needs the DNS proxy (sys.dns_proxy), or set "
+                "halow.mesh_select to off")
+    if (numbered or follows) and udp_forward(c, MESHGW_PORT):
+        return (f"port forward: external port {MESHGW_PORT}/udp is used by the router itself (web UI, DNS, DHCP, "
+                "mDNS, client-list sharing or mesh gateway announcements)")
+    return ""
+
+
 def apply_config(body):
     """POST /api/config: the body merged onto the running config, the firmware's legacy-key
-    precedence (configParse), its uplink-count rules and the BASE list's rules. Returns the error
-    text, or "" when saved."""
+    precedence (configParse), its uplink-count rules, the BASE list's rules and the mesh gateway rules.
+    Returns the error text, or "" when saved."""
     new = copy.deepcopy(CFG)
     merge(new, body)
     err = parse_bases(body.get("halow"), new["halow"])   # parseInto reads halow before the legacy wan keys
     if err:
         return err
+    err = parse_mesh(body, new)
+    if err:
+        return err
+    hb = body.get("halow")
+    if isinstance(new.get("halow"), dict) and isinstance(hb, dict) and not isinstance(hb.get("ap_isolate", False), bool):
+        new["halow"]["ap_isolate"] = CFG["halow"]["ap_isolate"]   # getBool: only a JSON boolean changes it
     w, given = new["wan"], body.get("wan") if isinstance(body.get("wan"), dict) else {}
     w["order"] += [x for x in UL_ORDER if x not in w["order"]]
     ifs_given = given.get("ifs") if isinstance(given.get("ifs"), dict) else {}
@@ -1038,7 +1497,7 @@ def apply_config(body):
     if len(ul) > 1 and not new["sys"]["dns_proxy"]:
         return ("Several uplinks need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the "
                 "upstream DNS changes with the active uplink")
-    err = bases_rules(new)
+    err = bases_rules(new) or mesh_rules(new)
     if err:
         return err
     CFG.clear()
@@ -1104,17 +1563,27 @@ class H(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         if u.path == "/api/config":
+            was = copy.deepcopy(CFG)
             try:
                 err = apply_config(json.loads(body or b"{}"))
             except ValueError as e:
                 return self._json({"ok": False, "error": f"bad JSON: {e}"}, 400)
             if err:
                 return self._json({"ok": False, "error": err}, 400)
+            # only halow.ap_isolate changed: applied at once, no restart (configSaveJson)
+            if was["halow"]["ap_isolate"] != CFG["halow"]["ap_isolate"]:
+                was["halow"]["ap_isolate"] = CFG["halow"]["ap_isolate"]
+                if was == CFG:
+                    return self._json({"ok": True, "msg": "saved and applied", "reboot": False})
             MW["pin"] = ""   # a unit restarts to apply
+            MG.update(pin=0, sel=0, switches=0, last=None)
             mb_reset()
             self._json({"ok": True, "msg": "saved", "reboot": False})
         elif u.path == "/api/uplink/use":
             code, reply = use_uplink(q.get("iface", [""])[0])
+            self._json(reply, code)
+        elif u.path == "/api/mesh/use":
+            code, reply = mesh_use(q.get("gw", [""])[0])
             self._json(reply, code)
         elif u.path == "/api/halow/switch":
             code, reply = base_switch(q.get("to", [""])[0])
@@ -1138,6 +1607,7 @@ class H(http.server.BaseHTTPRequestHandler):
         else:
             if u.path == "/api/reboot":
                 MW["pin"] = ""
+                MG.update(pin=0, sel=0, switches=0, last=None)
                 mb_reset()
             self._json({"ok": True, "msg": "ok", "reboot": False})
 
@@ -1151,10 +1621,18 @@ if __name__ == "__main__":
     ap.add_argument("--multiwan", action="store_true", help="remote unit with a Wi-Fi backup uplink (rc32, heltec)")
     ap.add_argument("--no-eth", action="store_true", help="the Ethernet chip does not answer")
     ap.add_argument("--multibase", action="store_true", help="remote unit (HaLow client) with two BASEs (any board)")
+    ap.add_argument("--bignet", action="store_true", help="larger network in /api/clients (several routers, every link type)")
+    ap.add_argument("--mesh", choices=["gw", "point"], help="several gateways on one mesh: numbered gateway 1, or a mesh point")
+    ap.add_argument("--mesh-conflict", action="store_true", help="with --mesh: gateway 3 announces number 1")
     a = ap.parse_args()
     BOARD = a.board
     BACKEND = "morse" if BOARD == "xiao" else a.backend
-    MULTIWAN, NO_ETH, MULTIBASE = a.multiwan, a.no_eth, a.multibase
+    MULTIWAN, NO_ETH, MULTIBASE, BIGNET = a.multiwan, a.no_eth, a.multibase, a.bignet
+    MESH, MESH_CONFLICT = a.mesh, a.mesh_conflict
+    if MESH and (BACKEND != "heltec" or MULTIWAN or MULTIBASE):
+        ap.error("--mesh needs an rc32 with the heltec backend, without --multiwan / --multibase")
+    if MESH_CONFLICT and not MESH:
+        ap.error("--mesh-conflict needs --mesh")
     if MULTIWAN and BACKEND != "heltec":
         ap.error("--multiwan needs an rc32 with the heltec backend (the others run one uplink)")
     if BOARD == "xiao":
@@ -1170,6 +1648,19 @@ if __name__ == "__main__":
                             "lan": {**lan(105), "dhcp_end": "192.168.105.150"}})
         CFG["halow"]["mode"] = "sta"
         CFG["sys"]["dns_proxy"] = True
+        CFG["port_forwards"] = []
+    if MESH == "gw":   # Quick Setup "Mesh gateway", gateway 1 with Fill IP and pool
+        CFG["halow"].update({"mode": "mesh_gw", "mesh_gw_id": 1, "mesh_prio": 5})
+        CFG["halow"]["lan"].update({"ip": "192.168.150.1", "mask": "255.255.255.0", "dhcp": True,
+                                    "dhcp_start": "192.168.150.100", "dhcp_end": "192.168.150.124", "nat": True})
+        CFG["sys"]["dns_proxy"] = True
+        CFG["port_forwards"] = [{"enabled": True, "name": "camera", "proto": "tcp", "ext_port": 8554,
+                                 "ip": "192.168.150.20", "port": 554}]
+    elif MESH == "point":   # Quick Setup "Mesh point": HaLow mesh uplink, Ethernet LAN + Wi-Fi AP
+        CFG["sys"].update({"hostname": "halow-router-dd60", "dns_proxy": True})
+        CFG["eth"].update({"mode": "lan", "lan": lan(120)})
+        CFG["wifi"]["lan"] = {**lan(105), "dhcp_end": "192.168.105.150"}
+        CFG["halow"].update({"mode": "mesh_point", "mesh_select": "auto"})
         CFG["port_forwards"] = []
     if MULTIBASE:   # a HaLow client of House (ch 28) and Barn (ch 44), Ethernet as a LAN
         if BOARD == "rc32" and BACKEND == "heltec" and not MULTIWAN:

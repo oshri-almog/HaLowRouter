@@ -20,7 +20,7 @@ One interface in a client role is the **WAN (uplink)**. Every interface in an AP
 - **Status dashboard**: uplink state, HaLow link (RSSI, noise, channel, frequency, BSSID, Morse FW version), Ethernet link speed and duplex, heap, temperature, uptime
 - **Clients**: HaLow stations (RSSI, noise, AID, last seen), mesh peers (RSSI, RX bytes, TX ok/fail), 2.4 GHz stations, Ethernet devices, DHCP leases, each with the device's hostname and the router unit it is connected through. Units share their lists (UDP 5356), so every unit shows every device in the network.
 - **Quick Setup presets**: Base station, Remote/client, Wi-Fi uplink, Mesh gateway, Mesh point
-- **HaLow**: region (US/EU/AU/CA/GB/IN/JP/KR/NZ); a channel picker that reads the radio's regulatory DB; bandwidth 1/2/4/8 MHz; WPA3-SAE or open; max stations; beacon interval; DTIM; mesh peer whitelist; scan
+- **HaLow**: region (US/EU/AU/CA/GB/IN/JP/KR/NZ); a channel picker that reads the radio's regulatory DB; bandwidth 1/2/4/8 MHz; WPA3-SAE or open; max stations; beacon interval; DTIM; stations of the AP reach each other, or are isolated (see [HaLow AP: stations reaching each other](#halow-ap-stations-reaching-each-other)); mesh peer whitelist; scan; up to 4 gateways on one mesh (see [Mesh with several gateways](#mesh-with-several-gateways))
 - **Wi-Fi 2.4 GHz**: AP (SSID, WPA2 password, channel, hidden, max clients), client uplink with scan, TX power
 - **WAN**: DHCP client or static IP/gateway/DNS, uplink watchdog (reboots if the WAN stays down)
 - **Per-LAN**: router IP and netmask, DHCP server on/off, pool, lease time, NAT on/off
@@ -30,7 +30,7 @@ One interface in a client role is the **WAN (uplink)**. Every interface in an AP
 - **DNS proxy**: LAN clients use the router as their DNS server. It answers `router.lan` and `<hostname>.lan` itself, `<device>.lan` / `<unit>.lan` for the devices and routers reachable from this unit, and forwards everything else upstream. You can override the upstream servers.
 - **mDNS** (`http://<hostname>.local/`), **NTP** with a POSIX timezone
 - **Admin**: HTTP Basic auth, CSRF protection, optional remote admin from the WAN (off by default)
-- **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.170.1/24 by default) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). See [USB network adapter](#usb-network-adapter).
+- **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.N.1/24 by default, N = 170-249 and different per unit) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). See [USB network adapter](#usb-network-adapter).
 - **Maintenance**: firmware upgrade from the web page (OTA, A/B partitions), config backup/restore as JSON, reboot, factory reset, ping, system log
 
 ## Typical setup: two units as a long-range Ethernet link
@@ -55,6 +55,128 @@ Keep NAT on for the remote's LAN. The firmware has no static routes, so the base
 back to a subnet behind the remote. Turning NAT off is only useful for a LAN that hangs directly off a
 unit whose upstream router has a route back to it.
 
+## HaLow AP: stations reaching each other
+
+The stations of one HaLow AP (a BASE) reach each other by default, as on a normal Wi-Fi AP: a remote
+can ping, browse or port-forward to another remote's HaLow address, and the devices on a remote's LAN
+can too, through that remote's NAT. The radio stack does not do this itself: it hands every frame a
+station sends to the AP's IP stack, and lwIP neither sends a packet back out of the interface it came
+in on nor answers ARP for other hosts. So the AP firmware (Heltec backend) relays at layer 2
+(`HaLowRouter/halow_relay.*`, in the `tcpip_input` wrap):
+
+- a frame from an authorized station to another authorized station goes straight back into the BSS
+  (sent from the tcpip thread; the source stays the sending station);
+- a broadcast or multicast frame from a station (an ARP request, say) is copied back into the BSS, and
+  the AP still handles the original itself.
+
+Never relayed: EAPOL, bridge link-local groups (`01:80:C2:00:00:0X`), DHCP to the server port 67 (the
+AP is the only DHCP server), IPv6 duplicate-address checks (neighbour solicitations from `::`), and
+frames from a sender that is not an authorized station. A relayed group frame also comes back to the
+station that sent it. The radio stack drops a group frame with the station's own address as the source;
+the duplicate-address checks are held back in case it does not (a station would take its own check
+coming back as another host claiming its address). A station's own gratuitous ARP coming back is
+harmless. At most 16 relayed frames wait for the tcpip thread at a time; more are dropped and counted.
+
+**HaLow → Isolate stations** (`halow.ap_isolate`, off by default) turns the relay off: stations then
+reach only the AP and its uplink, as in earlier firmware. It applies at once, without a restart (a save that
+changes only this setting does not reboot). With isolation off, each station's HaLow address, its port
+forwards and its web UI (when `sys.remote_admin` is on) are reachable from every other station of the
+BASE and from the devices on their LANs. Turn isolation on if the remotes belong to parties that must
+not reach each other.
+
+The relay connects the stations of the same BASE only. With several BASEs (a remote that lists BASEs
+and fails over between them) each BASE is a network of its own, even though they all use the same
+subnet: a remote on one BASE cannot reach a remote on another.
+
+It runs only in HaLow AP mode (in mesh modes the radio stack forwards itself) and only on the Heltec
+backend: the Morse backend has no AP, and `build.ps1` checks that its builds do not link the relay.
+`/api/status` shows it as `halow.relay` on an AP: `on`, `isolate`, `stas` (authorized stations it
+knows), `ucast` / `bcast` (frames relayed), `tx_err` (dropped in the send step: interface down or the
+radio refused), `drop_post` (tcpip queue full), `drop_nomem` (no memory for a group copy),
+`drop_busy` (16 already waiting), `drop_off` (queued, then dropped because isolation was
+switched on or the interface went away meanwhile), `unknown_da` (unicast to neither the AP nor a known station) and
+`skipped` (frames of the never-relayed kinds above). The serial console's `ping <host> [count]`
+pings from the unit, as the web UI's ping does.
+
+## Mesh with several gateways
+
+Up to 4 units can be gateways of one 802.11s HaLow mesh (Heltec backend, RC32 only). Each gateway
+has its own uplink; the mesh points use the best gateway that has internet and move to another one
+when it fails.
+
+```
+ Internet ──eth── [gateway 1  .1  pool .100-.124] )))                ((( [mesh point] ──eth── LAN
+                                                      HaLow mesh
+ Internet ──eth── [gateway 2  .2  pool .125-.149] )))  192.168.150.0/24  ((( [mesh point] ──eth── LAN
+```
+
+**Setup**
+
+1. Every gateway and point uses the same mesh ID, password, region and channel.
+2. On each gateway: **Wi-Fi HaLow → Mode** *Mesh gateway*, **Gateway number** 1-4 (each gateway its
+   own number), then **Fill IP and pool** and **Save & Apply**. Gateway k gets router IP `.k` and the
+   DHCP pool `.100+25(k-1)` to `.124+25(k-1)` of the shared /24, with DHCP, NAT and the DNS proxy on.
+   **Priority** (1-9, default 5) ranks gateways that have internet: points prefer the lower number,
+   then the lower gateway number. The rules are checked when you save: a numbered gateway needs a
+   /24, the router IP `.k`, its DHCP server on with its pool inside its share, NAT and the DNS proxy.
+3. Each gateway announces itself on the mesh every 5 s (UDP 5357 broadcast; 3 times 1 s apart after a
+   change), with its number, address, pool and whether it has internet (its uplink's internet probe,
+   which runs even with one uplink: `wan.probe_only` in `/api/status`). Its DHCP server answers only
+   the points that lease from it, so the gateways never hand out conflicting leases.
+
+**Points** choose by themselves (**Gateway choice** *Automatic*, the default):
+
+- A point leases its address from any gateway, then uses the best gateway it hears as its router
+  and DNS server: one with internet first, then the preferred gateway (**Gateway choice** 1-4), then
+  priority, then the number. It changes only the route and DNS: its address stays.
+- It leaves a gateway that loses internet for one that has it, and one it has not heard for **Leave a silent
+  gateway after** (`halow.fail_s`, 40 s). It moves back to a better gateway once that one has had
+  internet for **Failback after** (`halow.mesh_failback_s`, 60 s; 0 = stay). Every move breaks open
+  connections once.
+- **Gateway choice** *Off* uses the gateway the DHCP lease names, as before. A point that follows
+  the gateways needs the DNS proxy (saving another choice with the proxy off is refused); after an
+  upgrade, a point whose DNS proxy is off starts with *Off*, so nothing changes for it.
+- While no gateway announces itself (a classic single gateway, or older firmware), a point behaves
+  as before. After 300 s without a usable gateway it returns to its DHCP gateway.
+- The overview lists the gateways a unit hears, with their internet state, and on a point a
+  **Use** button (until **Auto** or a restart; `POST /api/mesh/use?gw=<1-4|auto>`). A banner shows
+  conflicts: two gateways with one number, an address that does not match its number, a gateway
+  outside the mesh's /24, overlapping pools, or a DHCP server that does not announce itself.
+  `halow.mesh` in `/api/status` has the details.
+
+**Reserved port:** UDP 5357 (the announcements) cannot be port-forwarded on a numbered gateway or a
+following point.
+
+**Port forwards and static addresses:** a point's address comes from DHCP and can change when it
+leases from another gateway, so a mesh device that is a port-forward target needs a static address in
+.5-.99 (or .200-.254). .1-.4 are the gateways and .100-.199 their pools.
+
+**Limits**
+
+- At most 4 gateways, /24 only. Every gateway must run this firmware with a number.
+- About 16 live leases per gateway (the ESP-IDF DHCP server's limit); the client list holds 8 points
+  per gateway.
+- Multi-hop broadcast forwarding is not verified. No root/gate announcements, and a gateway does not
+  fall back to another gateway over the mesh when its own uplink fails (the points move instead).
+
+**Restoring a 1.2 backup** (a whole exported config without these keys): it comes back as gateway 0
+(the only gateway) or, on a point, as automatic choice (*Off* if its DNS proxy is off), wherever 1.2
+accepted it.
+
+**Downgrade:** 1.2 ignores the keys. A numbered gateway keeps its `.k` address and its pool share but
+loses the DHCP filter, so two downgraded gateways answer each other's points with NAKs. Set the
+gateway numbers back to 0 (and one pool) before installing older firmware.
+
+**Serial console** (test and diagnosis): `mesh` prints `halow.mesh` with the mesh forwarding counters;
+`mesh use <1-4|auto>` and `mesh set failback <0-3600|cfg>` (a point, until a restart);
+`mesh fault <mode> [args] [secs]` (test faults at the selection and announcement level: `inet`,
+`silent`, `id`, `ip`, `slice`, `ignore`, `unreach`, `none`); `mesh leases`, `mesh inject ...`
+(a gateway: DHCP test messages from test MACs `02:48:4C:52:...`, 32 per minute); `mesh poke gw <ip>`
+and `mesh renew` (a point). `ping <host> [n]` pings from the unit.
+
+**Morse backend / XIAO:** no mesh, so none of this. The keys are accepted and kept, and
+`sys.caps.mesh_gw_max` is 0.
+
 ## Default configuration (first boot / after factory reset)
 
 | | |
@@ -63,6 +185,7 @@ unit whose upstream router has a route back to it.
 | Wi-Fi 2.4 GHz AP | SSID `HaLowRouter-XXXX`, password `halowsetup`, 192.168.4.1/24, DHCP |
 | Ethernet | WAN, DHCP client |
 | HaLow | AP, region **US**, SSID `HaLowRouter`, password `halowrouter`, ch 28 / 8 MHz, 192.168.150.1/24, DHCP |
+| USB network | off; when turned on, a LAN on this unit's own subnet 192.168.N.0/24 (see [USB network adapter](#usb-network-adapter)) |
 | Web UI | http://192.168.4.1 from the Wi-Fi AP, http://halow-router-xxxx.local, or the Ethernet WAN IP if remote admin is on |
 
 **Set the HaLow region for your country before you use it.** The sub-GHz bands differ by country
@@ -102,7 +225,10 @@ The output is `firmware\build\HaLowRouter.ino.bin`. Upload this file under **Bac
 Firmware upgrade** for later updates. `firmware\build\HaLowRouter-merged.bin` is a full image for a
 blank board (write it at `0x0`). Prebuilt files are on the
 [releases page](https://github.com/oshri-almog/HaLowRouter/releases), and the
-[web flasher](https://oshri-almog.github.io/HaLowRouter/) installs the RC32 image from the browser.
+[web flasher](https://oshri-almog.github.io/HaLowRouter/) installs the RC32 and XIAO images from the
+browser, optionally with settings filled in beforehand (written as the NVS partition at `0x9000`;
+`docs/flasher/flasher.js`, tested by `node tools/flasher_test.js`). For a release, copy the builds into
+it with `python tools/stage_flasher.py` (after the `-Clean` builds of each variant).
 
 Other builds (each in its own folder under `firmware\build`, the default build is unchanged):
 `.\build.ps1 -Board xiao` for the Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (see
@@ -142,6 +268,8 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/logbuf.*` | 8 KB ring-buffer log shown in the UI |
 | `HaLowRouter/halow_if.h`, `board.h` | selects the HaLow backend (Heltec `HaLow` or Morse `HalowM`) and the board (RC32 / XIAO); first include of every file that touches lwIP |
 | `HaLowRouter/halow_morse.*` | Morse backend: HaLow station on the Morse Micro driver libraries (`mmwlan`/`mmipal`), its own task, crash-loop guard, scan |
+| `HaLowRouter/meshgw.*` | several gateways on one HaLow mesh (Heltec backend): announcements, gateway table and conflicts, the gateways' DHCP filter, a point's gateway choice, `mesh` console commands, `/api/mesh/use` |
+| `HaLowRouter/halow_relay.*` | HaLow AP (Heltec backend): relays frames between its stations, unless `halow.ap_isolate` |
 | `HaLowRouter/imgtag.*` | OTA board tag (`HLRBOARD=...;HLRHALOW=...;`) and the upload check |
 | `HaLowRouter/usbnet.*` | USB network adapter: PHY switch, TinyUSB task, descriptors, NCM ↔ esp_netif glue, USB console |
 | `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
@@ -151,6 +279,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `tools/mock_server.py` | fake API for UI development |
 | `tools/build_demo.py` | builds the GitHub Pages UI demo (`docs/demo/index.html`) from `web/index.html`; the simulated router is in `docs/demo/*.js`. Run it after every UI change |
 | `tools/screenshots.py` | regenerates `docs/screenshots/` from the mock server (needs `pip install playwright` and Edge or Chrome) |
+| `tools/ui_smoke.py` | Playwright smoke test of the mesh gateway UI against the mock server's `--mesh` worlds (same requirements as screenshots.py) |
 | `tools/console.py` | sends one serial-console command and prints the reply |
 
 ## Stable DHCP addresses
@@ -255,7 +384,8 @@ Without the W5500 wraps the log says the W5100 driver is missing; without the `m
 `netif_set_default` / `dns_setserver` wraps (uplink arbitration, `HaLowRouter/uplink_wrap.h`), the link
 fails with undefined `__real_...` references. Without `tcpip_input` (the uplink engine's test-fault
 filter, `HaLowRouter/uplinks.cpp`) the link still succeeds, but a `uplink fault <if> gw|inet` then
-only fails the health checks and lets the data through. That line is for the default build (RC32,
+only fails the health checks and lets the data through, and the HaLow AP no longer relays between its
+stations (`HaLowRouter/halow_relay.h`). That line is for the default build (RC32,
 Heltec HaLow library); a Morse-backend build (`-DHLR_HALOW_MORSE=1`, which `build.ps1 -HalowBackend morse`
 and `-Board xiao` set) has no uplink engine and must leave `-Wl,--wrap=tcpip_input` out.
 
@@ -286,6 +416,27 @@ The Wi-Fi driver gets 16 transmit buffers instead of the Arduino library's 32 (`
 `usb.mode = "lan"` (default `off`, applied at boot) turns the ESP32-S3's USB-C port into a composite
 USB device: **CDC-NCM** (network) and **CDC-ACM** (console). The router treats it as one more LAN
 (`usb` in status, leases and the client list).
+
+- **Address:** each unit has its own default USB subnet, 192.168.N.0/24 with the router at 192.168.N.1
+  and DHCP from .100 to .199. N = 170 + (FNV-1a 32-bit hash of the 6 factory MAC bytes) % 80, so
+  170-249, clear of the other default LANs (Wi-Fi AP 4, Ethernet 110, HaLow 150), except that 178 (the
+  factory LAN of Fritz!Box routers, a likely uplink subnet) becomes 179; the same after every factory
+  reset. So the USB hosts of different units do not all get 192.168.170.100 (one address listed on
+  several units in the shared client list), and a host plugged into two units most likely sees two
+  different networks: two units share N with a chance of about 1 in 80. If they do, set one unit's
+  USB LAN by hand on **Network → USB network**. A saved config keeps its `usb.lan` (firmware before this change used
+  192.168.170.0/24 on every unit): **Network → USB network** shows the unit's own subnet and offers
+  *Use this unit's own subnet*, which fills in the fields for you to save. Only factory defaults, a
+  config without `usb.lan`, and a boot-time repair that resets the LAN addressing use the per-unit
+  subnet by themselves.
+- **Finding the address:** `/api/status` and the serial `status` command report `usb.lan_default` (the
+  unit's own 192.168.N.1, whatever the mode) and, with USB networking on, `usb.ip` (the address in
+  use). The boot log has the line `usb: LAN 192.168.N.1/255.255.255.0, ...` (serial `log`, or **System
+  Log**). On the USB host it is the DHCP server and, with *Offer default gateway* on, the default
+  gateway of the new network adapter (`ipconfig` on Windows, `ip route` on Linux). With the DNS proxy
+  on (the default) the unit hands itself out as the DNS server, so `http://router.lan` (or
+  `http://<hostname>.lan`) opens the web UI as long as the host asks that DNS server; a host with
+  another network connection may ask that connection's DNS server first.
 
 - **Stack:** TinyUSB master @ `9adcc9304f92321432676690a86f895f832700e4` (newer than 0.21.0: NCM `wNdbIn/OutDivisor` = 4,
   required by current Windows 11, and the NCM link-state fixes), vendored and pruned in
@@ -380,12 +531,15 @@ The same backend builds for the RC32 with `.\build.ps1 -HalowBackend morse`
 | HaLow region | US, CA or AU only (the module's board configuration file is for 902-928 MHz) |
 | 2.4 GHz Wi-Fi | always off (the radio is never initialised; `wifi.radio_init` is `false`) |
 | Ethernet | not available |
-| USB network | on by default (`usb.mode = "lan"`, 192.168.170.1/24) |
+| USB network | on by default (`usb.mode = "lan"`, the unit's own 192.168.N.1/24, N = 170-249) |
 
 **Defaults (first boot / factory reset):** HaLow client to SSID `HaLowRouter`, password
 `halowrouter`, region US (the RC32 *Base station* defaults), DHCP on the HaLow uplink, USB network on,
-hostname `halow-xiao-XXXX`. Connect the XIAO to a PC, open http://192.168.170.1/ (login `admin` /
-`admin`), set the region and the HaLow network, and apply. *Quick Setup* offers a *USB HaLow adapter*
+hostname `halow-xiao-XXXX`. Connect the XIAO to a PC and open http://192.168.N.1/ (login `admin` /
+`admin`): N is the XIAO's own (170-249, see [USB network adapter](#usb-network-adapter)); the address
+is the PC's gateway / DHCP server on the new adapter, and http://router.lan works when the PC uses the
+XIAO's DNS. Set the region and the HaLow network, and apply. *Quick Setup* offers a *USB HaLow
+adapter*
 preset.
 
 **Board files** are in `boards/xiao/` (variant header, partition table, and the module's Morse Micro
@@ -417,7 +571,7 @@ is allowed.
   (`build\xiao-elecrow\`, board tag `xiaoe`); see [boards/xiao-elecrow](boards/xiao-elecrow/README.md).
 - The first flash is done with esptool over the XIAO's USB-Serial/JTAG port: write the release's
   `HaLowRouter-xiao-vX.Y.Z-merged.bin` (or the build's `build\xiao\HaLowRouter-xiao-merged.bin`) at
-  `0x0`. The web flasher installs the RC32 image only.
+  `0x0`, or use the web flasher (from v1.3.0).
   `.\build.ps1 -Board xiao -XiaoStaging` builds an image that starts with the USB network off and
   remote admin on (console on USB-Serial/JTAG), for bringing up a new unit before switching
   `usb.mode` to `lan`.
@@ -437,6 +591,8 @@ is allowed.
   speed (1-2 MHz channels reach farther). The W5500 SPI link and lwIP NAPT on the ESP32-S3 add
   further limits.
 - **Applying settings reboots the unit** (about 15 s). The HaLow stack cannot be reconfigured live.
+  The one exception is *Isolate stations* (`halow.ap_isolate`): a save that changes only it applies
+  at once.
 - **DHCP**: no static reservations. A device gets the same address again after the unit restarts
   (the last address of up to 64 devices is kept in flash; see *Stable DHCP addresses*), but that
   address is not reserved forever: a device that stays away longer than its lease time can lose it

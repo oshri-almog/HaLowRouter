@@ -228,8 +228,8 @@ void dhcpKeepBefore(void *arg, struct udp_pcb *pcb, const uint8_t mac[6], int ty
   ip4_addr_t a;
   if (type == 4) {
     // the device found its address in use (option 50): do not offer it again for a while,
-    // and forget it if it is the one remembered for this device
-    if (!reqIp) return;
+    // and forget it if it is the one remembered for this device (a test MAC changes nothing)
+    if (!reqIp || dhcpKeepTestMac(mac)) return;
     Declined *slot = &s_declined[0];
     for (Declined &x : s_declined)
       if (x.atMs < slot->atMs || !x.ip) slot = &x;
@@ -274,7 +274,7 @@ void dhcpKeepBefore(void *arg, struct udp_pcb *pcb, const uint8_t mac[6], int ty
 }
 
 void dhcpKeepAfter(void *arg, struct udp_pcb *pcb, const uint8_t mac[6], int type) {
-  if (type != 3) return;   // REQUEST: still listed = ACKed (a NAK removes the entry)
+  if (type != 3 || dhcpKeepTestMac(mac)) return;   // REQUEST: still listed = ACKed (a NAK removes the entry)
   int lan;
   DhcpsMirror *d = server(arg, pcb, &lan);
   if (!d) return;
@@ -303,6 +303,67 @@ void dhcpKeepAfter(void *arg, struct udp_pcb *pcb, const uint8_t mac[6], int typ
     s_touched = true;
   }
   e.seq = ++s_t.seq;
+  portEXIT_CRITICAL(&s_mux);
+}
+
+// --- several gateways on one mesh (meshgw.cpp), tcpip thread ---------------------
+
+bool dhcpKeepTestMac(const uint8_t mac[6]) {
+  return mac[0] == 0x02 && mac[1] == 0x48 && mac[2] == 0x4C && mac[3] == 0x52;
+}
+
+int dhcpKeepServerLan(void *arg, struct udp_pcb *pcb) {
+  int lan;
+  return server(arg, pcb, &lan) ? lan : -1;
+}
+
+int dhcpKeepNode(void *arg, struct udp_pcb *pcb, const uint8_t mac[6], uint32_t *ip) {
+  DhcpsMirror *d = server(arg, pcb, nullptr);
+  if (!d) return -1;
+  for (KeepListNode *n = d->plist; n; n = n->pnext)
+    if (!memcmp(poolOf(n)->mac, mac, 6)) {
+      if (ip) *ip = poolOf(n)->ip.addr;
+      return 1;
+    }
+  return 0;
+}
+
+// Unlinks the node the way dhcpserver.c's node_remove_from_list() does and frees both parts
+// as the server frees them (MEM_LIBC_MALLOC: mem_free is free).
+bool dhcpKeepPurge(void *arg, struct udp_pcb *pcb, const uint8_t mac[6]) {
+  DhcpsMirror *d = server(arg, pcb, nullptr);
+  if (!d) return false;
+  for (KeepListNode **pp = &d->plist; *pp; pp = &(*pp)->pnext) {
+    KeepListNode *n = *pp;
+    if (memcmp(poolOf(n)->mac, mac, 6)) continue;
+    *pp = n->pnext;
+    free(n->pnode);
+    free(n);
+    return true;
+  }
+  return false;
+}
+
+int dhcpKeepNodes(void *arg, struct udp_pcb *pcb) {
+  DhcpsMirror *d = server(arg, pcb, nullptr);
+  return d ? poolCount(d) : -1;
+}
+
+int dhcpKeepEachNode(void *arg, struct udp_pcb *pcb, void (*fn)(const uint8_t *mac, uint32_t ip, void *ctx), void *ctx) {
+  DhcpsMirror *d = server(arg, pcb, nullptr);
+  if (!d) return -1;
+  int c = 0;
+  for (KeepListNode *n = d->plist; n; n = n->pnext, c++) fn(poolOf(n)->mac, poolOf(n)->ip.addr, ctx);
+  return c;
+}
+
+void dhcpKeepForgetMacT(int lan, const uint8_t mac[6]) {
+  portENTER_CRITICAL(&s_mux);
+  int i = findEntry(lan, mac);
+  if (i >= 0) {
+    s_t.e[i].used = 0;
+    s_dirty = true;
+  }
   portEXIT_CRITICAL(&s_mux);
 }
 

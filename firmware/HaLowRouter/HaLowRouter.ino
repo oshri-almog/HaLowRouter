@@ -32,6 +32,7 @@
 #include "basesel.h"
 #include "dhcpkeep.h"
 #include "webui.h"
+#include "meshgw.h"
 #include "usbnet.h"
 #include "imgtag.h"
 
@@ -79,7 +80,7 @@ static void timeAndMdnsLoop() {
 // Serial console (115200): recovery and provisioning without the web UI. It is the
 // USB-Serial/JTAG port, or the new USB serial port while USB networking is on.
 //   help | status | clients | config | config set {json} | config check {json} | log | log clear | uplink ... |
-//   halow base ... | halowtest selcrash [sw] | reboot | dfu | factory
+//   halow base ... | mesh ... | ping <host> [n] | halowtest selcrash [sw] | reboot | dfu | factory
 static void serialConsole() {
   static String line;
   Stream &con = consoleStream();
@@ -96,7 +97,8 @@ static void serialConsole() {
     if (cmd.isEmpty()) continue;
     if (cmd == "help") {
       con.println("commands: status | clients | config | config set {json} | config check {json} | log | log clear | "
-                  "uplink | halow base [switch|fault|clear|scan] | halowtest selcrash [sw] | reboot | dfu | factory");
+                  "uplink | halow base [switch|fault|clear|scan] | mesh [use|set|fault|leases|inject|poke|renew] ... | "
+                  "ping <host> [n] | halowtest selcrash [sw] | reboot | dfu | factory");
       if (usbnetActive())
         con.println("USB networking is on. To flash: `dfu` (or open this port at 1200 baud, or upload with "
                     "UploadMode=cdc) reboots once with USB networking paused; then flash on the USB-Serial/JTAG port.");
@@ -108,7 +110,12 @@ static void serialConsole() {
       con.println(configToJson(false));
     } else if (cmd.startsWith("config set ")) {
       String err;
-      if (configSaveJson(cmd.c_str() + 11, err)) {
+      bool live = false;
+      if (configSaveJson(cmd.c_str() + 11, err, &live)) {
+        if (live) {   // only halow.ap_isolate changed: applied without a restart
+          con.println("OK saved, applied");
+          continue;
+        }
         con.println("OK saved, rebooting");
         con.flush();   // a native-USB console (TinyUSB CDC) loses an unsent reply at the restart
         netRestart(RST_CONFIG);
@@ -155,6 +162,20 @@ static void serialConsole() {
     } else if (cmd == "uplink" || cmd.startsWith("uplink ")) {   // several uplinks: status, use, test faults
       con.println(uplinksCommand(cmd.c_str() + 6));
 #endif
+    } else if (cmd == "mesh" || cmd.startsWith("mesh ")) {   // several gateways on one mesh (Morse: refused)
+      con.println(meshgwConsole(cmd.substring(4)));
+    } else if (cmd.startsWith("ping ")) {   // ping <host> [1-10]: blocks the console like /api/ping
+      String a = cmd.substring(5);
+      a.trim();
+      int sp = a.indexOf(' ');
+      String host = sp < 0 ? a : a.substring(0, sp), n = sp < 0 ? String("") : a.substring(sp + 1);
+      n.trim();
+      long c = n.isEmpty() ? 4 : n.toInt();
+      String json, err;
+      if (host.isEmpty() || n.indexOf(' ') >= 0) con.println("ERR usage: ping <host> [1-10]");
+      else if (c < 1 || c > 10 || String(c) != (n.isEmpty() ? String("4") : n)) con.println("ERR n must be 1-10");
+      else if (pingRun(host.c_str(), (int)c, json, err)) con.println("OK " + json);
+      else con.println("ERR " + err);
     } else if (cmd == "halow base" || cmd.startsWith("halow base ")) {   // the BASE selector (all builds)
       con.println(baseSelCommand(cmd.c_str() + 10));
     } else if (cmd == "halowtest selcrash" || cmd == "halowtest selcrash sw") {   // tests the selector's crash guard

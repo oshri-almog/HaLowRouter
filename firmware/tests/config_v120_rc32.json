@@ -1,0 +1,107 @@
+{
+  "sys": {
+    "hostname": "halow-router-ddc4",
+    "admin_user": "admin",
+    "admin_pass": "admin",
+    "ntp": "pool.ntp.org",
+    "tz": "UTC0",
+    "remote_admin": false,
+    "dns_proxy": true,
+    "dns1": "0.0.0.0",
+    "dns2": "0.0.0.0",
+    "wan_watchdog_min": 0,
+    "mdns": true,
+    "share_clients": true
+  },
+  "wan": {
+    "dhcp": true,
+    "ip": "192.168.1.2",
+    "mask": "255.255.255.0",
+    "gw": "192.168.1.1",
+    "dns1": "1.1.1.1",
+    "dns2": "8.8.8.8"
+  },
+  "eth": {
+    "mode": "wan",
+    "chip": "auto",
+    "lan": {
+      "ip": "192.168.110.1",
+      "mask": "255.255.255.0",
+      "dhcp": true,
+      "dhcp_start": "192.168.110.100",
+      "dhcp_end": "192.168.110.199",
+      "lease_min": 120,
+      "nat": true
+    },
+    "pins": {
+      "cs": 42,
+      "sck": 41,
+      "mosi": 40,
+      "miso": 38,
+      "rst": 39,
+      "int": 4
+    },
+    "spi_mhz": 20
+  },
+  "wifi": {
+    "mode": "ap",
+    "ap_ssid": "HaLowRouter-DDC4",
+    "ap_pass": "halowsetup",
+    "ap_channel": 6,
+    "ap_hidden": false,
+    "ap_max_clients": 8,
+    "lan": {
+      "ip": "192.168.4.1",
+      "mask": "255.255.255.0",
+      "dhcp": true,
+      "dhcp_start": "192.168.4.100",
+      "dhcp_end": "192.168.4.199",
+      "lease_min": 120,
+      "nat": true
+    },
+    "sta_ssid": "",
+    "sta_pass": "",
+    "tx_power_qdbm": 0
+  },
+  "halow": {
+    "mode": "ap",
+    "region": "US",
+    "ssid": "HaLowRouter",
+    "pass": "halowrouter",
+    "channel": 28,
+    "bw": 8,
+    "max_stas": 8,
+    "tx_power_dbm": 0,
+    "beacon_tu": 0,
+    "dtim": 0,
+    "lan": {
+      "ip": "192.168.150.1",
+      "mask": "255.255.255.0",
+      "dhcp": true,
+      "dhcp_start": "192.168.150.100",
+      "dhcp_end": "192.168.150.199",
+      "lease_min": 120,
+      "nat": true
+    },
+    "mesh_peers": [
+      "",
+      "",
+      "",
+      ""
+    ]
+  },
+  "usb": {
+    "mode": "off",
+    "offer_gateway": true,
+    "lan": {
+      "ip": "192.168.170.1",
+      "mask": "255.255.255.0",
+      "dhcp": true,
+      "dhcp_start": "192.168.170.100",
+      "dhcp_end": "192.168.170.199",
+      "lease_min": 120,
+      "nat": true
+    }
+  },
+  "port_forwards": []
+}

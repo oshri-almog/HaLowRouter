@@ -1,0 +1,30 @@
+{
+  "variants": [
+    {
+      "id": "rc32",
+      "name": "Heltec RC32 (HT-RC3268)",
+      "detail": "ESP32-S3R8 + MM6108. Wi-Fi HaLow access point, client or mesh; 2.4 GHz Wi-Fi; optional W5500 / W5100 Ethernet hat.",
+      "board": "rc32",
+      "backend": "heltec",
+      "manifest": "manifest.json"
+    },
+    {
+      "id": "xiao",
+      "name": "Seeed XIAO ESP32S3 + Seeed Wi-Fi HaLow Module",
+      "detail": "USB Wi-Fi HaLow adapter (Quectel FGH100M-H): HaLow client and a USB network. No 2.4 GHz Wi-Fi or Ethernet; regions US, CA and AU.",
+      "board": "xiao",
+      "backend": "morse",
+      "manifest": "xiao/manifest.json",
+      "license": "LICENSE-MorseMicroBDL.txt"
+    },
+    {
+      "id": "xiao-elecrow",
+      "name": "Seeed XIAO ESP32S3 + Elecrow Wi-Fi HaLow Module",
+      "detail": "The same USB adapter with Elecrow's \"Wireless Module for Wi-Fi HaLow V1.0\" (its own pin map). Regions US, CA and AU.",
+      "board": "xiao",
+      "backend": "morse",
+      "manifest": "xiao-elecrow/manifest.json",
+      "license": "LICENSE-MorseMicroBDL.txt"
+    }
+  ]
+}

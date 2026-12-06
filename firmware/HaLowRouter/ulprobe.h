@@ -4,7 +4,7 @@
 // address. Each round's replies are published as a snapshot that the loop task reads.
 //
 // Users:
-//  - the uplink engine (uplinks.cpp, Heltec, multi mode): the present uplinks;
+//  - the uplink engine (uplinks.cpp, Heltec, multi or probe-only mode): the present uplinks;
 //  - the BASE selector (HaLow station with halow.bases): HaLow.
 // A unit with neither allocates nothing (a pointer), uses no raw PCB and posts no tick.
 //

@@ -13,7 +13,8 @@ Topology:
   With more than one adb device, set ANDROID_SERIAL to the phone joined to BASE's AP.
 
   python tests/hil.py [group ...]
-  groups: api validate validate_morse net dns clients fwd halow wifi sys ota stress usb multiwan multibase
+  groups: api validate validate_morse net dns clients fwd e2e halow wifi sys ota stress usb multiwan multibase meshgw
+          relay (run only when named)
 
 Bench settings (environment):
   ANDROID_SERIAL    the phone, when more than one adb device is connected
@@ -37,8 +38,16 @@ caps.max_uplinks > 1 and an `uplink` console command):
 
 USB network adapter (group "usb", skipped unless HIL_USB=1): the unit under test has
 usb.mode=lan and its USB-C port is plugged into the machine running this script.
-  HIL_USB_IP   router address on the USB LAN (default 192.168.170.1)
-  HIL_USB_COM  optional: the composite device's CDC-ACM serial port (console checks)
+  HIL_USB_IP   router address on the USB LAN (default: read from the unit's console when its port
+               is known, HIL_USB_COM here, HIL_XIAO_COM for the XIAO; each unit has its own
+               192.168.N.1 by default; else 192.168.170.1)
+  HIL_USB_COM  the composite device's CDC-ACM serial port: console checks, and how the group finds
+               the USB LAN address; without it (or HIL_USB_IP) a factory-default unit is not found
+
+Station relay (group "relay", run only when named; serial only, no phone): REMOTE pings another
+HaLow station of BASE over its console, with BASE's halow.ap_isolate off (answered) and on (not
+answered), then turns isolation off again. Needs a second station associated with BASE (a XIAO).
+  HIL_RELAY_PEER    that station's HaLow IP (default: from BASE's status, a XIAO first)
 
 Several BASEs for one HaLow client (group "multibase", the F1 BASE selector). Phoneless: a run of
 only this group never calls adb or starts a phone relay. Units are driven over their consoles, plus
@@ -67,7 +76,29 @@ firmware has the selector.
   HIL_ETH_SRC       with HIL_ETH=w5100: the PC's address on REMOTE's W5100 LAN (default: found from
                     the local 169.254 addresses)
   Passwords read from consoles stay in memory; record() scrubs them from all output.
+
+Several gateways on one 802.11s mesh (group "meshgw", F3; run by name only, it reconfigures BASE and REMOTE):
+  tier A: BASE a classic mesh gateway with REMOTE a mesh point (A0, A0b), then BASE numbered gateway 1
+  (pool share .100-.124, the DHCP filter on) with REMOTE following it: announcements (A1, A2), the
+  selection with its gateway, DNS, web route, pin, kept gateway and undo of foreign writes (A3-A6b),
+  the gateway watchdog ladder (A10: a PREQ instead of a restart) and a BASE reboot that keeps
+  REMOTE's address (A11; A10b, the restart after the PREQ, A11b, a REMOTE reboot, and A14, the 300 s
+  release, only with HIL_MESHGW_SLOW=1) and `mesh inject` test requests (MACs 02:48:4C:52:xx:xx) for the filter (A8, A8b). Tier B: REMOTE numbered
+  gateway 2 with a Wi-Fi client uplink on BASE's AP: both gateways hear each other (B1, B2), and REMOTE's
+  announcement faults raise conflicts on BASE (B4a-c). Then both units' settings are restored and
+  REMOTE rejoins. Units are read over their consoles (`mesh`, `status`); without several-gateway
+  firmware (caps.mesh_gw_max) on REMOTE only the BASE-alone legs run.
+  HIL_MESHGW_SLOW   1: also the slow cases (A10b, A11b, A14)
+  HIL_MESHGW_TIERS  the tiers to run (default ABCD; C and D are not in this firmware yet); the cases of
+                    a tier left out are recorded as SKIP
+  HIL_MESHGW_REMOTE_UPLINK  tier B: REMOTE's Wi-Fi client uplink. base-ap (default): BASE's AP over
+                    DHCP (HIL_BASE_AP_PASS). static: HIL_UPLINK_SSID / HIL_UPLINK_PASS (default: BASE's
+                    own wifi.sta_ssid / sta_pass, kept in memory) with HIL_MESHGW_REMOTE_IP (CIDR, e.g.
+                    a.b.c.d/24) and HIL_MESHGW_REMOTE_GW; BASE pings that address first and tier B is
+                    BLOCKED if something answers
 """
+import ipaddress
+import math
 import socket
 import base64
 import gzip
@@ -288,6 +319,30 @@ class Router:
 
 BASE = Router("BASE", "COM18", 18082, "192.168.4.1")
 REMOTE = Router("REMOTE", "COM5", 18081, "192.168.150.100")
+
+
+def usb_router_ip(com=None):
+    """The router address on the USB LAN: HIL_USB_IP, else what the unit on console port `com` reports
+    (status usb.ip, which is there while usb.mode is lan, else config usb.lan.ip; a factory-default
+    unit has its own 192.168.N.1, status usb.lan_default), else the old shared 192.168.170.1."""
+    ip = os.environ.get("HIL_USB_IP")
+    if ip:
+        return ip
+    if com:
+        try:
+            u = Router("USB", com, 0, "")
+            ip = (u.serial_json("status").get("usb") or {}).get("ip")
+            ip = ip or ((u.serial_json("config").get("usb") or {}).get("lan") or {}).get("ip")
+            if ip:
+                return ip
+        except Exception as e:  # noqa: BLE001
+            print(f"  (USB LAN address not read from {com}: {e}; using 192.168.170.1)")
+    else:
+        print("  (HIL_USB_IP/HIL_USB_COM unset: assuming 192.168.170.1; factory-default units use "
+              "192.168.N.1, see status usb.lan_default)")
+    return "192.168.170.1"
+
+
 # T14 (several uplinks): the PC on REMOTE's W5100 cable as the Ethernet uplink's gateway, and
 # REMOTE's address there; both unlike REMOTE_ETH's LAN address below
 ETH_PC_GW = os.environ.get("HIL_MW_ETH_GW", "169.254.1.2")
@@ -544,6 +599,8 @@ def g_api():
                               {k: y.get(k) for k in ("board", "halow_backend", "image_tag", "caps")}))(s["sys"]))
     check("BASE status: up to 3 uplinks on the Heltec backend (caps.max_uplinks)",
           lambda: (s["sys"].get("caps", {}).get("max_uplinks") == 3, s["sys"].get("caps", {}).get("max_uplinks")))
+    check("BASE status: up to 4 gateways on one mesh on the Heltec backend (caps.mesh_gw_max)",
+          lambda: (s["sys"].get("caps", {}).get("mesh_gw_max") == 4, s["sys"].get("caps", {}).get("mesh_gw_max")))
     check("BASE status: uplinks, routing and sys.last_restart present",
           lambda: (isinstance(s.get("uplinks"), list) and isinstance(s.get("routing"), dict)
                    and isinstance(s["sys"].get("last_restart"), dict),
@@ -640,6 +697,8 @@ def validate_cases(board, backend, unit="base", via="http"):
     with open(os.path.join(HERE, "validate_cases.json"), encoding="utf-8") as f:
         cases = json.load(f)
     board, backend = str(board or "").lower(), str(backend or "").lower()
+    if board == "xiaoe":   # XIAO + Elecrow module: the same validation as the Seeed-module XIAO
+        board = "xiao"
     out = []
     for c in cases:
         if not (isinstance(c, list) and len(c) in (3, 4) and isinstance(c[0], str) and isinstance(c[1], dict)
@@ -660,6 +719,20 @@ def validate_cases(board, backend, unit="base", via="http"):
             continue
         out.append(tuple(c[:3]) if via is not None else (*c[:3], want["via"]))
     return out
+
+
+# the halow keys a 1.2.0 export does not have: F3's (several gateways on one mesh) and F1B's (several BASEs)
+PRE_F3_HALOW_KEYS = ("mesh_gw_id", "mesh_prio", "mesh_select", "mesh_failback_s",
+                     "bases", "base_names", "bases_only", "failback", "fail_s")
+
+
+def pre_f3_doc(doc):
+    """A copy of a whole exported document (GET /api/config?export=1) as firmware without F3 would have
+    exported it: no F3 or F1B halow keys. configParse gives such a document the F3 defaults (the pre-F3 rule)."""
+    d = json.loads(json.dumps(doc))
+    for k in PRE_F3_HALOW_KEYS:
+        d.get("halow", {}).pop(k, None)
+    return d
 
 
 def g_validate():
@@ -684,6 +757,14 @@ def g_validate():
             for name, patch, needle in chk:
                 check(f"validate {'accepts' if needle is None else 'rejects'} (config check): {name}",
                       lambda patch=patch, needle=needle: check_case(R, patch, needle))
+            if "mesh_select" in before.get("halow", {}):
+                # A 1.2 backup that makes BASE a mesh point with the DNS proxy off: the pre-F3 rule gives it
+                # the F3 defaults and the demote rule turns gateway selection off, so it is accepted as 1.2
+                # accepted it (config check: parsed exactly as a restore through POST /api/config, never saved)
+                doc = pre_f3_doc(before)
+                doc["halow"]["mode"], doc["wifi"]["mode"], doc["sys"]["dns_proxy"] = "mesh_point", "ap", False
+                check("validate accepts a whole pre-F3 document (config check): 1.2 mesh point without the DNS proxy",
+                      lambda doc=doc: check_case(R, doc, None))
     check("validate rejects malformed JSON",
           lambda: R.post("/api/config?apply=0", "{not json").json().get("error") == "malformed JSON")
     check("rejected configs leave saved config untouched",
@@ -830,6 +911,8 @@ def g_validate_morse():
                              and st.get("routing", {}).get("multi") is False and st["routing"].get("wraps") is True,
                              {"max_uplinks": st["sys"].get("caps", {}).get("max_uplinks"),
                               "uplinks": [u.get("iface") for u in st.get("uplinks", [])], "routing": st.get("routing")}))
+        check(f"{U.name} status: no several-gateway mesh on the Morse backend (caps.mesh_gw_max 0)",
+              lambda st=st: (st["sys"].get("caps", {}).get("mesh_gw_max") == 0, st["sys"].get("caps", {}).get("mesh_gw_max")))
         if st["wan"].get("iface") == "halow" and st["wan"].get("up") and st["wan"].get("proto") == "dhcp":
             check(f"{U.name} learns its DNS server from BASE's HaLow DHCP",
                   lambda st=st: (st["wan"].get("dns1") == "192.168.150.1", st["wan"].get("dns1")))
@@ -1447,7 +1530,7 @@ def g_usb():
     if os.environ.get("HIL_USB") != "1":
         record("usb group", "SKIP", "set HIL_USB=1 with a unit in usb.mode=lan plugged into this machine")
         return
-    rip = os.environ.get("HIL_USB_IP", "192.168.170.1")
+    rip = usb_router_ip(os.environ.get("HIL_USB_COM"))
     U = Router("USB", os.environ.get("HIL_USB_COM", ""), 80, rip)
     U.url = f"http://{rip}"
 
@@ -1761,6 +1844,1428 @@ def mw_remote_restore():
             "sys": {"remote_admin": True, "wan_watchdog_min": 0}, "port_forwards": []}
 
 
+# ---------------------------------------------------------------------------
+# Several gateways on one 802.11s mesh (group "meshgw", F3). Units are read over their consoles:
+# console `mesh` answers "OK {halow.mesh ... ,"fwd":{..},"udp_pcbs":n}".
+# ---------------------------------------------------------------------------
+
+MG_TEST_MAC = "02:48:4C:52:00:"   # test MACs (`mesh inject`): never remembered, never listed
+
+
+def tmac(n):
+    return MG_TEST_MAC + "%02X" % n
+
+
+def slice_of(k):
+    """Gateway k's DHCP pool share (last octets)."""
+    lo = 100 + 25 * (k - 1)
+    return lo, lo + 24
+
+
+def in_slice(ip, k):
+    lo, hi = slice_of(k)
+    return isinstance(ip, str) and ip.startswith("192.168.150.") and lo <= int(ip.rsplit(".", 1)[1]) <= hi
+
+
+def gw_patch(k, radio, prio=5, net="192.168.150"):
+    """The config patch that makes a unit numbered mesh gateway k (radio: its halow region / channel / bw)."""
+    lo, hi = slice_of(k)
+    return {"halow": {"mode": "mesh_gw", "mesh_gw_id": k, "mesh_prio": prio, **radio,
+                      "lan": {"ip": f"{net}.{k}", "mask": "255.255.255.0", "dhcp": True,
+                              "dhcp_start": f"{net}.{lo}", "dhcp_end": f"{net}.{hi}", "nat": True}},
+            "sys": {"dns_proxy": True}}
+
+
+def mcmd(R, args, wait=4):
+    """Console `mesh <args>`: the parsed JSON (or text) after OK; raises on ERR or no reply.
+    The read-only queries (`mesh`, `mesh leases`) are asked again when the reply is missing or
+    damaged (the USB-Serial/JTAG console drops bytes when the host stalls); commands that change
+    something (inject, fault) are sent once."""
+    tries = 3 if args.strip() in ("", "leases") else 1
+    for attempt in range(tries):
+        line = R.serial_reply(("mesh " + args).strip(), wait=wait)
+        if not line.startswith("OK"):
+            if attempt < tries - 1 and not line.startswith("ERR"):
+                R.serial("", wait=2)   # drop a late reply
+                continue
+            raise RuntimeError(f"{R.name} mesh {args}: {line or 'no reply'}")
+        body = line[2:].strip()
+        if not (body[:1] and body[:1] in "{["):
+            return body
+        try:
+            return json.loads(body)
+        except ValueError:
+            if attempt == tries - 1:
+                raise
+
+
+def inj(R, kind, mac, ip="-", sid="-"):
+    return mcmd(R, f"inject {kind} {mac} {ip} {sid}")
+
+
+def cping(R, host, n=3):
+    """Console `ping`: replies received (0 on ERR)."""
+    line = R.serial_reply(f"ping {host} {n}", wait=n * 2.5 + 4)
+    return json.loads(line[2:])["recv"] if line.startswith("OK") else 0
+
+
+def msm(R):
+    """halow.mesh as console `mesh` reports it."""
+    return mcmd(R, "")
+
+
+MG_KEYS = {"passed": "dhcp.passed", "acks": "dhcp.acks", "naks": "dhcp.naks", "drop_sid": "dhcp.drop_sid",
+           "drop_slice": "dhcp.drop_slice", "drop_other": "dhcp.drop_other", "purged": "dhcp.purged",
+           "swept": "dhcp.swept", "cb_fail": "announce.cb_fail", "switches": "switches",
+           "reasserts": "reasserts", "gw_overwrites": "gw_overwrites", "addr_changes": "addr_changes",
+           "dns_reasserts": "dns_reasserts", "keys_erased": "dhcp_keys_erased", "reselects": "wd.reselects",
+           "preqs": "wd.preqs", "rep_rx": "report.rx", "rep_rx_nr": "report.rx_nr", "rep_tx": "report.tx",
+           "rep_tx_nr": "report.tx_nr", "net_tx": "report.net_tx"}
+
+
+def _mg_dig(m, path):
+    for k in path.split("."):
+        m = m.get(k) if isinstance(m, dict) else None
+    return m if isinstance(m, (int, float)) and not isinstance(m, bool) else 0
+
+
+def mdelta(m0):
+    """Counter deltas against the snapshot m0 (a missing key counts as 0)."""
+    return lambda m: {k: _mg_dig(m, p) - _mg_dig(m0, p) for k, p in MG_KEYS.items()}
+
+
+def mg_kinds(m):
+    return {c.get("kind") for c in m.get("conflicts", [])}
+
+
+def mg_wait(R, cond, timeout, what, period=0.5):
+    """Poll console `mesh` until cond(m); (m, seconds). Raises TimeoutError with the last reading."""
+    t0, m = time.time(), None
+    while True:
+        try:
+            m = msm(R)
+            if cond(m):
+                return m, round(time.time() - t0, 1)
+        except (RuntimeError, ValueError):
+            pass
+        if time.time() - t0 > timeout:
+            raise TimeoutError(f"{R.name}: {what} not seen in {timeout} s (last: {json.dumps(m)[:300] if m else m})")
+        time.sleep(period)
+
+
+def base_has_internet():
+    """{host: answered} for BASE's /api/ping to both default probe hosts (the phone on BASE's AP).
+    any(...) of it is the [inet] preflight of multiwan and meshgw."""
+    def recv(host):
+        try:
+            return BASE.get(f"/api/ping?host={host}&count=2", timeout=40).json().get("recv", 0)
+        except Exception:  # noqa: BLE001
+            return 0
+    return {h: bool(recv(h)) for h in ("1.1.1.1", "8.8.8.8")}
+
+
+def mg_support(R):
+    """(supported, why): the firmware has several-gateway mesh support (caps.mesh_gw_max, else the console)."""
+    try:
+        st = R.serial_json("status")
+    except Exception as e:  # noqa: BLE001
+        return False, f"{R.name} console: {type(e).__name__}: {e}"
+    caps = (st.get("sys") or {}).get("caps") or {}
+    if "mesh_gw_max" in caps:
+        return caps["mesh_gw_max"] >= 1, f"caps.mesh_gw_max {caps['mesh_gw_max']}"
+    r = R.serial_reply("mesh")
+    if r.startswith("OK") or r.startswith("ERR not a several-gateway"):
+        return True, "console mesh answers"
+    return False, f"console mesh: {r or 'no reply'}"
+
+
+def mg_a8(R):
+    """A8: the DHCP filter of numbered gateway 1, by injection (BASE alone, no point)."""
+    gw_ip = "192.168.150.1"
+    m0, _ = mg_wait(R, lambda m: (m.get("dhcp") or {}).get("nodes") is not None, 30, "dhcp.nodes")
+    d = mdelta(m0)
+    nodes0 = m0["dhcp"]["nodes"]
+    got = {}
+
+    def vstep(name, kind, mac, ip="-", sid="-", verdict="pass", extra=None, **want):
+        def t():
+            r = inj(R, kind, mac, ip, sid)
+            got[name] = r
+            ok = r.get("verdict") == verdict and all(r.get(k) == v for k, v in want.items()) \
+                and (extra is None or bool(extra(r)))
+            return ok, r
+        wants = "".join(f", {k} {json.dumps(v)}" for k, v in want.items())
+        check(f"meshgw A8 step {name}: {kind} {mac} ip {ip} sid {sid} -> {verdict}{wants}", t)
+        return got.get(name) or {}
+
+    def lease_of(mac):
+        return next((x for x in mcmd(R, "leases") if x.get("mac") == mac), None)
+
+    M = {n: tmac(n) for n in range(1, 8)}
+    r = vstep("1", "discover", M[1], extra=lambda r: in_slice(r.get("after"), 1))
+    ip1 = r.get("after") or "192.168.150.100"
+    check("meshgw A8 step 1: the offer is tracked (leases st offer)",
+          lambda: (lambda x: ((x or {}).get("st") == "offer", x))(lease_of(M[1])))
+    vstep("2", "request", M[1], ip1, "192.168.150.2", "drop_sid", purged=True, after=None, nak=False)
+    r = vstep("3a", "discover", M[2], extra=lambda r: in_slice(r.get("after"), 1))
+    ip2 = r.get("after") or "192.168.150.101"
+    vstep("3", "request", M[2], ip2, gw_ip, "pass", ack=True)
+    vstep("4", "rebind", M[3], "192.168.150.130", verdict="drop_slice", after=None)
+    vstep("5", "reboot", M[4], "192.168.150.140", verdict="drop_slice")
+    vstep("5b", "reboot", M[7], "10.9.8.7", verdict="pass", nak=True, after=None)
+    vstep("6", "rebind", M[2], ip2, verdict="pass", ack=True)
+    # step 7: a free address of the share, from the top down. dhcpkeep refuses (NAKs) an address it
+    # remembers for an older client of BASE even when it is not a lease now; such a refusal is noted
+    # (INFO), counted apart in the overall check, and the next lower free address is tried (3 at most).
+    used = {x.get("ip") for x in mcmd(R, "leases")}
+    cands = [f"192.168.150.{o}" for o in range(124, 99, -1) if f"192.168.150.{o}" not in used][:3] or ["192.168.150.124"]
+    refused = []
+    ip5 = cands[-1]
+    for c in cands[:-1]:
+        try:
+            r7 = inj(R, "request", M[5], c)
+        except Exception:  # noqa: BLE001
+            ip5 = c        # vstep below retries it and reports the error
+            break
+        if r7.get("verdict") == "pass" and r7.get("nak") is True:
+            refused.append(c)
+            record(f"meshgw A8 step 7: {c} refused (remembered for another device), trying a lower address", "INFO", r7)
+            continue
+        ip5 = c
+        got["7"] = r7
+        check(f"meshgw A8 step 7: request {M[5]} ip {c} sid - -> pass, ack true",
+              lambda r7=r7: (r7.get("verdict") == "pass" and r7.get("ack") is True, r7))
+        break
+    if "7" not in got:
+        vstep("7", "request", M[5], ip5, verdict="pass", ack=True)
+    vstep("8", "inform", M[1], "192.168.150.101", verdict="drop_other")
+    vstep("9", "decline", M[6], "192.168.150.130", verdict="drop_slice")
+    vstep("10", "release", M[2], ip2, verdict="pass", after=None)
+    m1 = msm(R)
+    d11 = mdelta(m1)
+    vstep("11", "discover", M[6], verdict="pass", extra=lambda r: in_slice(r.get("after"), 1))
+
+    def swept():
+        t0 = time.time()
+        while time.time() - t0 < 85:
+            if lease_of(M[6]) is None:
+                break
+            time.sleep(3)
+        el = round(time.time() - t0, 1)
+        gone = lease_of(M[6]) is None
+        dd = d11(msm(R))
+        return gone and dd["swept"] >= 1 and el >= 50, {"gone after s": el, "swept": dd["swept"]}
+    check("meshgw A8 step 11: an offer nobody takes is swept after 60 s", swept)
+    try:
+        inj(R, "release", M[5], ip5)   # step 12, cleanup
+    except Exception as e:  # noqa: BLE001
+        record("meshgw A8 step 12: cleanup release", False, f"{type(e).__name__}: {e}")
+
+    def overall():
+        m, el = None, 0
+        try:
+            m, el = mg_wait(R, lambda x: (x.get("dhcp") or {}).get("nodes") == nodes0, 12, f"dhcp.nodes back to {nodes0}")
+        except TimeoutError:
+            m = msm(R)
+        dd = d(m)
+        clients = json.dumps(R.serial_json("clients")).upper()
+        listed = MG_TEST_MAC.upper()[:11] in clients
+        ok = dd["naks"] == 1 + len(refused) and m["dhcp"]["nodes"] == nodes0 and not listed
+        return ok, {"naks": dd["naks"], "step 7 refused": refused, "nodes": [nodes0, m["dhcp"]["nodes"]],
+                    "test MAC in clients": listed, "deltas": dd}
+    check("meshgw A8 overall: one NAK (step 5b), leases back to the start, no test MAC in the client list", overall)
+
+
+def mg_a8b(R):
+    """A8b: 3 requests naming an unannounced server inside the /24 raise foreign_dhcp; `mesh fault none` clears it."""
+    def t():
+        rs = [inj(R, "request", tmac(0x20 + i), "192.168.150.30", "192.168.150.9") for i in range(3)]
+        verdicts = [r.get("verdict") for r in rs]
+        m, el = mg_wait(R, lambda x: "foreign_dhcp" in mg_kinds(x), 3, "conflict foreign_dhcp")
+        foreign = (m.get("dhcp") or {}).get("foreign")
+        mcmd(R, "fault none")
+        m2, el2 = mg_wait(R, lambda x: "foreign_dhcp" not in mg_kinds(x), 3, "foreign_dhcp cleared")
+        ok = verdicts == ["drop_sid"] * 3 and foreign == "192.168.150.9" and m2.get("conflict") == ""
+        return ok, {"verdicts": verdicts, "raised after s": el, "dhcp.foreign": foreign, "cleared after s": el2}
+    check("meshgw A8b foreign DHCP server: drop_sid x3, conflict foreign_dhcp, cleared by `mesh fault none`", t)
+
+
+def smesh(R):
+    """halow.mesh as the unit's status reports it (console `status`); None when absent."""
+    return (R.serial_json("status").get("halow") or {}).get("mesh")
+
+
+def http_mesh(R):
+    """halow.mesh over HTTP, as the web UI reads it."""
+    return (R.status().get("halow") or {}).get("mesh") or {}
+
+
+def mgw(m, gid):
+    """The entry of gateway gid in a mesh object's gws[], or None."""
+    return next((g for g in (m or {}).get("gws", []) if g.get("id") == gid), None)
+
+
+def mg_tx(m):
+    return ((m or {}).get("announce") or {}).get("tx", 0)
+
+
+def mg_rx(m):
+    return ((m or {}).get("announce") or {}).get("rx", 0)
+
+
+def mg_uptime(R):
+    return R.serial_json("status")["sys"]["uptime"]
+
+
+def mg_a0(radio, base_lan, base_ip, apply_base):
+    """A0 (legacy unchanged) and A0b (a change without mesh_select): BASE a classic mesh gateway
+    (number 0), REMOTE a mesh point with gateway selection off, then auto. Nobody announces."""
+    apply_base({"halow": {"mode": "mesh_gw", "mesh_gw_id": 0, **radio, "lan": base_lan}})
+    REMOTE.serial_apply({"halow": {"mode": "mesh_point", "mesh_select": "off", **radio}, "sys": {"dns_proxy": True},
+                         "eth": REMOTE_ETH}, wait=5)
+    remote_link(180)
+    sb, sr = BASE.serial_json("status"), REMOTE.serial_json("status")
+    record("meshgw A0 RAM baselines (BASE classic gateway, REMOTE point with selection off)", "INFO",
+           {"BASE": {"uptime": sb["sys"]["uptime"], "mem": sb.get("mem")},
+            "REMOTE": {"uptime": sr["sys"]["uptime"], "mem": sr.get("mem")}})
+    check("meshgw A0 step 2: REMOTE with selection off reports {role point, multi false, select off}",
+          lambda: (lambda m: (m == {"role": "point", "multi": False, "select": "off"}, m))(sr["halow"].get("mesh")))
+    REMOTE.serial_apply({"halow": {"mesh_select": "auto"}}, wait=5)
+    st = remote_link(180)
+
+    def a0():
+        mb = smesh(BASE)
+        m0 = msm(REMOTE)
+        time.sleep(30)
+        m1 = msm(REMOTE)
+        ip = halow_ip(st)
+        loss, avg = phone_ping(ip, 10) if ip else (100, None)
+        ok = (mb == {"role": "gw", "multi": False} and m1.get("role") == "point" and m1.get("multi") is False
+              and m1.get("listening") is True and m1.get("gws") == [] and m1.get("selected") is None
+              and m1.get("applied_gw") == base_ip and mg_rx(m1) - mg_rx(m0) == 0
+              and m1.get("dhcp_keys_erased") == 0 and loss <= 20)
+        return ok, {"BASE mesh": mb, "REMOTE": {k: m1.get(k) for k in ("role", "multi", "select", "listening", "gws",
+                                                                        "selected", "applied_gw", "dhcp_keys_erased",
+                                                                        "error")},
+                    "rx delta 30 s": mg_rx(m1) - mg_rx(m0), "REMOTE ip": ip, "ping loss %": loss, "avg ms": avg}
+    check("meshgw A0 legacy unchanged: classic gateway, following point inert (no announcements, gateway .1)", a0)
+
+    def a0b():
+        REMOTE.serial_apply({"sys": {"dns_proxy": False}}, wait=5)   # raises unless "OK saved"
+        remote_link(180)
+        c = REMOTE.serial_json("config")
+        s = REMOTE.serial_json("status")
+        m = (s.get("halow") or {}).get("mesh")
+        ok1 = c["halow"].get("mesh_select") == "off" and m == {"role": "point", "multi": False, "select": "off"} \
+            and not s["sys"].get("config_warning")
+        REMOTE.serial_apply({"sys": {"dns_proxy": True}, "halow": {"mesh_select": "auto"}}, wait=5)
+        remote_link(180)
+        m2 = smesh(REMOTE) or {}
+        ok2 = m2.get("role") == "point" and m2.get("select") == "auto"
+        return ok1 and ok2, {"mesh_select": c["halow"].get("mesh_select"), "mesh": m,
+                             "config_warning": s["sys"].get("config_warning"),
+                             "restored": {k: m2.get(k) for k in ("role", "select")}}
+    check("meshgw A0b change without mesh_select: dns_proxy off accepted, selection demoted to off; restore auto", a0b)
+
+
+def mg_a1(base_mac):
+    """A1: the first announcement of numbered gateway 1, its share and filter; REMOTE leases in slice 1."""
+    def t():
+        m0 = msm(BASE)
+        t0, m = time.time(), m0
+        while time.time() - t0 < 8 and mg_tx(m) <= mg_tx(m0):
+            time.sleep(1)
+            m = msm(BASE)
+        if mg_tx(m) <= mg_tx(m0):
+            return False, {"error": "numbered gateway does not announce", "announce": m.get("announce")}
+        d = m.get("dhcp") or {}
+        okb = (m.get("multi") is True and m.get("gw_id") == 1 and m.get("share") == [100, 124]
+               and m.get("pool") == [100, 124] and d.get("filter") is True and d.get("layout_ok") is True)
+        st = REMOTE.serial_json("status")
+        ip = halow_ip(st)
+        mr = (st.get("halow") or {}).get("mesh") or {}
+        rmac = (st["halow"].get("mac") or "").upper()
+        leases = mcmd(BASE, "leases")
+        held = any((x.get("mac") or "").upper() == rmac for x in leases)
+        okr = in_slice(ip, 1) and mr.get("lease_from") == "192.168.150.1" and held
+        return okb and okr, {"tx": [mg_tx(m0), mg_tx(m)], "BASE": {k: m.get(k) for k in ("multi", "gw_id", "share",
+                                                                                         "pool")},
+                             "dhcp": {k: d.get(k) for k in ("filter", "layout_ok")}, "REMOTE ip": ip,
+                             "lease_from": mr.get("lease_from"), "BASE leases hold REMOTE": held}
+    check("meshgw A1 slice lease and first announcement: BASE announces, REMOTE leased .100-.124 from .1", t)
+
+
+def mg_a2(base_mac, base_host):
+    """A2: 30 s of announcements from BASE as REMOTE hears them."""
+    def t():
+        b0 = msm(BASE)
+        tb0 = time.time()   # the BASE window runs from this read to the b1 read, retries included
+        r0 = msm(REMOTE)
+        t0, ages, last = time.time(), [], r0
+        while time.time() - t0 < 30:
+            time.sleep(2)
+            try:
+                last = msm(REMOTE)
+            except (RuntimeError, ValueError):
+                continue
+            g = mgw(last, 1)
+            ages.append(g.get("age_s") if g else None)
+        b1 = msm(BASE)
+        span = time.time() - tb0   # upper bound: the b1 reply may take a moment after BASE read its counter
+        lo_tx, hi_tx = max(1, math.floor(span / 5.5) - 1), math.ceil(span / 5.0) + 1
+        g = mgw(last, 1) or {}
+        dtx, drx = mg_tx(b1) - mg_tx(b0), mg_rx(last) - mg_rx(r0)
+        fields = (g.get("ip") == "192.168.150.1" and (g.get("mac") or "").upper() == base_mac.upper()
+                  and g.get("prio") == 5 and g.get("pool") == [100, 124] and g.get("name") == base_host)
+        ok = lo_tx <= dtx <= hi_tx and drx >= 4 and ages and all(a is not None and a <= 12 for a in ages) and fields
+        return ok, {"BASE tx delta": dtx, "BASE window s": round(span, 1), "tx bounds": [lo_tx, hi_tx],
+                    "REMOTE rx delta": drx, "ages": ages, "loss_pct": g.get("loss_pct"),
+                    "gw1": {k: g.get(k) for k in ("ip", "mac", "prio", "pool", "name", "state")}}
+    check("meshgw A2 announcements: BASE every ~5 s, REMOTE hears gateway 1 with its address, MAC, pool and name", t)
+
+
+def mg_up_iface(R):
+    """The interface name of R's active uplink, for `uplink fault <iface> ...` (wifi on the bench)."""
+    try:
+        return R.serial_json("status")["wan"].get("iface") or "wifi"
+    except Exception:  # noqa: BLE001
+        return "wifi"
+
+
+def mg_ufault(R, iface, mode, secs=None):
+    """`uplink fault` on R's console: (ok, reply). An ERR reply (no probe-only fault) is not ok."""
+    r = R.serial_reply(f"uplink fault {iface} {mode}" + (f" {secs}" if secs else ""))
+    return r.startswith("OK"), r
+
+
+def mg_fault_clear(R):
+    """`mesh fault none` for a finally block: sent even when the reply that set the fault was lost,
+    and never raises (a lost reply here must not hide the case's own error). The reply, for the detail."""
+    try:
+        return R.serial_reply("mesh fault none") or "no reply"
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
+
+
+def mg_a4a(online=False):
+    """A4a: BASE's `mesh fault inet` announces no internet with basis "fault"; REMOTE sees gateway 1
+    without internet (tier 1) within 10 s and keeps it selected (no switch); `mesh fault none` brings
+    back the value from before within 10 s; neither unit restarts. The values from before are read
+    once BASE's first probe round has settled (basis not "starting") and REMOTE holds a fresh entry
+    for gateway 1 that agrees with it; BLOCKED when that state is not reached. Pin leg [inet]:
+    `mesh use 1` first (pinned 1); once REMOTE sees no internet the pin is dropped within 2 s with
+    gateway 1 kept, and a second `mesh use 1` is refused "(no internet)"."""
+    def t():
+        try:
+            b0, _ = mg_wait(BASE, lambda x: x.get("inet_basis") != "starting", 45,
+                            "BASE inet basis settled (not starting)", period=1)
+            r0, _ = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("age_s", 99) <= 12, 15,
+                            "REMOTE fresh entry for gateway 1", period=1)
+        except TimeoutError as e:
+            return "BLOCKED", f"pre-fault state not reached: {e}"
+        v0 = b0.get("inet")
+        try:
+            r0, _ = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("inet") == v0, 12,
+                            f"REMOTE gw1 inet agreeing with BASE ({v0}) before the fault", period=1)
+        except TimeoutError as e:
+            return False, {"before": {"BASE inet": v0, "basis": b0.get("inet_basis")}, "error": str(e)}
+        rv0 = mgw(r0, 1).get("inet")
+        up0, ru0 = mg_uptime(BASE), mg_uptime(REMOTE)
+        sw0 = r0.get("switches", 0)
+        out = {"before": {"BASE inet": v0, "basis": b0.get("inet_basis"), "REMOTE gw1 inet": rv0}}
+        pin_ok, sel_ok = True, True
+        pin = online and v0 is True
+        try:
+            if pin:
+                out["use 1"] = mcmd(REMOTE, "use 1")
+                pin_ok = msm(REMOTE).get("pinned") == 1
+                out["pinned after use 1"] = pin_ok
+            out["fault"] = mcmd(BASE, "fault inet 60")
+            m, el = mg_wait(BASE, lambda x: x.get("inet") is False and x.get("inet_basis") == "fault"
+                            and (x.get("fault") or {}).get("mode") == "inet", 3, "BASE inet false (fault)")
+            out["BASE during"] = {"inet": m.get("inet"), "basis": m.get("inet_basis"), "s": el}
+            mr, elr = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("inet") is False, 10, "REMOTE gw1 inet false")
+            out["REMOTE gw1 false after s"] = elr
+            mr2, _ = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("tier") == 1, 3, "REMOTE gw1 tier 1")
+            sel_ok = mg_selected_gw1(mr2) and mr2.get("switches", 0) == sw0
+            out["during: selected / switches / tier"] = [mr2.get("selected"), mr2.get("switches"),
+                                                        (mgw(mr2, 1) or {}).get("tier")]
+            if pin:
+                mp, elp = mg_wait(REMOTE, lambda x: x.get("pinned") == 0, 2, "pin dropped")
+                again = REMOTE.serial_reply("mesh use 1")
+                pin_ok = pin_ok and mg_selected_gw1(mp) and again.startswith(
+                    "ERR gateway 1 is not usable now (no internet)")
+                out["pin dropped after s"], out["second use 1"] = elp, again
+        finally:
+            out["clear"] = mg_fault_clear(BASE)
+        t1 = time.time()
+        mr2, el2 = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("inet") == rv0, 10, f"REMOTE gw1 inet back to {rv0}")
+        b2 = msm(BASE)
+        up1, ru1 = mg_uptime(BASE), mg_uptime(REMOTE)
+        out.update({"REMOTE gw1 back after s": round(time.time() - t1, 1), "BASE after": {
+            "inet": b2.get("inet"), "basis": b2.get("inet_basis")}, "BASE uptime": [up0, up1],
+            "REMOTE uptime": [ru0, ru1]})
+        ok = (up1 >= up0 and ru1 >= ru0 and b2.get("inet") == v0 and b2.get("inet_basis") != "fault" and pin_ok
+              and sel_ok and mg_selected_gw1(mr2) and mr2.get("switches", 0) == sw0)
+        if not pin:
+            out["pin leg"] = "BLOCKED: BASE uplink has no internet" if not online else "gateway 1 had no internet before"
+        return ok, out
+    check("meshgw A4a inet via announcement fault: BASE announces no internet (fault), REMOTE sees it and keeps "
+          "gateway 1" + (" (pin dropped)" if online else "") + ", then the value from before", t)
+
+
+def mg_a4b():
+    """A4b [inet]: a real internet-probe fault on BASE's uplink (F2's probe-only engine) makes BASE
+    announce no internet with basis "probe"; clearing it brings internet back. ERR -> BLOCKED."""
+    iface = mg_up_iface(BASE)
+    ok, r = mg_ufault(BASE, iface, "inet", 60)
+    if not ok:
+        record("meshgw A4b inet via the real probe", "BLOCKED", f"F2 probe-only uplink fault not available: {r}")
+        return
+
+    def t():
+        out = {"fault": r}
+        try:
+            m, el = mg_wait(BASE, lambda x: x.get("inet") is False and x.get("inet_basis") == "probe", 30,
+                            "BASE inet false (probe)", period=1)
+            out["BASE false after s"] = el
+            mr, elr = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("inet") is False, max(5, 35 - el),
+                              "REMOTE gw1 inet false", period=1)
+            out["REMOTE gw1 false after s"] = round(el + elr, 1)
+        finally:
+            out["clear"] = mg_ufault(BASE, iface, "none")[1]
+        m2, el2 = mg_wait(BASE, lambda x: x.get("inet") is True and x.get("inet_basis") == "probe", 30,
+                          "BASE inet true again", period=1)
+        out["BASE true again after s"] = el2
+        return True, out
+    check(f"meshgw A4b inet via the real probe: `uplink fault {iface} inet` -> BASE no internet (probe), "
+          "REMOTE sees it; cleared -> internet again", t)
+
+
+def mg_b3(online):
+    """B3 [inet]: the internet flag both ways between gateways 1 and 2, by `mesh fault inet`, and the
+    real probe path on REMOTE (`uplink fault <iface> inet`, BLOCKED on ERR)."""
+    name = "meshgw B3 inet both ways: each gateway sees the other's internet flag follow its faults"
+    if not online:
+        record(name, "BLOCKED", "BASE uplink has no internet")
+        return
+
+    def t():
+        out = {}
+        mb, el = mg_wait(BASE, lambda x: x.get("inet") is True and (mgw(x, 2) or {}).get("inet") is True, 45,
+                         "BASE and its view of gateway 2 with internet", period=1)
+        mr, el2 = mg_wait(REMOTE, lambda x: x.get("inet") is True and (mgw(x, 1) or {}).get("inet") is True, 45,
+                          "REMOTE and its view of gateway 1 with internet", period=1)
+        out["both true after s"] = [el, el2]
+        for F, V, gid in ((REMOTE, BASE, 2), (BASE, REMOTE, 1)):
+            try:
+                mcmd(F, "fault inet 40")
+                _, e1 = mg_wait(V, lambda x: (mgw(x, gid) or {}).get("inet") is False, 10,
+                                f"{V.name}: gateway {gid} without internet")
+            finally:
+                out[f"{F.name} clear"] = mg_fault_clear(F)
+            try:
+                _, e2 = mg_wait(V, lambda x: (mgw(x, gid) or {}).get("inet") is True, 10,
+                                f"{V.name}: gateway {gid} with internet again")
+            except TimeoutError:
+                # both sides, short: the announcer's own flag and basis, and the listener's entry
+                fm, vm = msm(F), msm(V)
+                g = mgw(vm, gid) or {}
+                raise TimeoutError(f"{V.name}: gateway {gid} with internet again not seen in 10 s; "
+                                   f"{F.name} inet {fm.get('inet')!r} ({fm.get('inet_basis')!r}), "
+                                   f"{V.name} sees inet {g.get('inet')!r} age {g.get('age_s')!r} "
+                                   f"state {g.get('state')!r}") from None
+            out[f"{F.name} fault inet: seen by {V.name} after s / restored after s"] = [e1, e2]
+        iface = mg_up_iface(REMOTE)
+        ok, r = mg_ufault(REMOTE, iface, "inet", 40)
+        if not ok:
+            out["real path"] = f"BLOCKED: F2 probe-only uplink fault not available: {r}"
+            record("meshgw B3 real path (REMOTE uplink fault inet)", "BLOCKED",
+                   f"F2 probe-only uplink fault not available: {r}")
+            return True, out
+        try:
+            _, e3 = mg_wait(BASE, lambda x: (mgw(x, 2) or {}).get("inet") is False, 35,
+                            "BASE: gateway 2 without internet (real probe)", period=1)
+            out[f"REMOTE uplink fault {iface} inet: seen by BASE after s"] = e3
+        finally:
+            mg_ufault(REMOTE, iface, "none")
+        _, e4 = mg_wait(BASE, lambda x: (mgw(x, 2) or {}).get("inet") is True, 35,
+                        "BASE: gateway 2 with internet again (real probe)", period=1)
+        out["real path restored after s"] = e4
+        return True, out
+    check(name, t)
+
+
+MG_GW1 = "192.168.150.1"
+
+
+def mg_routing(R):
+    """(wan.gw, wan.dns1, routing.dns_global[0], HaLow IP) from R's console status."""
+    st = R.serial_json("status")
+    dg = (st.get("routing") or {}).get("dns_global") or [None]
+    return st["wan"].get("gw"), st["wan"].get("dns1"), dg[0], halow_ip(st)
+
+
+def mg_selected_gw1(m):
+    return m.get("selected") == MG_GW1 and m.get("selected_id") == 1
+
+
+def mg_a3(online):
+    """A3: REMOTE uses gateway 1: selection, the HaLow netif's gateway and the DNS follow it;
+    [inet] REMOTE pings and resolves through it."""
+    def t():
+        m, el = mg_wait(REMOTE, lambda x: mg_selected_gw1(x) and x.get("active") is True, 45,
+                        "REMOTE selects gateway 1", period=1)
+        gw, dns1, dg0, ip = mg_routing(REMOTE)
+        out = {"selected after s": el, "selected": m.get("selected"), "selected_name": m.get("selected_name"),
+               "applied_gw": m.get("applied_gw"), "wan.gw": gw, "wan.dns1": dns1, "dns_global[0]": dg0,
+               "last_switch": m.get("last_switch"), "dhcp_keys_erased": m.get("dhcp_keys_erased")}
+        ok = m.get("applied_gw") == MG_GW1 and gw == MG_GW1 and dns1 == MG_GW1 and dg0 == MG_GW1
+        if online:
+            n1, n2 = cping(REMOTE, "1.1.1.1"), cping(REMOTE, "one.one.one.one")
+            out["ping 1.1.1.1 / one.one.one.one recv"] = [n1, n2]
+            ok = ok and n1 >= 2 and n2 >= 2
+        else:
+            out["[inet] legs"] = "BLOCKED: BASE uplink has no internet"
+        return ok, out
+    check("meshgw A3 routes and resolves: REMOTE selects gateway 1; gateway, wan.dns1 and dns_global follow it", t)
+
+
+def mg_a3b():
+    """A3b: POST /api/mesh/use. BASE (a gateway) -> 409. REMOTE over its relay: gw=1 -> 200 when
+    gateway 1 is usable by hand (tier >= 2), else 409 "no internet"; gw=auto -> 200; gw=9 -> 400."""
+    def code(R, q):
+        r = R.post(f"/api/mesh/use?gw={q}")
+        return r.status_code, r.text[:160]
+    check("meshgw A3b web route: BASE (a gateway) POST /api/mesh/use?gw=1 -> 409",
+          lambda: (lambda c: (c[0] == 409, c))(code(BASE, 1)))
+    try:
+        reach = REMOTE.get("/api/status", timeout=15).status_code == 200
+    except Exception:  # noqa: BLE001
+        reach = False
+    name = "meshgw A3b web route on REMOTE: gw=1, gw=auto, gw=9"
+    if not reach:
+        record(name, "BLOCKED", "REMOTE's web API is not reachable over its relay (remote admin off?)")
+        return
+
+    def t():
+        tier = (mgw(msm(REMOTE), 1) or {}).get("tier")
+        c1 = code(REMOTE, 1)
+        pinned = msm(REMOTE).get("pinned")
+        ca = code(REMOTE, "auto")
+        pinned2 = msm(REMOTE).get("pinned")
+        c9 = code(REMOTE, 9)
+        ok1 = (c1[0] == 200 and pinned == 1) if (tier or 0) >= 2 else (c1[0] == 409 and "no internet" in c1[1])
+        ok = ok1 and ca[0] == 200 and pinned2 == 0 and c9[0] == 400
+        return ok, {"gw1 tier": tier, "gw=1": c1, "pinned": pinned, "gw=auto": ca, "pinned after": pinned2, "gw=9": c9}
+    check(name, t)
+
+
+def mg_a5():
+    """A5: a silent gateway 1 goes stale on REMOTE but stays selected (no better one); REMOTE still
+    reaches it; fresh again after the fault."""
+    def t():
+        up0 = mg_uptime(REMOTE)
+        m0 = msm(REMOTE)
+        sw0 = m0.get("switches", 0)
+        out = {}
+        bad = []
+        try:
+            out["fault"] = mcmd(BASE, "fault silent 70")
+            t0 = time.time()
+            m, el = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("state") == "stale"
+                            or not mg_selected_gw1(x) or x.get("switches", 0) != sw0, 55, "REMOTE gw1 stale", period=1)
+            if not mg_selected_gw1(m) or m.get("switches", 0) != sw0:
+                bad.append({"selected": m.get("selected"), "switches": m.get("switches")})
+            out["stale after s"] = el
+            out["ping .1 recv (mid-fault)"] = n = cping(REMOTE, MG_GW1)
+            left = max(0.0, 70 - (time.time() - t0))
+        finally:
+            out["clear"] = mg_fault_clear(BASE)
+        m2, el2 = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("state") == "selected", 12,
+                          "REMOTE gw1 fresh and selected again", period=1)
+        up1 = mg_uptime(REMOTE)
+        out.update({"fresh again after s": el2, "switches": [sw0, m2.get("switches")], "REMOTE uptime": [up0, up1],
+                    "fault left at clear s": round(left, 1), "violations": bad})
+        ok = not bad and n >= 2 and m2.get("switches", 0) == sw0 and mg_selected_gw1(m2) and up1 >= up0
+        return ok, out
+    check("meshgw A5 silent gateway kept: gw1 stale on REMOTE, still selected and reachable, fresh again", t)
+
+
+def mg_a5b():
+    """A5b: BASE announces a wrong address (inside, then outside the /24): REMOTE shows the conflict
+    (ip + unannounced, then subnet), keeps gateway 1 (best tier 0 keeps the selection), and clears."""
+    def leg(fault, want_kinds):
+        up0 = mg_uptime(REMOTE)
+        sw0 = msm(REMOTE).get("switches", 0)
+        out = {}
+        try:
+            out["fault"] = mcmd(BASE, f"fault {fault} 30")
+            t0 = time.time()
+            m, el = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("state") == "conflict"
+                            and want_kinds <= mg_kinds(x) and bool(x.get("conflict")), 12,
+                            f"REMOTE conflict {sorted(want_kinds)}", period=1)
+            out.update({"raised after s": el, "kinds": sorted(mg_kinds(m)), "conflict": m.get("conflict")})
+            keep = m.get("selected") == MG_GW1 and m.get("switches", 0) == sw0
+            left = max(0.0, 30 - (time.time() - t0))
+        finally:
+            out["clear"] = mg_fault_clear(BASE)
+        m2, el2 = mg_wait(REMOTE, lambda x: x.get("conflicts") == [] and x.get("conflict") == "", 50,
+                          "REMOTE conflicts cleared", period=1)
+        up1 = mg_uptime(REMOTE)
+        out.update({"cleared after s": el2, "selected kept": keep, "switches": [sw0, m2.get("switches")],
+                    "REMOTE uptime": [up0, up1], "fault left at clear s": round(left, 1)})
+        return keep and m2.get("switches", 0) == sw0 and m2.get("selected") == MG_GW1 and up1 >= up0, out
+    check("meshgw A5b conflicts on the point: BASE announces .9 -> ip + unannounced, gateway 1 kept, cleared",
+          lambda: leg("ip 192.168.150.9", {"ip", "unannounced"}))
+    check("meshgw A5b conflicts on the point: BASE announces 10.0.0.1 -> subnet, gateway 1 kept, cleared",
+          lambda: leg("ip 10.0.0.1", {"subnet"}))
+
+
+def mg_a6a():
+    """A6a: a foreign gateway written on REMOTE's HaLow netif is undone at once."""
+    def t():
+        m0 = msm(REMOTE)
+        r = mcmd(REMOTE, "poke gw 192.168.150.77")
+        m, el = mg_wait(REMOTE, lambda x: x.get("applied_gw") == MG_GW1
+                        and x.get("gw_overwrites", 0) > m0.get("gw_overwrites", 0), 3, "gateway .1 again", period=0.5)
+        gw = mg_routing(REMOTE)[0]
+        return gw == MG_GW1, {"poke": r, "after s": el, "applied_gw": m.get("applied_gw"), "wan.gw": gw,
+                               "gw_overwrites": [m0.get("gw_overwrites"), m.get("gw_overwrites")]}
+    check("meshgw A6a foreign gateway undone: `mesh poke gw .77` -> .1 again within 3 s (gw_overwrites)", t)
+
+
+def mg_a6b():
+    """A6b: a DHCP renew from REMOTE is ACKed by BASE and keeps REMOTE's address and gateway."""
+    def t():
+        b0, r0 = msm(BASE), msm(REMOTE)
+        ip0 = mg_routing(REMOTE)[3]
+        acks0 = (b0.get("dhcp") or {}).get("acks", 0)
+        r = mcmd(REMOTE, "renew")
+        mb, el = mg_wait(BASE, lambda x: (x.get("dhcp") or {}).get("acks", 0) > acks0, 10, "BASE acks the renew")
+        time.sleep(2)
+        r1 = msm(REMOTE)
+        ip1 = mg_routing(REMOTE)[3]
+        ok = (r1.get("addr_changes", 0) == r0.get("addr_changes", 0) and ip1 == ip0 and ip0
+              and r1.get("applied_gw") == MG_GW1)
+        return ok, {"renew": r, "BASE acks": [acks0, (mb.get("dhcp") or {}).get("acks")], "after s": el,
+                    "REMOTE ip": [ip0, ip1], "addr_changes": [r0.get("addr_changes"), r1.get("addr_changes")],
+                    "applied_gw": r1.get("applied_gw")}
+    check("meshgw A6b renew keeps the address: BASE ACKs, REMOTE address and gateway unchanged", t)
+
+
+def mg_a7(base_host, rname):
+    """A7: BASE lists REMOTE (following gateway 1, the only gateway) once at its HaLow address with
+    BASE as its parent; REMOTE's REPORTs reach BASE with nr 0 only."""
+    def t():
+        b0, r0 = msm(BASE), msm(REMOTE)
+        t0 = time.time()
+        ip = halow_ip(REMOTE.serial_json("status"))
+        units, el = base_lists_remote(rname, ip, 45)
+        u = units[0] if units and len(units) == 1 else {}
+        time.sleep(max(0.0, 12 - (time.time() - t0)))   # at least one REPORT period (10 s) in the window
+        b1, r1 = msm(BASE), msm(REMOTE)
+        db, dr = mdelta(b0)(b1), mdelta(r0)(r1)
+        ok = (bool(ip) and u.get("ip") == ip and u.get("parent") == base_host and db["rep_rx"] >= 1
+              and db["rep_rx_nr"] == 0 and dr["rep_tx"] >= 1 and dr["rep_tx_nr"] == 0)
+        return ok, {"REMOTE ip": ip, "listed": [{k: x.get(k) for k in ("ip", "parent")} for x in units or []],
+                    "after s": round(el, 1), "BASE rep_rx/rep_rx_nr": [db["rep_rx"], db["rep_rx_nr"]],
+                    "REMOTE rep_tx/rep_tx_nr": [dr["rep_tx"], dr["rep_tx_nr"]]}
+    check("meshgw A7 client list: BASE lists REMOTE once at its HaLow IP with parent BASE; REPORTs nr 0 only", t)
+
+
+MG_NR_MSG = '{"nr":%d,"v":1,"t":"rep","s":"hil-nr","id":%d,"parts":1,"part":0,"u":[]}'
+
+
+def mg_a7b():
+    """A7b: a REPORT from a LAN client (the phone on BASE's AP) with nr 1 is counted as rx_nr and
+    gets no NETWORK reply; the same with nr 0 is answered, so the flag, not the source, suppresses
+    the reply. REMOTE, while it follows BASE, sends its own nr-0 REPORT every 10 s and BASE answers
+    those too, so each leg starts just after one of REMOTE's REPORTs and must see none of REMOTE's
+    REPORTs in its window (else it is tried again, at most 3 times): BASE's counter deltas then
+    belong to the phone's REPORT alone and are checked exactly. BASE answers to the REPORT's source
+    address and port, so the phone's nc (bound to 5356) prints a NETWORK that comes back: one in the
+    nr-1 leg fails it; in the nr-0 leg it is shown as extra evidence (required only when REMOTE's
+    console cannot be read, so the counters cannot be separated). The counters themselves count a
+    REPORT to port 5356 whatever its source port."""
+    def send(nr, mid):
+        return adb(f"printf '{MG_NR_MSG % (nr, mid)}' | timeout 4 nc -u -p 5356 -w 1 192.168.4.1 5356; true",
+                   timeout=20).strip()
+
+    def rem_sent():
+        """REPORTs REMOTE has sent (nr 0 + nr 1), or None when its console does not give them."""
+        try:
+            m = msm(REMOTE)
+        except (RuntimeError, ValueError):
+            return None
+        if not isinstance(m, dict) or not isinstance(m.get("report"), dict):
+            return None
+        return _mg_dig(m, "report.tx") + _mg_dig(m, "report.tx_nr")
+
+    def wait_d(m0, key, secs):
+        t0, d = time.time(), mdelta(m0)(m0)
+        while time.time() - t0 < secs:
+            try:
+                d = mdelta(m0)(msm(BASE))
+            except (RuntimeError, ValueError):
+                pass
+            if d[key] >= 1:
+                break
+            time.sleep(0.5)
+        return d, round(time.time() - t0, 1)
+
+    def leg(nr, mid, key):
+        """One REPORT from the phone: (BASE deltas, s, nc output, mode, tries); mode is "quiet"
+        (no REMOTE REPORT in the window), "unread" (REMOTE's counters not readable) or "busy"."""
+        for n in range(1, 4):
+            r0 = rem_sent()
+            if r0 is not None:   # start just after one of REMOTE's REPORTs (none in 13 s: REMOTE is quiet)
+                t0 = time.time()
+                while time.time() - t0 < 13:
+                    time.sleep(0.5)
+                    r = rem_sent()
+                    if r is not None and r != r0:
+                        r0 = r
+                        break
+            b0 = msm(BASE)
+            out = send(nr, mid + n)
+            d, el = wait_d(b0, key, 5)
+            time.sleep(1)   # a NETWORK reply would follow at once
+            d = mdelta(b0)(msm(BASE))
+            if r0 is None:
+                return d, el, out, "unread", n
+            r1 = rem_sent()
+            if r1 is not None and r1 == r0:
+                return d, el, out, "quiet", n
+        return d, el, out, "busy", n
+
+    def t():
+        try:
+            m = msm(BASE)
+        except (RuntimeError, ValueError) as e:
+            return "BLOCKED", f"BASE `mesh` not readable: {e}"
+        if not (m.get("multi") is True and m.get("gw_id") == 1 and isinstance(m.get("report"), dict)):
+            return "BLOCKED", {"precondition": "BASE is not numbered gateway 1 with REPORT counters (setup failed?)",
+                               "multi": m.get("multi"), "gw_id": m.get("gw_id")}
+        try:
+            phone_join_base()
+        except Exception as e:  # noqa: BLE001
+            return "BLOCKED", f"phone not on BASE's AP: {type(e).__name__}: {e}"
+        d1, el1, out1, mode1, n1 = leg(1, 70, "rep_rx_nr")
+        time.sleep(1.2)   # past BASE's per-sender reply limit (1 s)
+        d0, el0, out0, mode0, n0 = leg(0, 80, "net_tx")
+        net1, net0 = '"t":"net"' in out1, '"t":"net"' in out0
+        detail = {"nr 1": {"rx_nr": d1["rep_rx_nr"], "rx": d1["rep_rx"], "net_tx": d1["net_tx"], "s": el1,
+                           "REMOTE": mode1, "tries": n1, "phone got NETWORK": net1},
+                  "nr 0": {"rx": d0["rep_rx"], "rx_nr": d0["rep_rx_nr"], "net_tx": d0["net_tx"], "s": el0,
+                           "REMOTE": mode0, "tries": n0, "phone got NETWORK": net0},
+                  "nc": [out1[:80], out0[:80]]}
+        if "busy" in (mode1, mode0):
+            return "BLOCKED", dict(detail, why="a REMOTE REPORT fell in every window: the phone's REPORT not separable")
+        if mode1 == "quiet":
+            ok1 = d1["rep_rx_nr"] == 1 and d1["rep_rx"] == 0 and d1["net_tx"] == 0 and not net1
+        else:
+            ok1 = d1["rep_rx_nr"] == 1 and not net1
+        if mode0 == "quiet":
+            ok0 = d0["rep_rx"] == 1 and d0["rep_rx_nr"] == 0 and d0["net_tx"] == 1
+        else:
+            ok0 = d0["rep_rx"] >= 1 and d0["rep_rx_nr"] == 0 and net0
+        return ok1 and ok0, detail
+    check("meshgw A7b nr flag from a LAN client: nr 1 counted without a NETWORK reply, nr 0 answered", t)
+
+
+def mg_a14():
+    """A14 (slow): gateway 1 ignored on REMOTE for 330 s: kept at first, released at 300 s (inert,
+    back to the DHCP gateway .1), selected again soon after the fault ends."""
+    name = "meshgw A14 release and return: gw1 ignored -> kept, released at 300 s, selected again after"
+    if os.environ.get("HIL_MESHGW_SLOW") != "1":
+        record(name, "SKIP", "slow case: set HIL_MESHGW_SLOW=1")
+        return
+
+    def t():
+        up0 = mg_uptime(REMOTE)
+        sw0 = msm(REMOTE).get("switches", 0)
+        out = {}
+        try:
+            out["fault"] = mcmd(REMOTE, "fault ignore 1 330")
+            t0 = time.time()
+            m, el = mg_wait(REMOTE, lambda x: (mgw(x, 1) or {}).get("state") == "ignored", 2, "gw1 ignored")
+            out["ignored after s"] = el
+            kept = m.get("selected") == MG_GW1 and m.get("switches", 0) == sw0
+            m2, _ = mg_wait(REMOTE, lambda x: x.get("selected") is None, 320, "released", period=1)
+            rel = round(time.time() - t0, 1)
+            gw = mg_routing(REMOTE)[0]
+            out.update({"kept at first": kept, "released after s": rel, "active": m2.get("active"),
+                        "applied_gw": m2.get("applied_gw"), "wan.gw": gw})
+            okr = kept and 295 <= rel <= 306 and m2.get("active") is False and m2.get("applied_gw") == MG_GW1 \
+                and gw == MG_GW1
+            wait_end = max(0.0, 330 - (time.time() - t0))
+            time.sleep(wait_end)
+        finally:
+            mg_fault_clear(REMOTE)
+        m3, el3 = mg_wait(REMOTE, lambda x: mg_selected_gw1(x), 8, "gw1 selected again", period=0.5)
+        up1 = mg_uptime(REMOTE)
+        out.update({"selected again after s": el3, "REMOTE uptime": [up0, up1]})
+        return okr and up1 >= up0, out
+    check(name, t)
+
+def mg_wd_fails(st):
+    return ((st.get("halow") or {}).get("wd") or {}).get("fails")
+
+
+def mg_a10():
+    """A10: `mesh fault unreach 45` on REMOTE: the 4th failed gateway check sends one PREQ (no
+    other gateway to move to) instead of restarting; the fault ends before two more checks fail,
+    so there is no reboot, and the checks pass again."""
+    def t():
+        m0 = msm(REMOTE)
+        if not mg_selected_gw1(m0):
+            return False, {"precondition": "REMOTE has not selected gateway 1", "selected": m0.get("selected")}
+        d = mdelta(m0)
+        up0 = mg_uptime(REMOTE)
+        out = {}
+        try:
+            out["fault"] = mcmd(REMOTE, "fault unreach 45")
+            t0 = time.time()
+            m, el = mg_wait(REMOTE, lambda x: d(x)["preqs"] >= 1, 60, "a PREQ (wd.preqs)", period=2)
+            out["PREQ after s"] = el
+            out["gw1 state at the PREQ"] = (mgw(m, 1) or {}).get("state")
+            time.sleep(max(0.0, 80 - (time.time() - t0)))
+        finally:
+            out["clear"] = mg_fault_clear(REMOTE)
+        st, fails = None, None
+        for _ in range(6):   # the next passing check (every 10 s) zeroes the count
+            try:
+                st = REMOTE.serial_json("status")
+                fails = mg_wd_fails(st)
+                if fails == 0:
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(3)
+        el_all = time.time() - t0
+        up1 = (st or {}).get("sys", {}).get("uptime", 0) if st else mg_uptime(REMOTE)
+        m2 = msm(REMOTE)
+        dd = d(m2)
+        no_reboot_ = up1 >= up0 + el_all - 10
+        out.update({"preqs": dd["preqs"], "reselects": dd["reselects"], "halow.wd.fails at the end": fails,
+                    "REMOTE uptime": [up0, up1], "s since the fault": round(el_all, 1),
+                    "selected": m2.get("selected"), "gw1 state": (mgw(m2, 1) or {}).get("state")})
+        ok = dd["preqs"] >= 1 and dd["reselects"] == 0 and no_reboot_ and fails == 0 and mg_selected_gw1(m2)
+        return ok, out
+    check("meshgw A10 PREQ before restart: `mesh fault unreach 45` -> a PREQ within 60 s, no reselect, "
+          "no reboot over 80 s, link checks pass again", t)
+
+
+def mg_a10b():
+    """A10b (slow): `mesh fault unreach 90` on REMOTE (HaLow its only uplink): one PREQ, then, with
+    the PREQ already tried and no other gateway, the watchdog restart 45-70 s after the fault
+    starts; REMOTE comes back with gateway 1 selected."""
+    name = "meshgw A10b PREQ, then restart: `mesh fault unreach 90` -> PREQ, halow_wd restart at 45-70 s, gw1 again"
+    if os.environ.get("HIL_MESHGW_SLOW") != "1":
+        record(name, "SKIP", "slow case: set HIL_MESHGW_SLOW=1")
+        return
+    try:
+        st0 = REMOTE.serial_json("status")
+    except Exception as e:  # noqa: BLE001
+        record(name, "BLOCKED", f"could not read REMOTE status for the wan.multi precondition: {type(e).__name__}: {e}")
+        return
+    if (st0.get("wan") or {}).get("multi"):
+        record(name, "BLOCKED", "REMOTE has several uplinks (wan.multi): the restart would be held for up to 600 s")
+        return
+
+    def t():
+        m0 = msm(REMOTE)
+        if not mg_selected_gw1(m0):
+            return False, {"precondition": "REMOTE has not selected gateway 1", "selected": m0.get("selected")}
+        d = mdelta(m0)
+        out = {}
+        up0 = mg_uptime(REMOTE)
+        try:
+            out["fault"] = mcmd(REMOTE, "fault unreach 90")
+            t0 = time.time()
+            u_set = up0   # uptime at the fault (read just before it: "at" may run ~2 s long)
+            m, el = mg_wait(REMOTE, lambda x: d(x)["preqs"] >= 1, 45, "a PREQ (wd.preqs)", period=2)
+            dd = d(m)
+            out.update({"PREQ after s": el, "preqs": dd["preqs"], "reselects": dd["reselects"]})
+            okp = dd["preqs"] == 1 and dd["reselects"] == 0
+            # the restart: REMOTE's uptime goes back (the console is away while it boots)
+            last, st, end = up0, None, time.time() + 150
+            while time.time() < end:
+                try:
+                    s_ = REMOTE.serial_json("status", fast=True)
+                    u = s_["sys"]["uptime"]
+                    if u < last:
+                        st = s_
+                        break
+                    last = u
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(2)
+        finally:
+            mg_fault_clear(REMOTE)   # gone with the restart anyway
+        if st is None:
+            out["restart"] = "none within 150 s"
+            return False, out
+        lr = (st.get("sys") or {}).get("last_restart") or {}
+        at = (lr.get("uptime_s") or 0) - u_set
+        restarts = ((st.get("halow") or {}).get("wd") or {}).get("restarts")
+        out.update({"last_restart": lr, "restart s after the fault": at, "halow.wd.restarts at the first read": restarts})
+        okr = lr.get("cause") == "halow_wd" and 45 <= at <= 72 and restarts in (0, 1)
+        m2, el2 = mg_wait(REMOTE, mg_selected_gw1, 60, "gw1 selected after the restart", period=2)
+        out["gw1 selected s after boot"] = el2
+        try:
+            remote_link(120)
+        except Exception as e:  # noqa: BLE001
+            out["remote_link"] = f"{type(e).__name__}: {e}"
+        return okp and okr, out
+    check(name, t)
+
+
+def mg_peer_gone(st, mac):
+    hl = st.get("halow") or {}
+    peers = {(p.get("mac") or "").upper() for p in hl.get("peers") or []}
+    return not hl.get("connected") or mac.upper() not in peers
+
+
+def mg_a11(base_mac):
+    """A11: BASE restarts; REMOTE is sampled every ~2 s until BASE answers again. The link drops
+    (BASE's MAC leaves REMOTE's peers, or REMOTE disconnects), yet REMOTE keeps its address and
+    gateway 1, and a renew afterwards is ACKed by BASE."""
+    name = "meshgw A11 link flap keeps the address: BASE restarts -> REMOTE IP, addr_changes, gw1 kept; renew ACKed"
+
+    def t():
+        m0 = msm(REMOTE)
+        ip0 = mg_routing(REMOTE)[3]
+        bup0 = mg_uptime(BASE)
+        rup0 = mg_uptime(REMOTE)
+        out = {"REMOTE ip before": ip0}
+        BASE.serial("reboot", wait=0.5)
+        t0, flap, back = time.time(), None, None
+        while time.time() - t0 < 180:
+            try:
+                sr = REMOTE.serial_json("status", fast=True)
+                if flap is None and mg_peer_gone(sr, base_mac):
+                    flap = round(time.time() - t0, 1)
+            except Exception:  # noqa: BLE001
+                pass
+            if time.time() - t0 > 6:
+                try:
+                    sb = BASE.serial_json("status", tries=1, fast=True)
+                    if sb["sys"]["uptime"] < bup0 and (msm(BASE) or {}).get("multi") is True:
+                        back = round(time.time() - t0, 1)
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(1)
+        out.update({"link dropped at s": flap, "BASE back at s": back})
+        if back is None:
+            return False, out
+        m, el = mg_wait(REMOTE, lambda x: mg_selected_gw1(x) and (mgw(x, 1) or {}).get("state") == "selected",
+                        60, "gw1 selected and fresh on REMOTE", period=2)
+        ip1 = mg_routing(REMOTE)[3]
+        ch = mdelta(m0)(m)["addr_changes"]
+        # "selected" comes from BASE's group-addressed announcements: unicast to BASE also needs the
+        # peer link back (a user's renew right after a restart may still find no mesh path; the
+        # firmware then reports "renew pending" and retries for 20 s while it asks for the path)
+        t_peer = time.time()
+        def peer_gone():   # a console reply lost while REMOTE restarts to re-peer counts as gone
+            try:
+                return mg_peer_gone(REMOTE.serial_json("status"), base_mac)
+            except Exception:  # noqa: BLE001
+                return True
+        while time.time() - t_peer < 30 and peer_gone():
+            time.sleep(2)
+        out["BASE peer back after s"] = round(time.time() - t_peer, 1) if not peer_gone() else "not back in 30 s"
+        acks0 = (msm(BASE).get("dhcp") or {}).get("acks", 0)
+        try:
+            out["renew"] = mcmd(REMOTE, "renew")
+        except RuntimeError as e:   # REMOTE restarting to re-peer: its boot DHCP is ACKed instead
+            out["renew"] = f"not sent: {e}"
+        def restarted():   # REMOTE's uptime went back (a restart since the test began)
+            try:
+                st_ = REMOTE.serial_json("status")
+            except Exception:  # noqa: BLE001
+                return None
+            up_ = st_["sys"]["uptime"]
+            return st_ if (up_ < rup0 or up_ + 8 < rup0 + (time.time() - t0)) else False
+        # 90 s: with a stale peer link REMOTE restarts to re-peer (2 fresh failed checks, ~30-40 s after
+        # it saw BASE restart); its DHCP after that boot (the kept address, A11b's path) is ACKed then
+        try:
+            mb, el2 = mg_wait(BASE, lambda x: (x.get("dhcp") or {}).get("acks", 0) > acks0, 90, "BASE acks the renew")
+        except TimeoutError as e:
+            if not restarted():   # what the point saw (diagnosis): the renew's lwIP result, PREQs, memory
+                sr = REMOTE.serial_json("status")
+                mm = msm(REMOTE) or {}
+                raise TimeoutError(f"{e}; REMOTE: " + json.dumps({
+                    "renew": mm.get("renew"), "path": mm.get("path"), "wd": mm.get("wd"),
+                    "uptime": (sr.get("sys") or {}).get("uptime"), "peers": (sr.get("halow") or {}).get("peers"),
+                    "mem": {k: v for k, v in ((sr.get("sys") or {}).get("mem") or {}).items() if "halow" in k or "int_" in k}},
+                    default=str)[:1500]) from None
+            el2 = None
+        out["renew result"] = {k: (msm(REMOTE) or {}).get(k) for k in ("renew", "path")}
+        out.update({"gw1 fresh after s": el, "REMOTE ip after": ip1, "addr_changes": ch, "renew ACKed after s": el2})
+        # A restart of REMOTE meanwhile: only the re-peer restart (last_restart "mesh_repeer") is
+        # right here; the watchdog ladder's (halow_wd) means the re-peer did not run. Counters reset
+        # with a boot, and the kept IP then comes from dhcpkeep (A11b's path).
+        sr2 = restarted()
+        if sr2:
+            rup1 = sr2["sys"]["uptime"]
+            lr = sr2["sys"].get("last_restart") or {}
+            out.update({"REMOTE uptime before/after": [rup0, rup1], "last_restart": lr,
+                        "REMOTE restarted s after BASE was back": round(time.time() - rup1 - (t0 + back), 1)})
+            if lr.get("cause") != "mesh_repeer":
+                return False, dict(out, note=f"REMOTE restarted ({lr.get('cause')}), not the re-peer restart")
+            m2, el3 = mg_wait(REMOTE, lambda x: mg_selected_gw1(x) and (mgw(x, 1) or {}).get("state") == "selected",
+                              90, "gw1 selected on REMOTE after its re-peer restart", period=3)
+            ip2 = mg_routing(REMOTE)[3]
+            out.update({"gw1 again after s": el3, "REMOTE ip after re-peer": ip2})
+            return (bool(ip0) and ip2 == ip0,
+                    dict(out, note="stale mesh peer link after BASE's restart: REMOTE re-peered by restarting"))
+        ok = bool(ip0) and ip1 == ip0 and ch == 0 and mg_selected_gw1(m)
+        if ok and flap is None:
+            return "INFO", dict(out, note="no link flap observed")
+        return ok, out
+    check(name, t)
+    try:
+        phone_join_base()
+    except Exception as e:  # noqa: BLE001
+        record("meshgw A11 phone back on BASE's AP", "INFO", f"{type(e).__name__}: {e}")
+
+
+def mg_a11b():
+    """A11b (slow): REMOTE restarts and keeps its address (dhcpkeep), selects gateway 1 again within
+    60 s, and its boot started with DISCOVER: BASE's naks, drop_slice and drop_other stay."""
+    name = "meshgw A11b point restart keeps the address: same IP, gw1 within 60 s, BASE naks/drop_slice/drop_other D0"
+    if os.environ.get("HIL_MESHGW_SLOW") != "1":
+        record(name, "SKIP", "slow case: set HIL_MESHGW_SLOW=1")
+        return
+
+    def t():
+        ip0 = mg_routing(REMOTE)[3]
+        b0 = msm(BASE)
+        up0 = mg_uptime(REMOTE)
+        REMOTE.serial("reboot", wait=0.5)
+        time.sleep(8)
+        st = remote_link(180)
+        up1 = st["sys"]["uptime"]
+        m, el = mg_wait(REMOTE, mg_selected_gw1, 60, "gw1 selected after the restart", period=2)
+        ip1 = halow_ip(REMOTE.serial_json("status"))
+        db = mdelta(b0)(msm(BASE))
+        out = {"REMOTE ip": [ip0, ip1], "REMOTE uptime": [up0, up1], "gw1 selected after s": el,
+               "BASE naks / drop_slice / drop_other": [db["naks"], db["drop_slice"], db["drop_other"]]}
+        ok = bool(ip0) and ip1 == ip0 and up1 < up0 and db["naks"] == 0 and db["drop_slice"] == 0 and db["drop_other"] == 0
+        return ok, out
+    check(name, t)
+
+
+def mg_static_uplink(base_cfg):
+    """HIL_MESHGW_REMOTE_UPLINK=static: (settings, None) or (None, why not). Nothing is printed."""
+    w = base_cfg.get("wifi") or {}
+    ssid = os.environ.get("HIL_UPLINK_SSID") or w.get("sta_ssid") or ""
+    pw = secret(os.environ.get("HIL_UPLINK_PASS") or w.get("sta_pass") or "")
+    cidr, gw = os.environ.get("HIL_MESHGW_REMOTE_IP", ""), os.environ.get("HIL_MESHGW_REMOTE_GW", "")
+    if not ssid:
+        return None, "static uplink: set HIL_UPLINK_SSID (BASE has no wifi.sta_ssid to borrow)"
+    try:
+        itf = ipaddress.ip_interface(cidr)
+        ipaddress.ip_address(gw)
+    except ValueError:
+        return None, "static uplink: set HIL_MESHGW_REMOTE_IP (CIDR, e.g. a.b.c.d/24) and HIL_MESHGW_REMOTE_GW"
+    if "/" not in cidr or ipaddress.ip_address(gw) not in itf.network:
+        return None, "static uplink: HIL_MESHGW_REMOTE_IP needs a prefix that contains HIL_MESHGW_REMOTE_GW"
+    return {"ssid": ssid, "pass": pw, "ip": str(itf.ip), "mask": str(itf.network.netmask), "gw": gw}, None
+
+
+def mg_setup_b(radio, base_wifi, static=None):
+    """Setup B: REMOTE becomes numbered gateway 2 with a Wi-Fi client uplink: on BASE's AP over DHCP,
+    or (static: mg_static_uplink's settings) on the upstream network with a fixed address."""
+    p = gw_patch(2, radio)
+    if static:
+        wifi = {"mode": "apsta", "sta_ssid": static["ssid"], "sta_pass": static["pass"]}
+        ifw = {"dhcp": False, "ip": static["ip"], "mask": static["mask"], "gw": static["gw"], "dns1": static["gw"]}
+    else:
+        wifi = {"mode": "apsta", "ap_channel": base_wifi["ap_channel"], "sta_ssid": base_wifi["ap_ssid"],
+                "sta_pass": os.environ.get("HIL_BASE_AP_PASS", "halowsetup")}
+        ifw = {"dhcp": True}
+    p.update({"wifi": wifi, "wan": {"order": ["eth", "halow", "wifi"], "ifs": {"wifi": ifw}}, "eth": REMOTE_ETH})
+    p["sys"].update({"dns_proxy": True, "wan_watchdog_min": 0})
+    REMOTE.serial_apply(p, wait=30)
+    t0 = time.time()
+    while True:
+        try:
+            st = REMOTE.serial_json("status")
+            m = (st.get("halow") or {}).get("mesh") or {}
+            if m.get("multi") is True and st["wan"].get("up"):
+                break
+        except Exception:  # noqa: BLE001
+            pass
+        if time.time() - t0 > 120:
+            raise TimeoutError("REMOTE did not come up as numbered gateway 2 with its Wi-Fi uplink in 120 s")
+        time.sleep(4)
+    mg_wait(BASE, lambda x: (mgw(x, 2) or {}).get("state") == "fresh", 30, "gateway 2 fresh on BASE")
+
+
+def mg_b1(base_mac, base_host, rem_mac, rem_host):
+    def t():
+        mb, mr = msm(BASE), msm(REMOTE)
+        sb, sr = BASE.serial_json("status"), REMOTE.serial_json("status")
+        g2, g1 = mgw(mb, 2) or {}, mgw(mr, 1) or {}
+
+        def is_(g, gid, ip, mac, pool, name):
+            return (g.get("id") == gid and g.get("ip") == ip and (g.get("mac") or "").upper() == mac.upper()
+                    and g.get("pool") == pool and g.get("name") == name)
+        peers_b = {(p.get("mac") or "").upper() for p in sb["halow"].get("peers", [])}
+        peers_r = {(p.get("mac") or "").upper() for p in sr["halow"].get("peers", [])}
+        hc = http_mesh(BASE).get("conflict")
+        ok = (mb.get("share") == [100, 124] and mb.get("pool") == [100, 124] and mr.get("share") == [125, 149]
+              and mr.get("pool") == [125, 149]
+              and is_(g2, 2, "192.168.150.2", rem_mac, [125, 149], rem_host)
+              and is_(g1, 1, "192.168.150.1", base_mac, [100, 124], base_host)
+              and mb.get("conflicts") == [] and mr.get("conflicts") == [] and hc == ""
+              and rem_mac.upper() in peers_b and base_mac.upper() in peers_r)
+        return ok, {"BASE": {"share": mb.get("share"), "pool": mb.get("pool"), "gw2": g2, "conflicts": mb.get("conflicts")},
+                    "REMOTE": {"share": mr.get("share"), "pool": mr.get("pool"), "gw1": g1,
+                               "conflicts": mr.get("conflicts")},
+                    "HTTP conflict": hc, "peered": [rem_mac.upper() in peers_b, base_mac.upper() in peers_r]}
+    check("meshgw B1 disjoint pools: gateways 1 and 2 list each other, no conflicts, peered", t)
+
+
+def mg_b2():
+    def t():
+        def diag(R):   # send counters and the low-memory guard, to tell lost-in-air from not-sent
+            try:
+                st = R.serial_json("status")
+            except Exception:  # noqa: BLE001
+                return {}
+            mem = (st.get("sys") or {}).get("mem") or st.get("mem") or {}
+            ann = ((st.get("halow") or {}).get("mesh") or {}).get("announce") or {}
+            peers = (st.get("halow") or {}).get("peers") or []
+            return {"tx": ann.get("tx"), "tx_err": ann.get("tx_err"), "cb_fail": ann.get("cb_fail"),
+                    "int_free": mem.get("int_free"), "int_min": mem.get("int_min"),
+                    "tx_lowmem": mem.get("halow_tx_dropped_lowmem"), "rx_lowmem": mem.get("halow_rx_dropped_lowmem"),
+                    "peer_rssi": [p_.get("rssi") for p_ in peers if isinstance(p_, dict)]}
+        d0 = {"BASE": diag(BASE), "REMOTE": diag(REMOTE)}
+        b0, r0 = msm(BASE), msm(REMOTE)
+        t0, ages = time.time(), []
+        while time.time() - t0 < 30:
+            time.sleep(5)
+            try:
+                ages.append(((mgw(msm(BASE), 2) or {}).get("age_s"), (mgw(msm(REMOTE), 1) or {}).get("age_s")))
+            except (RuntimeError, ValueError):
+                pass
+        b1, r1 = msm(BASE), msm(REMOTE)
+        drb, drr = mg_rx(b1) - mg_rx(b0), mg_rx(r1) - mg_rx(r0)
+        ok = drb >= 4 and drr >= 4 and ages and all(a is not None and a <= 12 for p in ages for a in p)
+        d1 = {"BASE": diag(BASE), "REMOTE": diag(REMOTE)}
+        return ok, {"BASE rx delta": drb, "REMOTE rx delta": drr, "ages [gw2 on BASE, gw1 on REMOTE]": ages,
+                    "loss_pct": [(mgw(b1, 2) or {}).get("loss_pct"), (mgw(r1, 1) or {}).get("loss_pct")],
+                    "diag before": d0, "diag after": d1}
+    check("meshgw B2 announcements between gateways: both hear each other every ~5 s", t)
+
+
+def mg_b4(case, fault, kind, dhcp_same=False):
+    """B4a-c: a fault on REMOTE's announcement raises a conflict on BASE (status and HTTP), which clears
+    within 60 s after the fault expires; BASE does not restart."""
+    def t():
+        up0 = mg_uptime(BASE)
+        m0 = msm(BASE)
+        d = mdelta(m0)
+        r = mcmd(REMOTE, f"fault {fault} 30")
+        t0 = time.time()
+        m, el = mg_wait(BASE, lambda x: kind in mg_kinds(x), 15, f"conflict {kind}")
+        hc = http_mesh(BASE).get("conflict")
+        left = max(0.0, 30 - (time.time() - t0))
+        m2, el2 = mg_wait(BASE, lambda x: x.get("conflicts") == [] and x.get("conflict") == "", left + 60,
+                          "conflicts cleared")
+        hc2 = http_mesh(BASE).get("conflict")
+        up1 = mg_uptime(BASE)
+        dd = d(m2)
+        dh = {k: v for k, v in dd.items() if MG_KEYS.get(k, "").startswith("dhcp.") and v}   # REPORT counters move
+        ok = bool(hc) and hc2 == "" and up1 >= up0 and (not dhcp_same or not dh)
+        return ok, {"fault": r, "raised after s": el, "kinds": sorted(mg_kinds(m)), "conflict": m.get("conflict"),
+                    "HTTP conflict": hc, "cleared after s": round(el + el2, 1), "HTTP after": hc2,
+                    "BASE uptime": [up0, up1], "DHCP counter deltas": dh}
+    check(f"meshgw {case}", t)
+
+
+MG_SAVE_HALOW = ("mode", "mesh_gw_id", "mesh_prio", "mesh_select", "mesh_failback_s", "mesh_peers", "lan")
+MG_TIER_A = ("A0", "A0b", "A1", "A2", "A3", "A3b", "A4a", "A4b", "A5", "A5b", "A6a", "A6b", "A7", "A10", "A10b",
+             "A11", "A11b", "A14")
+MG_TIER_A_BASE = ("A7b", "A8", "A8b", "console ping")   # tier A legs that need BASE only (A7b: and the phone)
+MG_TIER_B = ("B1", "B2", "B4a", "B4b", "B4c", "B3")
+
+
+def mg_remote_restore(rc):
+    """REMOTE's saved keys (its console config rc, passwords registered as secrets) plus the bench Ethernet."""
+    for blk, k in (("wifi", "sta_pass"), ("wifi", "ap_pass"), ("halow", "pass")):
+        secret((rc.get(blk) or {}).get(k))
+    h, w = rc.get("halow") or {}, rc.get("wifi") or {}
+    return {"halow": {k: h[k] for k in MG_SAVE_HALOW + ("region", "channel", "bw", "fail_s") if k in h},
+            "wifi": {k: w[k] for k in ("mode", "sta_ssid", "sta_pass", "ap_channel") if k in w},
+            "wan": {k: rc["wan"][k] for k in ("order", "ifs") if k in (rc.get("wan") or {})},
+            "sys": {k: rc["sys"][k] for k in ("dns_proxy", "wan_watchdog_min", "remote_admin") if k in (rc.get("sys") or {})},
+            "eth": REMOTE_ETH}
+
+
+def g_meshgw():
+    """Several gateways on one mesh (F3). Run by name only (it reconfigures BASE and REMOTE).
+    Tier A: A0/A0b with BASE a classic mesh gateway and REMOTE a mesh point (selection off, then auto);
+    then BASE numbered gateway 1 with REMOTE following it: A1, A2, the selection (A3, A3b over HTTP),
+    the internet flag (A4a with the pin leg; A4b needs internet through BASE's uplink), a silent and a
+    misannouncing gateway kept (A5, A5b), foreign gateway writes and a renew (A6a, A6b), the client
+    list (A7), the gateway watchdog ladder (A10; A10b slow), a BASE restart and (slow) a REMOTE restart
+    that keep REMOTE's address (A11, A11b), the release (A14, slow), the REPORT nr flag from the phone
+    (A7b), the DHCP filter by injection (A8, A8b) and the console ping. Tier B: REMOTE numbered gateway 2 (Wi-Fi client uplink on BASE's AP, or with
+    HIL_MESHGW_REMOTE_UPLINK=static on the upstream network with a fixed address): B1, B2,
+    B4a-c, the internet flag both ways (B3, needs internet). Both units are read over their consoles; BASE also over HTTP where a case says so. Without
+    several-gateway firmware on REMOTE only the BASE-alone legs run (A8, A8b, ping)."""
+    if "meshgw" not in sys.argv[1:]:
+        record("meshgw group", "SKIP", "run it by name: python tests/hil.py meshgw (it reconfigures BASE)")
+        return
+    ok, why = mg_support(BASE)
+    if not ok:
+        record("meshgw group", "SKIP", f"needs Heltec firmware with several-gateway mesh support on BASE ({why})")
+        return
+    okr, whyr = mg_support(REMOTE)
+    before = BASE.serial_json("config")
+    hl0 = before["halow"]
+    radio = {k: hl0[k] for k in ("region", "channel", "bw")}
+    restore = {"halow": {k: hl0[k] for k in MG_SAVE_HALOW if k in hl0},
+               "sys": {"dns_proxy": before["sys"]["dns_proxy"]}}
+    rbefore = REMOTE.serial_json("config") if okr else None
+    rchanged = False
+    base_host = before["sys"]["hostname"]
+    tiers = (os.environ.get("HIL_MESHGW_TIERS") or "ABCD").upper()
+    run_a, run_b = "A" in tiers, "B" in tiers
+    for t_, cases in (("A", MG_TIER_A + MG_TIER_A_BASE), ("B", MG_TIER_B)):
+        if t_ not in tiers:
+            for c in cases:
+                record(f"meshgw {c}", "SKIP", f"tier {t_} not in HIL_MESHGW_TIERS={tiers}")
+    if not okr:
+        for c in (MG_TIER_A if run_a else ()) + (MG_TIER_B if run_b else ()):
+            record(f"meshgw {c}", "SKIP",
+                   f"needs Heltec firmware with caps.mesh_gw_max >= 2 on BASE and REMOTE (REMOTE: {whyr})")
+    uplink = (os.environ.get("HIL_MESHGW_REMOTE_UPLINK") or "base-ap").lower()
+    static = None
+    if okr and run_b:   # preflight, before anything is changed
+        why_b = None
+        if uplink == "static":
+            static, why_b = mg_static_uplink(before)
+            if static and cping(BASE, static["ip"], 2) > 0:
+                why_b = "static uplink: something already answers at HIL_MESHGW_REMOTE_IP; pick a free address"
+                static = None
+        elif uplink != "base-ap":
+            why_b = f"HIL_MESHGW_REMOTE_UPLINK must be base-ap or static, not {uplink!r}"
+        if why_b:
+            record("meshgw tier B preflight", "BLOCKED", why_b)
+            for c in MG_TIER_B:
+                record(f"meshgw {c}", "SKIP", "tier B preflight blocked")
+            run_b = False
+    if not (run_a or (okr and run_b)):
+        return
+    online = False
+    if okr:   # [inet] legs (A4b, B3): does BASE's uplink reach the internet? (phone on BASE's AP)
+        try:
+            phone_join_base()
+            online = any(base_has_internet().values())
+        except Exception as e:  # noqa: BLE001
+            record("meshgw internet preflight", "INFO", f"{type(e).__name__}: {e}")
+        if not online:
+            record("meshgw internet preflight", "INFO", "BASE uplink has no internet: the [inet] legs are BLOCKED")
+
+    def apply_base(patch):
+        # without BASE.apply's wait for REMOTE's HaLow link, which is down while the modes differ
+        BASE.apply(patch, wait=False)
+        time.sleep(16)
+        phone_join_base()
+        BASE.wait_up(120)
+    try:
+        if okr:
+            rchanged = True
+        if okr and run_a:
+            try:
+                mg_a0(radio, hl0["lan"], hl0["lan"]["ip"], apply_base)
+            except Exception as e:  # noqa: BLE001
+                record("meshgw A0 setup: BASE classic mesh gateway, REMOTE a mesh point", False, f"{type(e).__name__}: {e}")
+        apply_base(gw_patch(1, radio))
+        try:
+            m, el = mg_wait(BASE, lambda x: x.get("multi") is True and (x.get("dhcp") or {}).get("layout_ok") is True,
+                            60, "numbered gateway with a recognised DHCP server")
+            record("meshgw setup: BASE is numbered gateway 1, DHCP filter on, server layout recognised", True,
+                   {"s": el, "share": m.get("share"), "pool": m.get("pool"), "udp_pcbs": m.get("udp_pcbs")})
+        except TimeoutError as e:
+            record("meshgw setup: BASE is numbered gateway 1, DHCP filter on, server layout recognised", False, str(e))
+            return
+        base_mac = BASE.serial_json("status")["halow"]["mac"]
+        if okr and run_a:
+            try:
+                REMOTE.serial("reboot", wait=1)   # setup A: the point's boot starts with DISCOVER
+                time.sleep(10)
+                remote_link(180)
+                mg_a1(base_mac)
+                mg_a2(base_mac, base_host)
+                mg_a3(online)
+                mg_a3b()
+                mg_a4a(online)
+                if online:
+                    mg_a4b()
+                else:
+                    record("meshgw A4b inet via the real probe", "BLOCKED", "BASE uplink has no internet")
+                mg_a5()
+                mg_a5b()
+                mg_a6a()
+                mg_a6b()
+                mg_a7(base_host, rbefore["sys"]["hostname"])
+                mg_a10()
+                mg_a10b()
+                mg_a11(base_mac)
+                mg_a11b()
+                mg_a14()
+            except Exception as e:  # noqa: BLE001
+                record("meshgw setup A: REMOTE follows numbered gateway 1", False, f"{type(e).__name__}: {e}")
+        if run_a:
+            mg_a7b()
+            mg_a8(BASE)
+            mg_a8b(BASE)
+            check("meshgw console ping: BASE pings the phone",
+                  lambda: (lambda n: (n >= 2, f"recv {n} of 3"))(cping(BASE, PHONE_IP(), 3)))
+            check("meshgw console ping: errors are reported",
+                  lambda: (lambda r: (r.startswith("ERR n must be 1-10"), r))(BASE.serial_reply("ping 127.0.0.1 11")))
+        if okr and run_b:
+            try:
+                mg_setup_b(radio, before["wifi"], static)
+            except Exception as e:  # noqa: BLE001
+                record("meshgw setup B: REMOTE is numbered gateway 2 with a Wi-Fi uplink, heard by BASE", False,
+                       f"{type(e).__name__}: {e}")
+                for c in MG_TIER_B:
+                    record(f"meshgw {c}", "SKIP", "setup B failed")
+                return
+            rst = REMOTE.serial_json("status")
+            rem_mac, rem_host = rst["halow"]["mac"], REMOTE.serial_json("config")["sys"]["hostname"]
+            mg_b1(base_mac, base_host, rem_mac, rem_host)
+            mg_b2()
+            mg_b4("B4a id clash: REMOTE announces number 1, BASE reports it and its DHCP counters stay", "id 1", "id",
+                  dhcp_same=True)
+            mg_b4("B4b address clash: REMOTE announces 192.168.150.1, BASE reports it", "ip 192.168.150.1", "ip")
+            mg_b4("B4c pool overlap: REMOTE announces .110-.130, BASE reports it", "slice 110 130", "slice")
+            mg_b3(online)
+    finally:
+        for R in ((BASE, REMOTE) if okr else (BASE,)):
+            for cmd in ("mesh fault none", "uplink fault wifi none", "mesh use auto", "mesh set failback cfg"):
+                try:
+                    R.serial_reply(cmd)
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            if rchanged:
+                REMOTE.serial_apply(mg_remote_restore(rbefore), wait=5)
+            apply_base(restore)
+            remote_link(180)
+        except Exception as e:  # noqa: BLE001
+            record("meshgw teardown: BASE and REMOTE restored, REMOTE linked", False, f"{type(e).__name__}: {e}")
+
+
 def g_multiwan():
     """REMOTE with two uplinks: HaLow client to BASE (first) and a Wi-Fi client backup joined to
     BASE's AP. BASE stays single-uplink and is only changed over its console here, because a web
@@ -1789,15 +3294,9 @@ def g_multiwan():
 
     # --- preflight (phone still on BASE's AP): does BASE's uplink reach the internet?
     phone_join_base()
-
-    def recv(host):
-        try:
-            return BASE.get(f"/api/ping?host={host}&count=2", timeout=40).json().get("recv", 0)
-        except Exception:  # noqa: BLE001
-            return 0
     # both default probe hosts: T1 counts every probe, and a host BASE's upstream does not
     # answer caps the share at 2/3 although both uplinks stay healthy
-    hosts_ok = {h: bool(recv(h)) for h in ("1.1.1.1", "8.8.8.8")}
+    hosts_ok = base_has_internet()
     online = any(hosts_ok.values())
     if not online:
         record("multiwan", "BLOCKED", "BASE uplink has no internet: reduced subset (T0, T2, T2b, T12, T13), internet probe off")
@@ -3346,7 +4845,7 @@ def mb_tier_baseline():
     ctx = MbCtx("baseline")
     units = [MbUnit("COM5", REMOTE.com)]
     if os.environ.get("HIL_XIAO_COM"):
-        units.append(MbUnit("XIAO", os.environ["HIL_XIAO_COM"], url=f"http://{os.environ.get('HIL_USB_IP', '192.168.170.1')}"))
+        units.append(MbUnit("XIAO", os.environ["HIL_XIAO_COM"], url=f"http://{usb_router_ip(os.environ['HIL_XIAO_COM'])}"))
     for U in units:
         ctx.run(U.name, "RAM baseline", lambda U=U: mb_baseline_unit(ctx, U))
 
@@ -4227,7 +5726,8 @@ def mb_tier_two(tier):
         R = MbUnit("H", hcom, url=os.environ.get("HIL_MB_H_URL"))
         board, backend, image, ram_key, usb = "rc32", "heltec", "rc32-heltec", "rc32/heltec/remote-single", False
     else:
-        R = MbUnit("R", os.environ.get("HIL_XIAO_COM", "COM22"), url=f"http://{os.environ.get('HIL_USB_IP', '192.168.170.1')}",
+        xcom = os.environ.get("HIL_XIAO_COM", "COM22")
+        R = MbUnit("R", xcom, url=f"http://{usb_router_ip(xcom)}",
                    http_status=True)
         board, backend, image, ram_key, usb = "xiao", "morse", "xiao-morse", "xiao/morse/remote-usb", True
     A, B = MbUnit("A", BASE.com), MbUnit("B", REMOTE.com)
@@ -5190,7 +6690,7 @@ def mb_tier_xiao_flash():
     record("multibase xiao_flash", "SKIP",
            "manual step, never run by hil.py: (1) only after tier f is green, and with the user's approval "
            "confirmed first; (2) HIL_MB_TIER=baseline with HIL_XIAO_COM set records the XIAO baseline before the flash; "
-           "(3) preferred: web OTA over the USB LAN (/api/ota at 192.168.170.1, NVS kept, PSRAM staging); (4) fallback: "
+           "(3) preferred: web OTA over the USB LAN (/api/ota at the XIAO's USB LAN address, NVS kept, PSRAM staging); (4) fallback: "
            "/api/usb/flashmode (or console `dfu`), then esptool 4.14 on COM20 with boot_app0 at 0xe000 and the app at "
            "0x10000 only: never the merged image, never erase, never a bootloader or partition write; (5) stop and ask "
            "on any anomaly; nothing whose recovery needs the BOOT/RESET buttons")
@@ -5236,15 +6736,171 @@ def g_multibase():
                 record(f"multibase {t} aborted", False, f"{type(e).__name__}: {e}")
 
 
+# ---------------------------------------------------------------------------
+# relay: HaLow stations of BASE reach each other (halow_relay.cpp), serial only
+# ---------------------------------------------------------------------------
+
+RELAY_KEYS = ("on", "isolate", "stas", "ucast", "bcast", "tx_err", "drop_post", "drop_nomem", "drop_busy",
+              "drop_off", "unknown_da", "skipped")
+
+
+def relay_json(R, cmd, tries=4):
+    """A read-only console command answered with one JSON line, asked again when the reply is damaged
+    or missing (the USB-Serial/JTAG console drops bytes)."""
+    err = None
+    for _ in range(tries):
+        try:
+            return R.serial_json(cmd)
+        except Exception as e:  # noqa: BLE001
+            err = e
+            time.sleep(1)
+    raise RuntimeError(f"{R.name} `{cmd}`: no JSON reply ({err})")
+
+
+def relay_ping(R, ip, count=5):
+    """R's console `ping <ip> <count>` (`OK {json}` or `ERR ...`). Side-effect free, so a lost reply is asked again."""
+    err = None
+    for _ in range(3):
+        out = R.serial(f"ping {ip} {count}", wait=count * 2.5 + 8,
+                       until=lambda b: _has_json_line(b) or re.search(rb"(?m)^(OK|ERR)\b.*\n", b) is not None)
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if line.startswith("OK "):          # console replies are "OK {json}"
+                line = line[3:].strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    j = json.loads(line)
+                except ValueError:
+                    continue
+                if "recv" in j or "error" in j:
+                    return j
+        err = out.strip()[-200:]
+        time.sleep(1)
+    raise RuntimeError(f"{R.name} ping {ip}: no reply ({err})")
+
+
+def relay_set_isolate(on):
+    """`config set {"halow":{"ap_isolate":on}}` on BASE's console. A change of this key alone applies
+    without a restart ("OK saved, applied"). The reply line can be lost, and sending the same value
+    again would be a no-change save, which reboots: so a missing reply is settled by reading the
+    config, never by sending again. Returns (applied live, detail)."""
+    r = BASE.serial_reply("config set " + json.dumps({"halow": {"ap_isolate": on}}), wait=6)
+    if r.startswith("OK saved, rebooting"):
+        relay_wait_base(150)
+        return False, f"BASE rebooted to apply ({r})"
+    if r and not r.startswith("OK saved"):
+        raise RuntimeError(f"BASE refused ap_isolate={on}: {r}")
+    cur = relay_json(BASE, "config")["halow"].get("ap_isolate")
+    if cur is not on:
+        raise RuntimeError(f"BASE ap_isolate is {cur} after setting {on} (reply: {r!r})")
+    return True, r or "reply lost, config shows the new value"
+
+
+def relay_wait_base(timeout):
+    """BASE back after a reboot: its console answers status with the HaLow AP running, and REMOTE is
+    associated again."""
+    time.sleep(8)
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if relay_json(BASE, "status", tries=1)["halow"].get("connected") and \
+                    halow_up(relay_json(REMOTE, "status", tries=1)):
+                time.sleep(5)
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(4)
+    raise TimeoutError("BASE / REMOTE not back after the reboot")
+
+
+def relay_counters(st):
+    r = st["halow"].get("relay") or {}
+    return {k: r.get(k) for k in RELAY_KEYS}
+
+
+def g_relay():
+    """REMOTE (COM5, a HaLow station of BASE) pings another station of BASE across the BASE's HaLow AP:
+    answered with halow.ap_isolate off (the station relay), not answered with it on. Serial only, no
+    phone. Run by name only (python tests/hil.py relay). HIL_RELAY_PEER: the station's HaLow IP to
+    ping (default: an authorized station of BASE with a HaLow lease that is not REMOTE, a XIAO first)."""
+    bst = relay_json(BASE, "status")
+    if bst["halow"].get("mode") != "ap" or "relay" not in bst["halow"]:
+        record("relay group", "SKIP", f"BASE is not a HaLow AP with the station relay (mode "
+               f"{bst['halow'].get('mode')}, relay {'present' if 'relay' in bst['halow'] else 'missing'})")
+        return
+    check("relay: BASE status has every halow.relay key", lambda: (
+        all(k in bst["halow"]["relay"] for k in RELAY_KEYS), relay_counters(bst)))
+    rst = relay_json(REMOTE, "status")
+    if not halow_up(rst):
+        record("relay group", "SKIP", "REMOTE is not associated with BASE over HaLow")
+        return
+    rmac, rip = (rst["halow"].get("mac") or "").upper(), halow_ip(rst)
+    peer = os.environ.get("HIL_RELAY_PEER", "")
+    if not peer:
+        auth = {(c.get("mac") or "").upper(): c for c in bst["halow"].get("clients", [])
+                if c.get("state") == "authorized"}
+        cands = [l for l in bst.get("leases", []) if l.get("iface") == "halow" and
+                 (l.get("mac") or "").upper() in auth and (l.get("mac") or "").upper() != rmac and l.get("ip") != rip]
+        cands.sort(key=lambda l: "xiao" not in (l.get("host") or "").lower())
+        if not cands:
+            record("relay group", "SKIP", f"no other authorized HaLow station of BASE with a lease (REMOTE {rip}); "
+                   "associate a second station (a XIAO) or set HIL_RELAY_PEER")
+            return
+        peer = cands[0]["ip"]
+        print(f"relay: REMOTE {rip} -> peer {peer} ({cands[0].get('host') or cands[0].get('mac')})", flush=True)
+    with mb_no_phone():
+        try:
+            if relay_json(BASE, "config")["halow"].get("ap_isolate") is True:
+                live, d = relay_set_isolate(False)
+                print(f"relay: ap_isolate was on, turned off first ({d})", flush=True)
+            before = relay_counters(relay_json(BASE, "status"))
+            check("relay: relay on with isolation off", lambda: (
+                before["on"] is True and before["isolate"] is False and (before["stas"] or 0) >= 2, before))
+            j = relay_ping(REMOTE, peer)
+            check(f"relay: REMOTE pings station {peer} across BASE (ap_isolate off)",
+                  lambda: ((j.get("recv") or 0) >= 2, j))
+            after = relay_counters(relay_json(BASE, "status"))
+            check("relay: BASE counted relayed unicast frames",
+                  lambda: ((after["ucast"] or 0) >= (before["ucast"] or 0) + 2, {"before": before, "after": after}))
+
+            live, d = relay_set_isolate(True)
+            check("relay: ap_isolate=true applies without a restart", lambda: (live, d))
+            time.sleep(2)
+            iso = relay_counters(relay_json(BASE, "status"))
+            check("relay: relay off with isolation on", lambda: (iso["on"] is False and iso["isolate"] is True, iso))
+            j = relay_ping(REMOTE, peer)
+            check(f"relay: REMOTE cannot ping station {peer} (ap_isolate on)", lambda: (j.get("recv") == 0, j))
+            iso2 = relay_counters(relay_json(BASE, "status"))
+            check("relay: nothing relayed while isolated",
+                  lambda: (iso2["ucast"] == iso["ucast"] and iso2["bcast"] == iso["bcast"], {"on": iso, "after": iso2}))
+        finally:
+            try:   # only when on: the same value again would be a no-change save, which reboots BASE
+                if relay_json(BASE, "config")["halow"].get("ap_isolate") is not False:
+                    live, d = relay_set_isolate(False)
+                    check("relay: ap_isolate=false restored without a restart", lambda: (live, d))
+            except Exception as e:  # noqa: BLE001
+                record("relay: ap_isolate=false restored", False, f"{type(e).__name__}: {e}")
+        time.sleep(2)
+        j = relay_ping(REMOTE, peer)
+        check(f"relay: REMOTE pings station {peer} again after the restore", lambda: ((j.get("recv") or 0) >= 2, j))
+        end = relay_counters(relay_json(BASE, "status"))
+        check("relay: no relay drops", lambda: (
+            not any(end[k] for k in ("tx_err", "drop_post", "drop_nomem", "drop_busy")), end))
+        record("relay: counters", "INFO", end)
+
+
 ALL = {"api": g_api, "validate": g_validate, "validate_morse": g_validate_morse, "net": g_net, "dns": g_dns,
        "clients": g_clients, "fwd": g_fwd, "e2e": g_e2e, "halow": g_halow, "wifi": g_wifi, "sys": g_sys, "ota": g_ota,
-       "stress": g_stress, "usb": g_usb, "multiwan": g_multiwan, "multibase": g_multibase}
+       "stress": g_stress, "usb": g_usb, "multiwan": g_multiwan, "multibase": g_multibase,
+       "meshgw": g_meshgw, "relay": g_relay}
 # groups that never use the phone (adb, its relays): a run of only these skips the phone preflight
-PHONELESS = {"multibase"}
+PHONELESS = {"multibase", "relay"}
+# groups that run only when named (they change BASE's settings and need a second HaLow station)
+BY_NAME = {"relay"}
 
 
 def main():
-    groups = sys.argv[1:] or list(ALL)
+    groups = sys.argv[1:] or [g for g in ALL if g not in BY_NAME]
     if not set(groups) <= PHONELESS:
         phone_join_base()          # preflight: phone on BASE's AP, routing over Wi-Fi
         relay(BASE.port, BASE.lan_ip)

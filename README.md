@@ -12,7 +12,11 @@ choose the role of each one in the browser.
 **[Releases](https://github.com/oshri-almog/HaLowRouter/releases)** · **[Hardware](hardware/README.md)** ·
 **[Firmware details](firmware/README.md)** · **[Test report](firmware/tests/TEST_REPORT.md)**
 
-![Overview page](docs/screenshots/01-overview.png)
+[![The web UI in the live demo: click to try it](docs/demo-overview.png)](https://oshri-almog.github.io/HaLowRouter/demo/)
+
+**[Try the live demo](https://oshri-almog.github.io/HaLowRouter/demo/)**: the real web UI running in your browser against a
+simulated router (an RC32 base unit or a XIAO adapter). Change settings, save and watch it reboot, scan, ping,
+upload firmware. Nothing leaves your browser; **Reset demo** starts over.
 
 ## Features
 
@@ -38,7 +42,8 @@ choose the role of each one in the browser.
 ## Quick start
 
 1. Open the **[web flasher](https://oshri-almog.github.io/HaLowRouter/)** in desktop Chrome or Edge,
-   connect the RC32 over USB-C and click **Connect & install**.
+   pick the hardware, optionally fill in all the settings first (they are flashed with the
+   firmware), connect the board over USB-C and click **Connect & install**.
 2. Join the Wi-Fi network `HaLowRouter-XXXX` (password `halowsetup`) and open http://192.168.4.1/
    (login `admin` / `admin`).
 3. Set your HaLow **region**, change the passwords, and pick a role in **Quick Setup**: *Base station*
@@ -54,23 +59,6 @@ or older accept it and lose HaLow, Wi-Fi and Ethernet until they are reflashed o
 ```
  Internet router ──eth── [RC32 Base station] ))) HaLow 902-928 MHz ((( [RC32 Remote] ──eth/Wi-Fi── devices
 ```
-
-## Screenshots
-
-| | | |
-|---|---|---|
-| [![Overview](docs/screenshots/01-overview.png)](docs/screenshots/01-overview.png) Overview | [![Clients](docs/screenshots/02-clients.png)](docs/screenshots/02-clients.png) Clients & Leases | [![Quick Setup](docs/screenshots/03-quick-setup.png)](docs/screenshots/03-quick-setup.png) Quick Setup |
-| [![HaLow](docs/screenshots/04-halow.png)](docs/screenshots/04-halow.png) Wi-Fi HaLow | [![Wi-Fi](docs/screenshots/05-wifi.png)](docs/screenshots/05-wifi.png) Wi-Fi 2.4 GHz | [![Ethernet](docs/screenshots/06-ethernet.png)](docs/screenshots/06-ethernet.png) Ethernet |
-| [![WAN](docs/screenshots/07-wan.png)](docs/screenshots/07-wan.png) WAN / Uplink | [![DHCP](docs/screenshots/08-dhcp-dns.png)](docs/screenshots/08-dhcp-dns.png) DHCP & DNS | [![Port forwarding](docs/screenshots/09-port-forwarding.png)](docs/screenshots/09-port-forwarding.png) Port Forwarding |
-| [![System](docs/screenshots/10-system.png)](docs/screenshots/10-system.png) System | [![Backup](docs/screenshots/11-backup-firmware.png)](docs/screenshots/11-backup-firmware.png) Backup & Firmware | [![Diagnostics](docs/screenshots/12-diagnostics.png)](docs/screenshots/12-diagnostics.png) Diagnostics |
-| [![Log](docs/screenshots/13-log.png)](docs/screenshots/13-log.png) System Log | [![Dark mode](docs/screenshots/01-overview-dark.png)](docs/screenshots/01-overview-dark.png) Dark mode | [![USB network](docs/screenshots/14-usb-network.png)](docs/screenshots/14-usb-network.png) USB network |
-
-**Try it: [live demo of the web UI](https://oshri-almog.github.io/HaLowRouter/demo/).** It is the real UI running in your browser against a
-simulated router (an RC32 base unit or a XIAO adapter): change settings, save and watch it reboot,
-scan, ping, upload firmware. Nothing leaves your browser; **Reset demo** starts over.
-
-The screenshots show the real UI served by `firmware/tools/mock_server.py` with sample data. Run
-`python firmware/tools/screenshots.py` to regenerate them.
 
 ## W5500 Ethernet hat
 
@@ -101,10 +89,10 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | `firmware/build.ps1` | Windows build/flash script: fetches arduino-cli, the Heltec core and the toolchain |
 | `firmware/boards/xiao/` | XIAO ESP32S3 board files: variant header, partition table, the module's Morse Micro BCF |
 | `firmware/libraries/` | Vendored, pruned TinyUSB (USB network adapter), passed to the build with `--libraries` |
-| `firmware/tools/` | UI embedder, mock API server, screenshot script, serial console |
+| `firmware/tools/` | UI embedder, mock API server, demo builder, web flasher staging, serial console |
 | `firmware/tests/` | Hardware-in-the-loop test suite, logs and test report |
 | `hardware/` | W5500 hat: KiCad project, Gerbers, PDFs, renders, generator script |
-| `docs/` | Setup guide, screenshots, the web flasher and the live UI demo (GitHub Pages) |
+| `docs/` | Setup guide, the web flasher and the live UI demo (GitHub Pages) |
 
 ## Building
 

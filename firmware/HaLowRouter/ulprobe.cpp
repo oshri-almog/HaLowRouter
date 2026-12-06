@@ -239,8 +239,10 @@ void ulProbeInit() {
   if (!s_p) {
     // uplinksDecide then stays out of multi mode; the BASE selector sees the engine off
     bool multi = configUplinks(cfg) >= 2, bases = cfg.halow.mode == HALOW_STA && configHalowBases(cfg) > 0;
-    logf("uplinks: no memory for the health probes;%s%s%s", multi ? " only the first uplink will be used" : "",
-         multi && bases ? "," : "", bases ? " BASEs are judged by their link only" : "");
+    bool gw = !multi && configMeshGwNumbered(cfg);   // its probe-only mode stays off too
+    logf("uplinks: no memory for the health probes;%s%s%s%s", multi ? " only the first uplink will be used" : "",
+         multi && bases ? "," : "", bases ? " BASEs are judged by their link only" : "",
+         gw ? " the mesh gateway's internet is not probed" : "");
     return;
   }
   for (int k = 0; k < WAN_IF_COUNT; k++) {

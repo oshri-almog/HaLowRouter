@@ -22,6 +22,17 @@ void clientsLoop();    // from loop(): protocol, association refresh, DNS table
 // next 5 s scan, so its first requests already get the addresses kept across restarts (dhcpkeep.h).
 void clientsDhcpServerStarted();
 void clientsDhcpServerStartedT();   // the same, from the tcpip thread: hooks inline
+// Several gateways on one mesh (meshgw.cpp), tcpip thread only:
+struct udp_pcb;
+struct pbuf;
+// The hooked DHCP server of LAN lan (ClientIf) whose layout dhcpkeep recognises.
+bool clientsDhcpServerT(int lan, void **arg, struct udp_pcb **pcb);
+struct netif;
+// A hooked DHCP server serving netif n whose layout dhcpkeep does NOT recognise.
+bool clientsDhcpServerUnrecognisedT(struct netif *n);
+// Run a built request through that server's hook as if received on LAN lan; always frees p.
+// false: no such server.
+bool clientsDhcpInjectT(int lan, struct pbuf *p);
 
 // A DHCP server handed out `ip` to `mac` (any task).
 void clientsNoteLease(uint8_t iface, const uint8_t mac[6], uint32_t ip);
@@ -37,6 +48,10 @@ String clientsJson();   // GET /api/clients
 // Any task: the WAN now reaches another parent (e.g. the HaLow STA moved to another BASE).
 // The view learned from the old parent is dropped and a REPORT goes to the new one at once.
 void clientsUplinkChanged();
+
+// REPORT counters (loop task): out[0] REPORTs received with nr 0, [1] with nr 1, [2] NETWORK
+// replies sent, [3] REPORTs sent to an nr-0 destination (our gateway), [4] to an nr-1 one.
+void clientsReportStats(uint32_t out[5]);
 
 // Keep [A-Za-z0-9-], map '_' and ' ' to '-', drop everything else, stop at the
 // first '.', trim '-' at both ends, at most CLIENT_HOST_MAX characters.

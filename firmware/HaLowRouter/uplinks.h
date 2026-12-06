@@ -46,11 +46,17 @@ UlFault uplinksFaultOf(WanIf w);   // any task: the test fault on that uplink
 // For the HaLow link watchdog (netmgr.cpp), loop task:
 WanIf uplinksOtherHealthy(WanIf w);   // a healthy uplink other than w (the active one first), WAN_NONE if none
 bool uplinksHalowIsTop();       // no present uplink ahead of HaLow in wan.order is usable (healthy or being checked)
+// Probe-only mode: a numbered mesh gateway (configMeshGwNumbered) outside multi mode still
+// probes its present uplinks and keeps their states (no selection, standby, refusal or pin),
+// so it can announce whether it has internet. Loop task only:
+bool uplinksProbeOnly();        // the engine runs in probe-only mode
+bool uplinksProbeActive();      // the engine runs (multi or probe-only), the internet probe is on and a probe round can run
+int8_t uplinksInetAny();        // 1 a present uplink is healthy; -1 one is still being checked (or its probes stalled); else 0
 // loop task: pin the active uplink ("auto" clears the pin; runtime only), or set a test fault
 // (RAM only, ends after secs, mode "none" clears it). false with the reason in err.
 bool uplinksUse(const char *iface, String &err);
 bool uplinksFault(const char *iface, const char *mode, uint32_t secs, String &err);
-// netStatusJson, multi mode: the engine's wan.* keys and the "uplinks" entries
+// netStatusJson, multi or probe-only mode: the engine's wan.* keys and the "uplinks" entries
 void uplinksStatusJson(cJSON *wan, cJSON *uplinks);
 // Serial `uplink [use <eth|halow|wifi|auto> | fault <if> <none|link|gw|inet> [secs]]` (args
 // after "uplink"): "OK <json>" or "ERR <reason>"
@@ -68,6 +74,9 @@ static inline bool uplinksWifiWantedAtBoot() { return true; }
 static inline UlFault uplinksFaultOf(WanIf) { return ULF_NONE; }
 static inline WanIf uplinksOtherHealthy(WanIf) { return WAN_NONE; }
 static inline bool uplinksHalowIsTop() { return true; }
+static inline bool uplinksProbeOnly() { return false; }   // no numbered mesh gateway on this backend
+static inline bool uplinksProbeActive() { return false; }
+static inline int8_t uplinksInetAny() { return 0; }
 static inline bool uplinksUse(const char *, String &err) {   // the web UI's "Use now"
   err = "not available on this firmware (one uplink only)";
   return false;

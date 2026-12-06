@@ -17,6 +17,7 @@ static_assert(LWIP_NETIF_LINK_CALLBACK == 1, "struct netif layout must match the
 #include <esp_heap_caps.h>
 #include "cJSON.h"
 #include "clients.h"
+#include "halow_relay.h"
 
 static const uint32_t ANTIFLAP_MS = 10000;        // at most one automatic switch per 10 s
 static const uint32_t BOOT_FAILBACK_MS = 90000;   // failback without a hold this long after the start
@@ -46,9 +47,11 @@ struct UlEngine {
   bool booting;           // within BOOT_FAILBACK_MS of the start
 };
 
-// Allocated (PSRAM first) only with 2+ configured uplinks and kept only in multi mode, so a
-// single-uplink unit pays a pointer.
+// Allocated (PSRAM first) only with 2+ configured uplinks or on a numbered mesh gateway, and
+// kept only in multi or probe-only mode, so a single-uplink unit pays a pointer.
 static UlEngine *s_eng = nullptr;
+// Probe-only mode (uplinks.h): states only. The engine pointer alone no longer means multi.
+static bool s_probeOnly = false;
 static volatile bool s_filterPending = false, s_kick = false;
 // Per uplink (wanIdx). The test fault is read by the interface drivers' threads
 // (__wrap_tcpip_input), which also count the frames they drop; ulprobe.cpp keeps a mirror
@@ -90,9 +93,12 @@ static bool dropForFault(struct pbuf *p, struct netif *n, uint8_t f) {
 // into lwIP (linked with -Wl,--wrap=tcpip_input, Heltec builds): esp_netif gives the Wi-Fi
 // and Ethernet netifs tcpip_input as their input function, and the HaLow driver (mmnetif)
 // calls tcpip_input directly, so swapping netif->input never saw HaLow frames. A
-// pass-through unless a gw / inet test fault is set on the uplink the frame came in on.
+// pass-through unless a gw / inet test fault is set on the uplink the frame came in on, or
+// the frame is one the HaLow AP relays to another of its stations (halow_relay.h; on a BASE
+// the HaLow netif is a LAN, never one of the filtered uplinks).
 extern "C" err_t __real_tcpip_input(struct pbuf *p, struct netif *inp);
 extern "C" err_t __wrap_tcpip_input(struct pbuf *p, struct netif *inp) {
+  if (bssRelayInput(p, inp)) return ERR_OK;   // the relay took the frame (and frees it)
   if (s_filterWant) {
     for (int k = 0; k < WAN_IF_COUNT; k++) {
       if (s_filterNif[k] != inp) continue;
@@ -180,7 +186,8 @@ static void stateStep(UlEngine *e, int k, const UlProbeSnap &sn, uint32_t now) {
     bool linked = netUplinkLinked(w) && sn.ip;
     // A lease inside a LAN's subnet would shadow that LAN (and its hosts would pass as LAN
     // clients): never use it. A Wi-Fi client is also parked, then looks again after 10 min.
-    int lan = linked ? netLanOverlap(sn.ip, sn.mask) : -1;
+    // Multi mode only: probe-only mode watches the one uplink in use and never refuses it.
+    int lan = linked && g_ulMulti ? netLanOverlap(sn.ip, sn.mask) : -1;
     if (lan >= 0) {
       if (sn.ip != s.refusedIp) {
         s.refusedIp = sn.ip;
@@ -357,11 +364,12 @@ static void coldStandby(UlEngine *e, uint32_t now) {
 // the dns_setserver wrap must know which servers came from which uplink.
 void uplinksInit() {
   g_ulRecord = configUplinks(cfg) >= 2;
-  if (!g_ulRecord) return;
+  if (!g_ulRecord && !configMeshGwNumbered(cfg)) return;
   s_eng = (UlEngine *)(psramFound() ? heap_caps_calloc(1, sizeof(UlEngine), MALLOC_CAP_SPIRAM)
                                     : calloc(1, sizeof(UlEngine)));
   if (!s_eng) {
-    logf("uplinks: no memory for the uplink engine; only the first uplink will be used");
+    if (g_ulRecord) logf("uplinks: no memory for the uplink engine; only the first uplink will be used");
+    else logf("uplinks: no memory for the uplink engine; the mesh gateway's internet is not probed");
     return;
   }
   for (int k = 0; k < WAN_IF_COUNT; k++) {
@@ -381,7 +389,15 @@ void uplinksDecide() {
     if (netUplinkPresent(conf[i])) pres[np++] = conf[i];
   netSetActiveWan(np ? pres[0] : configWanIf(cfg));
   g_ulMulti = s_eng && ulProbeReady() && np >= 2;
-  if (g_ulMulti) {
+  // a numbered mesh gateway with one present uplink still probes it (its internet flag)
+  s_probeOnly = s_eng && ulProbeReady() && !g_ulMulti && np >= 1 && configMeshGwNumbered(cfg);
+  if (s_probeOnly) {
+    uint32_t now = millis();
+    s_eng->bootMs = now;
+    s_eng->lastTick = now - 1000;   // first tick on the first netLoop pass
+    logf("net: uplink probes on %s (mesh gateway internet flag, internet probe %s)", wanIfName(pres[0]),
+         configInetProbeOn(cfg) ? "on" : "off");
+  } else if (g_ulMulti) {
     uint32_t now = millis();
     s_eng->bootMs = now;
     s_eng->booting = true;
@@ -431,7 +447,7 @@ UlFault uplinksFaultOf(WanIf w) {
 
 WanIf uplinksOtherHealthy(WanIf w) {
   UlEngine *e = s_eng;
-  if (!e) return WAN_NONE;
+  if (!e || !g_ulMulti) return WAN_NONE;
   WanIf a = netActiveWan();
   if (a != w && tierOf(e, a) == 3) return a;
   for (int k = 0; k < WAN_IF_COUNT; k++)
@@ -443,10 +459,39 @@ WanIf uplinksOtherHealthy(WanIf w) {
 // absent (tiers 0-1) does not count, so HaLow is then the uplink the unit should be using.
 bool uplinksHalowIsTop() {
   UlEngine *e = s_eng;
-  if (!e) return true;
+  if (!e || !g_ulMulti) return true;
   for (int i = 0; i < WAN_IF_COUNT && cfg.ul.order[i] != WAN_HALOW; i++)
     if (tierOf(e, cfg.ul.order[i]) >= 2) return false;
   return true;
+}
+
+bool uplinksProbeOnly() { return s_probeOnly; }
+
+// A probe round can run on some present uplink: the probe core probes it and has its socket
+// (STALLED still counts: the rounds are expected, they just stopped for now).
+bool uplinksProbeActive() {
+  if (!s_eng || !(g_ulMulti || s_probeOnly) || !configInetProbeOn(cfg)) return false;
+  for (int k = 0; k < WAN_IF_COUNT; k++) {
+    if (!uplinksPresent(ulOf(k))) continue;
+    UlProbeEngine pe = ulProbeEngine(ulOf(k));
+    if (pe == ULP_OK || pe == ULP_STALLED) return true;
+  }
+  return false;
+}
+
+// A linked uplink stays CHECKING until ok_n rounds passed or fail_n failed, so "no verdict
+// yet" needs no test of its own. An uplink whose rounds stopped (STALLED) is not judged.
+int8_t uplinksInetAny() {
+  UlEngine *e = s_eng;
+  if (!e || !(g_ulMulti || s_probeOnly)) return 0;
+  int8_t r = 0;
+  for (int k = 0; k < WAN_IF_COUNT; k++) {
+    if (!uplinksPresent(ulOf(k))) continue;
+    if (ulProbeEngine(ulOf(k)) == ULP_STALLED) r = -1;
+    else if (e->s[k].st == ULS_HEALTHY) return 1;
+    else if (e->s[k].st == ULS_CHECKING) r = -1;
+  }
+  return r;
 }
 
 extern "C" void uplinksLoop(uint32_t now) {
@@ -467,8 +512,10 @@ extern "C" void uplinksLoop(uint32_t now) {
   for (int k = 0; k < WAN_IF_COUNT; k++)
     if (!ulProbeSnap(ulOf(k), sn[k])) sn[k] = kNoSnap;
   for (int k = 0; k < WAN_IF_COUNT; k++) stateStep(e, k, sn[k], now);
-  selectActive(e, now);
-  coldStandby(e, now);
+  if (g_ulMulti) {   // probe-only mode: the states only
+    selectActive(e, now);
+    coldStandby(e, now);
+  }
 }
 
 static bool parseUplink(const char *s, WanIf &w, String &err) {
@@ -510,7 +557,7 @@ bool uplinksUse(const char *iface, String &err) {
 
 bool uplinksFault(const char *iface, const char *mode, uint32_t secs, String &err) {
   UlEngine *e = s_eng;
-  if (!g_ulMulti || !e) {
+  if (!(g_ulMulti || s_probeOnly) || !e) {
     err = notMulti();
     return false;
   }
@@ -524,6 +571,10 @@ bool uplinksFault(const char *iface, const char *mode, uint32_t secs, String &er
   while (f <= ULF_INET && strcasecmp(mode, kFaultName[f])) f++;
   if (f > ULF_INET) {
     err = String("unknown fault '") + mode + "' (none, link, gw or inet)";
+    return false;
+  }
+  if (s_probeOnly && f == ULF_LINK) {   // nothing to fail over to: it would only cut the gateway off
+    err = "link fault needs a second uplink";
     return false;
   }
   if (f == ULF_LINK && w == WAN_HALOW && cfg.halow.mode != HALOW_STA) {
@@ -550,7 +601,7 @@ bool uplinksFault(const char *iface, const char *mode, uint32_t secs, String &er
 }
 
 String uplinksCommand(const char *args) {
-  if (!g_ulMulti) return String("ERR ") + notMulti();
+  if (!g_ulMulti && !s_probeOnly) return String("ERR ") + notMulti();   // probe-only: status and faults ("use" refuses)
   char buf[64];
   strlcpy(buf, args, sizeof(buf));
   char *save = nullptr, *a[5];

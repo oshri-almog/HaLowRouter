@@ -27,10 +27,18 @@
  *   via             "http" (the default: POST ?apply=0, or `config set`) or "check" (`config check`).
  *                   Both parse and validate the same way, so it does not change the verdict here.
  *
+ * Then the migration checks M1-M8 (several gateways on one mesh): what the demo's parse makes of a
+ * 1.2.0 document without the F3 keys (tests/config_v120_rc32.json, the 1.2.0 export of the rc32/heltec
+ * factory defaults), saved or posted, and of partial patches: the pre-F3 rule and the demote rule.
+ *
  * It also checks the demo's status of a HaLow client that lists BASEs (docs/demo/hlr-status.js) has every
  * halow.base path in tests/halow_base_keys.json (the keys the web UI reads; hil.py checks the firmware
  * and mock_server.py --multibase its model against the same file), and that one without BASEs has no
  * halow.base.
+ *
+ * And that the demo's per-unit USB LAN default (HLR.usbDefaultThird, 192.168.N.0/24) gives the
+ * MAC -> N values config.cpp lists next to configUsbThirdForMac (and the fixed ones below), that its
+ * factory defaults use it, and that HLR.status reports it as usb.lan_default on every build.
  */
 'use strict';
 const fs = require('fs');
@@ -118,6 +126,62 @@ for (const c of cases) {
 console.log(`validate parity: ${cases.length - bad}/${cases.length} cases match (` +
             Object.keys(runs).map((k) => `${k}: ${runs[k]}`).join(', ') + ')');
 
+// Migration checks (several gateways on one mesh): the pre-F3 rule (a whole document without the F3
+// keys gets their defaults) and the demote rule (a mesh point whose document does not mention
+// mesh_select is never refused for it). Every document turns the Wi-Fi client and Ethernet WAN off, so
+// HaLow is the only uplink.
+const V120 = JSON.parse(fs.readFileSync(path.join(ROOT, 'firmware', 'tests', 'config_v120_rc32.json'), 'utf8'));
+function v120(halow, sys, pf) {
+  const d = JSON.parse(JSON.stringify(V120));
+  Object.assign(d.halow, halow);
+  Object.assign(d.sys, sys || {});
+  d.wifi.mode = 'ap';
+  d.eth.mode = 'off';
+  if (pf) d.port_forwards = pf;
+  return d;
+}
+function gw(k) {
+  const lo = 100 + 25 * (k - 1);
+  return { halow: { mode: 'mesh_gw', mesh_gw_id: k, mesh_prio: 5, lan: { ip: `192.168.150.${k}`, mask: '255.255.255.0', dhcp: true,
+           dhcp_start: `192.168.150.${lo}`, dhcp_end: `192.168.150.${lo + 24}`, nat: true } }, sys: { dns_proxy: true } };
+}
+function applied(base, patch) {
+  const r = HLR.applyConfig(base, JSON.stringify(patch), 'rc32', 'heltec');
+  if (!r.ok) throw new Error(`${JSON.stringify(patch).slice(0, 80)} is rejected: ${r.error}`);
+  return r.cfg;
+}
+let mbad = 0;
+const BENCH = baseFor('rc32', 'heltec', 'base');
+const FWD = [{ enabled: true, name: 'x', proto: 'udp', ext_port: 5357, ip: '192.168.4.50', port: 5357 }];
+const MIG = [
+  ['M1 a 1.2 saved mesh point with the DNS proxy follows', () => HLR.loadSavedConfig(v120({ mode: 'mesh_point' }, { dns_proxy: true }), 'rc32', 'heltec'),
+   (r) => r.cfg.halow.mesh_select === 'auto' && r.warning === ''],
+  ['M2 a 1.2 saved mesh point without the DNS proxy does not', () => HLR.loadSavedConfig(v120({ mode: 'mesh_point' }, { dns_proxy: false }), 'rc32', 'heltec'),
+   (r) => r.cfg.halow.mesh_select === 'off' && r.warning === ''],
+  ['M3 a 1.2 saved mesh point with a UDP 5357 forward does not', () => HLR.loadSavedConfig(v120({ mode: 'mesh_point' }, { dns_proxy: true }, FWD), 'rc32', 'heltec'),
+   (r) => r.cfg.halow.mesh_select === 'off' && r.warning === ''],
+  ['M4 a 1.2 classic mesh gateway backup restored onto gateway 2', () => HLR.applyConfig(applied(BENCH, gw(2)), JSON.stringify(v120({ mode: 'mesh_gw' })), 'rc32', 'heltec'),
+   (r) => r.ok && r.cfg.halow.mesh_gw_id === 0 && r.cfg.halow.mesh_prio === 5 && r.cfg.halow.mesh_failback_s === 60 && r.cfg.halow.fail_s === 40],
+  ['M5 a 1.2 mesh point backup without the DNS proxy', () => HLR.applyConfig(BENCH, JSON.stringify(v120({ mode: 'mesh_point' }, { dns_proxy: false })), 'rc32', 'heltec'),
+   (r) => r.ok && r.cfg.halow.mesh_select === 'off'],
+  ['M6 the DNS proxy turned off on a following point', () => HLR.applyConfig(applied(BENCH, { halow: { mode: 'mesh_point', mesh_select: 'auto' }, wifi: { mode: 'ap' } }),
+   JSON.stringify({ sys: { dns_proxy: false } }), 'rc32', 'heltec'), (r) => r.ok && r.cfg.halow.mesh_select === 'off'],
+  ['M7 a partial patch keeps the gateway number', () => HLR.applyConfig(applied(BENCH, gw(2)), JSON.stringify({ halow: { mode: 'mesh_gw' } }), 'rc32', 'heltec'),
+   (r) => r.ok && r.cfg.halow.mesh_gw_id === 2],
+  ['M8 a partial patch keeps the gateway choice', () => HLR.applyConfig(applied(BENCH, { halow: { mode: 'mesh_point', mesh_select: 2 }, wifi: { mode: 'ap' } }),
+   JSON.stringify({ halow: { mesh_failback_s: 30 } }), 'rc32', 'heltec'), (r) => r.ok && r.cfg.halow.mesh_select === '2'],
+];
+for (const [name, run, want] of MIG) {
+  let r, good;
+  try { r = run(); good = want(r); } catch (e) { r = { error: String(e.message || e) }; good = false; }
+  if (good) continue;
+  mbad++;
+  const h = (r && r.cfg && r.cfg.halow) || {};
+  console.log(`MIGRATION ${name}: got ` + JSON.stringify({ ok: r.ok, error: r.error, warning: r.warning, mesh_select: h.mesh_select,
+              mesh_gw_id: h.mesh_gw_id, mesh_prio: h.mesh_prio, mesh_failback_s: h.mesh_failback_s, fail_s: h.fail_s }));
+}
+console.log(`migration: ${MIG.length - mbad}/${MIG.length} checks match`);
+
 // hil.py _mb_path: true / false whether the path is in o, null when an empty array hides it
 function keyPath(o, p) {
   let objs = [o];
@@ -153,4 +217,24 @@ for (const [board, backend] of VARIANTS) {
 }
 console.log(`status keys: ${keys.length} halow.base paths of tests/halow_base_keys.json ` +
             (kbad ? `missing in ${kbad} case(s)` : `in HLR.status on ${VARIANTS.length} builds`));
-process.exit(bad || kbad ? 1 : 0);
+// USB LAN default per unit: N = 170 + FNV-1a 32(factory MAC) % 80, 178 -> 179 (config.cpp configUsbThirdForMac)
+const USB_N = [['2A:84:85:9D:DD:C4', 222], ['2A:84:85:6A:5E:10', 200], ['02:00:00:00:00:01', 198],
+               ['AA:BB:CC:DD:EE:FF', 228], ['00:00:00:00:00:00', 183], ['02:00:00:00:00:6D', 179]];   // 6D hashes to 178
+const ccpp = fs.readFileSync(path.join(ROOT, 'firmware', 'HaLowRouter', 'config.cpp'), 'utf8');
+const cExp = [...ccpp.matchAll(/([0-9A-F]{2}(?::[0-9A-F]{2}){5}) -> (\d+)/g)].map((m) => [m[1], Number(m[2])]);
+let ubad = 0;
+if (cExp.length < 3) { ubad++; console.log(`USB config.cpp lists ${cExp.length} MAC -> N expectations (want 3 or more)`); }
+for (const [mac, n] of USB_N.concat(cExp)) {
+  const got = HLR.usbDefaultThird(mac);
+  if (got !== n) { ubad++; console.log(`USB usbDefaultThird(${mac}) = ${got}, expected ${n}`); }
+}
+for (const [board, backend] of VARIANTS) {
+  const want = '192.168.' + HLR.usbDefaultThird(HLR.sampleMac(board)) + '.1';
+  const def = HLR.defaults(board, backend);
+  if (def.usb.lan.ip !== want) { ubad++; console.log(`USB [${board}/${backend}] default usb.lan.ip ${def.usb.lan.ip}, expected ${want}`); }
+  const st = HLR.status(def, board, { uptimeS: 3600 }).usb || {};
+  if (st.lan_default !== want) { ubad++; console.log(`USB [${board}/${backend}] status usb.lan_default ${st.lan_default}, expected ${want}`); }
+}
+console.log(`usb subnet: ${USB_N.length + cExp.length} MAC -> N checks (${cExp.length} from config.cpp), defaults and ` +
+            `status on ${VARIANTS.length} builds ` + (ubad ? `FAILED in ${ubad} case(s)` : 'match'));
+process.exit(bad || kbad || mbad || ubad ? 1 : 0);

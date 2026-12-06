@@ -30,3 +30,15 @@ void dhcpKeepServerHooked(void *arg, struct udp_pcb *pcb);   // a server PCB was
 void dhcpKeepBefore(void *arg, struct udp_pcb *pcb, const uint8_t mac[6], int type, uint32_t reqIp, uint32_t ciaddr);
 // After the server handled a REQUEST: remember what it gave.
 void dhcpKeepAfter(void *arg, struct udp_pcb *pcb, const uint8_t mac[6], int type);
+
+// Several gateways on one mesh (meshgw.cpp), tcpip thread only. A server that fails the
+// layout check counts as unknown (-1 / false). IPs in network order.
+int dhcpKeepServerLan(void *arg, struct udp_pcb *pcb);                               // LAN index of that server, -1 unknown
+int dhcpKeepNode(void *arg, struct udp_pcb *pcb, const uint8_t mac[6], uint32_t *ip); // 1 found, 0 none, -1 layout unknown
+bool dhcpKeepPurge(void *arg, struct udp_pcb *pcb, const uint8_t mac[6]);              // drop that device's lease from the server
+int dhcpKeepNodes(void *arg, struct udp_pcb *pcb);                                    // leases the server holds, -1 unknown
+// fn for every lease the server holds; returns their count, -1 unknown
+int dhcpKeepEachNode(void *arg, struct udp_pcb *pcb, void (*fn)(const uint8_t *mac, uint32_t ip, void *ctx), void *ctx);
+void dhcpKeepForgetMacT(int lan, const uint8_t mac[6]);                                // forget the remembered address
+// Test MACs (02:48:4C:52:xx:xx, `mesh inject`): never remembered, never listed as leases
+bool dhcpKeepTestMac(const uint8_t mac[6]);

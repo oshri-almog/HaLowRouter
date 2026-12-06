@@ -15,6 +15,7 @@
 #include "imgtag.h"
 #include "uplinks.h"
 #include "basesel.h"
+#include "meshgw.h"
 
 static WebServer server(80);
 static uint32_t s_rebootAt = 0;
@@ -132,16 +133,15 @@ static void pingEnd(esp_ping_handle_t h, void *arg) {
   xSemaphoreGive(r->done);
 }
 
-static void handlePing() {
-  if (!checkPost()) return;
-  String host = server.arg("host");
-  int count = server.arg("count").toInt();
+// Blocks the calling (loop) task for the whole run, with esp_ping's transient socket.
+bool pingRun(const char *hostName, int count, String &json, String &err) {
+  String host = hostName ? hostName : "";
   count = count <= 0 ? 4 : min(count, 10);
   IPAddress ip;
   // hostByName() can report success with 0.0.0.0 when the lookup fails
   if (!ip.fromString(host) && (!Network.hostByName(host.c_str(), ip) || !(uint32_t)ip)) {
-    sendErr("cannot resolve " + host);
-    return;
+    err = "cannot resolve " + host;
+    return false;
   }
   PingResult r = {xSemaphoreCreateBinary(), 0, 0, 0xFFFFFFFF, 0, 0};
   esp_ping_config_t pc = ESP_PING_DEFAULT_CONFIG();
@@ -154,8 +154,8 @@ static void handlePing() {
   esp_ping_handle_t h;
   if (esp_ping_new_session(&pc, &cbs, &h) != ESP_OK) {
     vSemaphoreDelete(r.done);
-    sendErr("ping session failed");
-    return;
+    err = "ping session failed";
+    return false;
   }
   esp_ping_start(h);
   xSemaphoreTake(r.done, pdMS_TO_TICKS(count * 2500 + 3000));
@@ -167,7 +167,15 @@ static void handlePing() {
            "{\"ok\":true,\"ip\":\"%s\",\"sent\":%u,\"recv\":%u,\"min\":%u,\"avg\":%u,\"max\":%u}",
            ip.toString().c_str(), (unsigned)r.sent, (unsigned)r.recv, r.recv ? (unsigned)r.minMs : 0,
            r.recv ? (unsigned)(r.sumMs / r.recv) : 0, r.recv ? (unsigned)r.maxMs : 0);
-  sendJson(buf);
+  json = buf;
+  return true;
+}
+
+static void handlePing() {
+  if (!checkPost()) return;
+  String json, err;
+  if (pingRun(server.arg("host").c_str(), server.arg("count").toInt(), json, err)) sendJson(json);
+  else sendErr(err);
 }
 
 // ---- handlers ----------------------------------------------------------------
@@ -193,10 +201,16 @@ static void handleConfigPost() {
   String body = server.arg("plain");
   String err;
   // Saved to flash only; the running config changes at the reboot below
-  // (apply=0: saved now, applied at the next reboot).
-  if (!configSaveJson(body.c_str(), err)) {
+  // (apply=0: saved now, applied at the next reboot). A change of halow.ap_isolate alone
+  // applies at once, without the reboot (configSaveJson).
+  bool live = false;
+  if (!configSaveJson(body.c_str(), err, &live)) {
     logf("web: config rejected: %s", err.c_str());
     sendErr(err, err.startsWith("saving") ? 500 : 400);
+    return;
+  }
+  if (live) {
+    sendOk("saved and applied");
     return;
   }
   bool reboot = server.arg("apply") != "0";
@@ -402,6 +416,18 @@ void webBegin() {
     }
     // a pin takes over on the next loop pass; after "auto" the engine decides there too
     sendJson(String("{\"ok\":true,\"active\":\"") + wanIfName(w != WAN_NONE ? w : netActiveWan()) + "\"}");
+  });
+  // several gateways on one mesh: a mesh point uses gateway 1-4 until auto or a restart (gw=auto
+  // gives the choice back); 400 for a bad gw, 409 when this unit or that gateway cannot
+  server.on("/api/mesh/use", HTTP_POST, [] {
+    if (!checkPost()) return;
+    String msg;
+    int code = meshgwUse(server.arg("gw").c_str(), msg);
+    if (code != 200) {
+      sendErr(msg, code);
+      return;
+    }
+    sendJson("{\"ok\":true,\"msg\":\"" + msg + "\"}");   // digits, dots and words only
   });
   // BASE selector: move to a listed BASE (1-4), a BSSID seen recently or the next BASE, or back
   // to automatic selection (to=auto); 400 for a bad `to`, 409 when the state refuses it

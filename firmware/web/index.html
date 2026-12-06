@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HaLow Router</title>
 <style>
-:root{--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--mut:#667085;--line:#e3e6eb;--acc:#0b6bcb;--acc2:#e8f1fb;--ok:#1a7f37;--bad:#c0362c;--warn:#b26b00;--side:#1e2633;--sidefg:#c9d1dc}
-@media (prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a1f28;--fg:#e4e8ee;--mut:#8b95a5;--line:#2a313d;--acc:#4c9be8;--acc2:#1d2a3a;--ok:#3fb950;--bad:#f0766a;--warn:#e0a443;--side:#0d1117;--sidefg:#aab4c2}}
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--mut:#667085;--line:#e3e6eb;--acc:#0b6bcb;--acc2:#e8f1fb;--ok:#1a7f37;--bad:#c0362c;--warn:#b26b00;--side:#1e2633;--sidefg:#c9d1dc;--cH:#0b6bcb;--cM:#8250df;--cW:#1a7f37;--cE:#b26b00;--cU:#bf3989}
+@media (prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a1f28;--fg:#e4e8ee;--mut:#8b95a5;--line:#2a313d;--acc:#4c9be8;--acc2:#1d2a3a;--ok:#3fb950;--bad:#f0766a;--warn:#e0a443;--side:#0d1117;--sidefg:#aab4c2;--cH:#4c9be8;--cM:#a371f7;--cW:#3fb950;--cE:#e0a443;--cU:#db61a2}}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
 header{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--side);color:#fff}
@@ -55,6 +55,15 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 .pwwrap{display:flex;gap:6px;max-width:360px}.pwwrap input{flex:1}
 .pwwrap button{padding:0 10px}
 .hide{display:none!important}
+#clTopo svg{display:block;font-size:11.5px}#clTopo path{fill:none;stroke-width:2}#clTopo .bus{stroke:var(--mut)}#clTopo svg>text{font-size:10.5px}
+.tn rect{fill:var(--card);stroke:var(--line);stroke-width:1.5}.tn.rt rect{stroke:var(--acc)}.tn.me rect,.sw.me{fill:var(--acc2);background:var(--acc2);stroke:var(--acc);stroke-width:3}
+.tn text{fill:var(--fg)}.tn .b{font-weight:600}.tn .s{font-size:10.5px}.tn[data-rk]{cursor:pointer}.tn:focus{outline:none}.tn[data-rk]:hover rect,.tn:focus rect{stroke:var(--acc);stroke-width:2.5}
+.lg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--mut);margin-top:8px}.sw{display:inline-block;width:14px;height:4px;border-radius:2px;vertical-align:middle;margin-right:5px}.sw.me{height:10px;border:2px solid var(--acc)}
+.btn.sm{padding:3px 9px;font-size:12px}.nw{white-space:nowrap}#clDev th,#clDev td{white-space:nowrap}tr.hl td{background:var(--acc2)}
+.sb{background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:0}.fb{background:none;border:0;color:var(--mut);cursor:pointer;border-radius:4px;padding:0 5px;margin-left:3px;font-size:11px}.fb.on{color:#fff;background:var(--acc)}
+.cp{background:none;border:0;color:var(--mut);cursor:pointer;padding:0 0 0 5px;vertical-align:-1px}.cp:hover,.cp:focus{color:var(--acc)}
+.fdd{position:absolute;z-index:8;width:250px;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.25);padding:8px}.fdd input[type=text]{margin:6px 0}
+.fdd .fl{max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:4px 6px;margin:6px 0}.fdd label{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 0}
 @media (max-width:760px){
  #menuBtn{display:block}
  nav{position:fixed;top:46px;left:0;bottom:0;z-index:5;transform:translateX(-100%);transition:transform .2s}
@@ -92,9 +101,11 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 <section id="p-status">
  <h2>Overview</h2>
  <div class="card hide" id="cfgWarn" style="border-color:var(--warn)"><b class="warn">Settings were repaired at boot.</b> <span id="cfgWarnTxt"></span> Review the pages and Save &amp; Apply.</div>
+ <div class="card hide" id="meshWarn" style="border-color:var(--warn)"><b class="warn">Mesh gateway conflict.</b> <span id="meshWarnTxt"></span></div>
  <div class="card hide" id="stUplCard"><h3>Uplinks</h3><div id="stUplMsg"></div><div class="tw"><table id="stUpl"></table></div></div>
  <div class="card hide" id="stBaseCard"><h3>BASEs</h3><div class="tw"><table id="stBases"></table></div>
   <div class="bar" style="margin-top:10px"><button class="btn" onclick="baseSw('next')">Next BASE</button><button class="btn hide" id="baseAuto" onclick="baseSw('auto')">Automatic</button></div></div>
+ <div class="card hide" id="stMeshCard"><h3>Mesh gateways</h3><div class="tw"><table id="stMeshGw"></table></div></div>
  <div class="grid">
   <div class="card"><h3>System</h3><div class="kv" id="stSys"></div></div>
   <div class="card"><h3>WAN / Uplinks</h3><div class="kv" id="stWan"></div></div>
@@ -108,12 +119,10 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 
 <section id="p-clients" class="hide">
  <h2>Clients &amp; Leases</h2>
- <div class="card"><h3>Routers in this network</h3><div class="tw"><table id="clUnits"></table></div>
+ <div class="card"><h3>Network map</h3><div class="tw" id="clTopo"></div>
+  <div class="lg"><span><i class="sw" style="background:var(--cH)"></i>HaLow</span><span><i class="sw" style="background:var(--cM)"></i>HaLow mesh</span><span><i class="sw" style="background:var(--cW)"></i>Wi-Fi 2.4 GHz</span><span><i class="sw" style="background:var(--cE)"></i>Ethernet</span><span><i class="sw" style="background:var(--cU)"></i>USB</span><span><i class="sw me"></i>this unit</span><span>Click a box to find it in the table.</span></div></div>
+ <div class="card"><h3>All devices</h3><p class="bar" id="clDevBar"></p><div class="tw"><table id="clDev"></table></div>
   <p class="mut hide" id="clShareOff">Client-list sharing is off on this unit, so only its own devices are listed (setting on the <a href="#" onclick="go('dhcp');return false">DHCP &amp; DNS</a> page).</p></div>
- <div class="card" data-cap="halowlan"><h3>Wi-Fi HaLow stations / mesh peers</h3><div class="tw"><table id="clHalow"></table></div></div>
- <div class="card" data-cap="wifi"><h3>Wi-Fi 2.4 GHz stations</h3><div class="tw"><table id="clWifi"></table></div></div>
- <div class="card" data-cap="eth"><h3>Ethernet devices</h3><div class="tw"><table id="clEth"></table></div></div>
- <div class="card hide" id="clUsbCard"><h3>USB devices</h3><div class="tw"><table id="clUsb"></table></div></div>
  <div class="card"><h3>DHCP leases</h3><div class="tw"><table id="clLeases"></table></div></div>
 </section>
 
@@ -163,6 +172,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
     <div class="row"><label>Max stations</label><input type="number" min="1" max="8" data-k="halow.max_stas"></div>
     <div class="row"><label>Beacon interval (TU)</label><input type="number" min="0" data-k="halow.beacon_tu"><div class="help">0 = driver default. 1 TU = 1.024 ms.</div></div>
     <div class="row"><label>DTIM period</label><select data-k="halow.dtim" data-num><option value="0">Default (1)</option><option value="1">1</option></select><div class="help">Larger DTIM periods caused heavy packet loss on this HaLow stack, so they are not offered.</div></div>
+    <div class="row"><label>Isolate stations</label><input type="checkbox" data-k="halow.ap_isolate"><div class="help">Off (default): the HaLow stations of this router reach each other, as on a normal Wi-Fi AP. Each station's HaLow address, its port forwards and its web UI (with remote admin on) can then be reached from the other stations and, through their NAT, from the devices on their LANs. On: stations reach only this router and its uplink, not each other. Applies at once, without a restart. Only stations of this router are connected: with several BASEs, each BASE is a network of its own.</div></div>
    </div>
    <div data-show="halow.mode~mesh">
     <h3 style="margin-top:16px">Mesh peer whitelist (optional)</h3>
@@ -172,6 +182,19 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
     <div class="row"><label>Peer 4 MAC</label><input type="text" data-k="halow.mesh_peers.3"></div>
     <div class="help">Empty = any node with the same mesh ID / password / channel can join.</div>
    </div>
+   <div data-show="halow.mode==mesh_gw"><h3 style="margin-top:16px">Several gateways on one mesh</h3>
+    <div class="row"><label>Gateway number</label><select data-k="halow.mesh_gw_id" data-num><option value="0">Only gateway</option><option>1</option><option>2</option><option>3</option><option>4</option></select>
+     <div class="help">Up to 4 per mesh, each with its own number k: router IP .k, pool .100+25(k-1) to .124+25(k-1). Points use the best one with internet. Forward only to static .5-.99.</div></div>
+    <div data-show="halow.mesh_gw_id!=0">
+     <div class="row"><label>Priority</label><input type="number" min="1" max="9" data-k="halow.mesh_prio"><div class="help">Points prefer the lowest.</div></div>
+     <div class="row"><label></label><button class="btn" id="meshFillBtn" onclick="meshFill()">Fill IP and pool</button><div class="help">HaLow LAN for this number, DHCP, NAT and DNS proxy on.</div></div>
+    </div></div>
+   <div data-show="halow.mode==mesh_point">
+    <div class="row"><label>Gateway choice</label><select data-k="halow.mesh_select"><option value="auto">Automatic</option><option>1</option><option>2</option><option>3</option><option>4</option><option value="off">Off (DHCP gateway)</option></select><div class="help">1-4 = prefer that gateway. Needs the DNS proxy.</div></div>
+    <div data-show="halow.mesh_select!=off">
+     <div class="row"><label>Failback after (s)</label><input type="number" min="0" max="3600" data-k="halow.mesh_failback_s"><div class="help">0 = stay. Every move breaks open connections once.</div></div>
+     <div class="row"><label>Leave a silent gateway after (s)</label><input type="number" min="20" max="600" data-k="halow.fail_s"></div>
+    </div></div>
   </div>
  </div>
  <div id="baseCap"><div class="card" data-show="halow.mode==sta">
@@ -250,7 +273,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
    <div class="row"><label>Offer default gateway</label><input type="checkbox" data-k="usb.offer_gateway"><div class="help">On = the USB host may route its internet traffic through this router. Off = DHCP offers no gateway (management link): the host keeps its own internet connection and over USB reaches only the router itself (web UI, DNS, API at the router address). Devices on the router's other LANs need a static route on the host via the router address, or this option on.</div></div>
   </div>
  </div>
- <div class="card" data-show="usb.mode==lan"><h3>USB LAN</h3><div data-lan="usb"></div></div>
+ <div class="card" data-show="usb.mode==lan"><h3>USB LAN</h3><div data-lan="usb"></div><div id="usbOwn"></div></div>
  <div class="card" data-show="usb.mode==lan">
   <h3>Connected host</h3>
   <div class="kv" id="usbLive"></div>
@@ -278,9 +301,9 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <p class="mut" id="ulHelp"></p>
   <div id="ulList"></div>
  </div>
- <div class="card" data-show="#multi|#bases">
+ <div class="card" data-show="#multi|#bases|#meshgw">
   <h3>Health check</h3>
-  <div class="row"><label>Internet probe</label><select data-k="wan.inet_probe"><option value="auto">Automatic: on with 2+ uplinks</option><option value="on">On</option><option value="off">Off</option></select><div class="help">Pings the hosts below through every uplink, so one whose link is up but that has no internet counts as failed. Off = only each uplink's gateway is pinged.</div></div>
+  <div class="row"><label>Internet probe</label><select data-k="wan.inet_probe"><option value="auto">Automatic: on with 2+ uplinks or as a numbered mesh gateway</option><option value="on">On</option><option value="off">Off</option></select><div class="help">Pings the hosts below through every uplink, so one whose link is up but that has no internet counts as failed. Off = only each uplink's gateway is pinged.</div></div>
   <div class="row"><label>Probe hosts</label><div class="bar"><input type="text" style="max-width:170px" data-k="wan.probe.0" data-ip><input type="text" style="max-width:170px" data-k="wan.probe.1" data-ip></div><div class="help">Public addresses. 0.0.0.0 = unused.</div></div>
   <div class="row"><label>Probe every</label><div class="bar"><input type="number" min="2" max="10" style="width:100px" data-k="wan.probe_s"> seconds</div></div>
   <div class="row" data-show="#multi"><label>Failed / healthy after</label><div class="bar"><input type="number" min="1" max="10" style="width:80px" data-k="wan.fail_n"><input type="number" min="1" max="10" style="width:80px" data-k="wan.ok_n"> rounds in a row</div></div>
@@ -381,6 +404,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 </main>
 </div>
 <div class="toast" id="toast"></div>
+<div class="fdd hide" id="fdd" role="dialog" aria-label="Column filter"></div>
 
 <template id="lanTpl">
  <div class="row"><label>Router IP</label><input type="text" data-l="ip" data-ip></div>
@@ -431,8 +455,8 @@ document.addEventListener('input',e=>{const i=e.target;if(i.dataset&&i.dataset.k
 function markDirty(){dirty=true;$('#saveBar').classList.remove('hide')}
 // #bases: a client listing BASEs (probed like an uplink); #creds: one the factory HaLow network could capture
 function cond(c){return c.split('|').some(t=>{const u=upl(C),h=C.halow,b=h.mode==='sta'&&h.bases.some(x=>x);if(t==='#multi')return u.length>1;if(t==='#wifibackup')return u.length>1&&u.indexOf('wifi')>0;
- if(t==='#bases')return b;if(t==='#creds')return b&&!h.bases_only&&(h.ssid==='HaLowRouter'||h.pass==='halowrouter');let m;if(m=t.match(/^(.+?)(==|!=|~)(.*)$/)){const v=String(getP(C,m[1]));return m[2]==='=='?v===m[3]:m[2]==='!='?v!==m[3]:v.includes(m[3])}return false})}
-function updateVis(){renderUplinks();$$('[data-show]').forEach(e=>e.classList.toggle('hide',!cond(e.dataset.show)));$('#hlSsidLbl').textContent=C.halow.mode.startsWith('mesh')?'Mesh ID':'SSID';const w=wanIf(C);$('#wanIfName').innerHTML=w==='none'?'<span class="warn">none configured</span>':'<b>'+ifName[w]+'</b>';wanLive()}
+ if(t==='#bases')return b;if(t==='#meshgw')return h.mode==='mesh_gw'&&h.mesh_gw_id>0;if(t==='#creds')return b&&!h.bases_only&&(h.ssid==='HaLowRouter'||h.pass==='halowrouter');let m;if(m=t.match(/^(.+?)(==|!=|~)(.*)$/)){const v=String(getP(C,m[1]));return m[2]==='=='?v===m[3]:m[2]==='!='?v!==m[3]:v.includes(m[3])}return false})}
+function updateVis(){renderUplinks();usbOwn();$$('[data-show]').forEach(e=>e.classList.toggle('hide',!cond(e.dataset.show)));$('#hlSsidLbl').textContent=C.halow.mode.startsWith('mesh')?'Mesh ID':'SSID';const w=wanIf(C);$('#wanIfName').innerHTML=w==='none'?'<span class="warn">none configured</span>':'<b>'+ifName[w]+'</b>';wanLive()}
 // WAN page: a row per interface in wan.order, with its own addressing (where one uplink is the limit:
 // the primary's fields only). Rebuilt only when the rows change, so a field being typed in keeps its focus.
 function renderUplinks(){const d=$('#ulList'),u=upl(C),mx=maxUl(),rows=mx>1?C.wan.order:u.slice(0,1),sig=rows+'|'+u+'|'+mx;if(d.dataset.sig===sig)return;d.dataset.sig=sig;
@@ -452,7 +476,16 @@ function wanLive(){if(!S)return;const w=S.wan,u=upl(C);$$('.wanAct').forEach(e=>
  if(w.multi)$('#wanActive').innerHTML='<b'+(w.iface!==w.primary?' class="warn"':'')+'>'+ifName[w.iface]+'</b>'+(w.pinned?' <span class="mut">(chosen with Use now)</span>':'');
  const ab=u.length>1?u.filter(i=>(S.uplinks||[]).some(x=>x.iface===i&&x.state==='absent')||i==='eth'&&S.eth.mode!=='off'&&S.eth.present===false):[];
  $('#ulAbsent').innerHTML=ab.map(i=>ifName[i]+' is set as an uplink but was not found on this unit; it is ignored. Set it to Off on its page.').join('<br>');$('#ulAbsent').classList.toggle('hide',!ab.length)}
-async function loadCfg(){if(!S)try{S=await api('/api/status')}catch(e){}C=await api('/api/config');if(!C.usb)C.usb={mode:'off',offer_gateway:true,lan:{ip:'192.168.170.1',mask:'255.255.255.0',dhcp:true,dhcp_start:'192.168.170.100',dhcp_end:'192.168.170.199',lease_min:120,nat:true}};
+// USB LAN: this unit's own default subnet 192.168.N.0/24 (status usb.lan_default; older firmware: 192.168.170.0/24)
+function usbOwnNet(){const d=S&&S.usb&&S.usb.lan_default;return ipOk(d||'')?d.split('.').slice(0,3).join('.'):'192.168.170'}
+function usbOwnLan(){const n=usbOwnNet();return{ip:n+'.1',mask:'255.255.255.0',dhcp_start:n+'.100',dhcp_end:n+'.199'}}
+function usbOwn(){const e=$('#usbOwn');if(!e||!C||!C.usb)return;const set=h=>{if(e.dataset.h!==h){e.dataset.h=h;e.innerHTML=h}};if(!(S&&S.usb&&S.usb.lan_default)){set('');return}const net=usbOwnNet(),cur=String(C.usb.lan.ip).split('.').slice(0,3).join('.'),mine=cur===net&&C.usb.lan.mask==='255.255.255.0';
+ // offer the button only if the subnet is free: an active LAN or a static uplink already in it would fail the save
+ const v=s=>String(s).split('.').reduce((a,b)=>a*256+Number(b),0),hit=a=>a&&ipOk(a.ip||'')&&ipOk(a.mask||'')&&(m=>Math.floor(v(a.ip)/(2**32-m))===Math.floor(v(net+'.0')/(2**32-m)))(Math.min(v(a.mask),v('255.255.255.0')));
+ const used=mine?'':[['eth',C.eth.mode==='lan'],['wifi',['ap','apsta'].includes(C.wifi.mode)],['halow',['ap','mesh_gw'].includes(C.halow.mode)]].filter(([i,on])=>on&&hit(C[i].lan)).map(([i])=>'the '+ifName[i]+' LAN').concat(upl(C).filter(i=>C.wan.ifs[i]&&!C.wan.ifs[i].dhcp&&hit(C.wan.ifs[i])).map(i=>'the '+ifName[i]+' uplink')).join(' and ');
+ set('<div class="row"><label>This unit&#39;s own subnet</label><div class="bar"><b>'+esc(net)+'.0/24</b>'+(mine?'':used?' <span class="mut">already used by '+esc(used)+'</span>':' <button class="btn" onclick="usbUseOwn()">Use this unit&#39;s own subnet</button>')+'</div>'+(!mine&&cur==='192.168.170'&&net!=='192.168.170'?'<div class="help">192.168.170.0/24 was every unit&#39;s USB subnet by default before each unit got its own, so other units may use it too: a host plugged into two units at once would see two identical networks.</div>':'')+'</div>')}
+function usbUseOwn(){Object.assign(C.usb.lan,usbOwnLan());fill();markDirty();if(page==='dhcp')renderDhcp()}
+async function loadCfg(){if(!S)try{S=await api('/api/status')}catch(e){}C=await api('/api/config');if(!C.usb)C.usb={mode:'off',offer_gateway:true,lan:Object.assign({dhcp:true,lease_min:120,nat:true},usbOwnLan())};
  if(!C.wan.ifs){const a=()=>({dhcp:C.wan.dhcp,ip:C.wan.ip,mask:C.wan.mask,gw:C.wan.gw,dns1:C.wan.dns1,dns2:C.wan.dns2});Object.assign(C.wan,{order:['eth','halow','wifi'],ifs:{eth:a(),halow:a(),wifi:a()},inet_probe:'auto',probe:['1.1.1.1','8.8.8.8'],probe_s:5,fail_n:3,ok_n:3,failback_s:60,wifi_standby:'hot'})}
  if(!C.halow.bases)Object.assign(C.halow,{bases:['','','',''],base_names:['','','',''],bases_only:false,failback:false,fail_s:40});
  buildLans();applyCaps();fill();dirty=false;$('#saveBar').classList.add('hide');if(page==='fw')renderPf();if(page==='dhcp')renderDhcp();if(page==='wizard')renderWizard()}
@@ -477,7 +510,13 @@ function validate(){capsCheck();const bad=$$('[data-ip]').filter(i=>!i.closest('
 async function save(){try{if(!validate())return;
  // the top-level wan keys are the server's copy of the primary uplink's block: a stale copy would read as an edit
  const w=wanIf(C);if(w!=='none')Object.assign(C.wan,C.wan.ifs[w]);
- const r=await post('/api/config',JSON.stringify(C));toast('Saved. '+(r.reboot?'Rebooting to apply...':''));dirty=false;$('#saveBar').classList.add('hide');if(r.reboot)waitReboot()}catch(e){toast(e.message,true)}}
+ const r=await post('/api/config',JSON.stringify(C));toast('Saved. '+(r.reboot?'Rebooting to apply...':'')+meshSoft());dirty=false;$('#saveBar').classList.add('hide');if(r.reboot)waitReboot()}catch(e){toast(e.message+(/^Mesh gateway \d/.test(e.message)?' — use Fill IP and pool':''),true)}}
+function meshSoft(){const h=C.halow,o=s=>+String(s).split('.')[3],t=s=>String(s).split('.').slice(0,3).join('.'),a=C.wan.ifs.halow;
+ if(h.mode==='mesh_gw'&&h.mesh_gw_id>0&&C.port_forwards.some(p=>p.enabled&&t(p.ip)===t(h.lan.ip)&&o(p.ip)>99&&o(p.ip)<200))return' Point addresses from DHCP can change: forward to a static .5-.99 instead.';
+ return h.mode==='mesh_point'&&!a.dhcp&&(o(a.ip)<5||o(a.ip)>99&&o(a.ip)<200)?' Static mesh addresses belong in .5-.99 (.1-.4 gateways, .100-.199 pools).':''}
+function meshFill(){const h=C.halow,k=+h.mesh_gw_id,l=h.lan;if(!k)return toast('Pick a gateway number first',true);
+ const b=(ipOk(l.ip)?l.ip:'192.168.150.1').split('.').slice(0,3).join('.'),lo=75+25*k;
+ Object.assign(l,{ip:b+'.'+k,mask:'255.255.255.0',dhcp:true,dhcp_start:b+'.'+lo,dhcp_end:b+'.'+(lo+24),nat:true});C.sys.dns_proxy=true;fill();markDirty();toast('HaLow LAN set for gateway '+k)}
 function waitReboot(){let n=0;const t=setInterval(async()=>{n++;try{await api('/api/status');clearInterval(t);toast('Router is back online.');loadCfg();refresh()}catch(e){if(n>40){clearInterval(t);toast('Router did not come back at this address. If you changed its IP, connect to the new one.',true)}}},2500)}
 window.onbeforeunload=()=>dirty?'Unsaved changes':undefined;
 
@@ -518,7 +557,7 @@ function applyPreset(k){const h=C.halow,w=C.wifi,e=C.eth;
  if(k==='remotebk'){applyPreset('remote');w.mode='apsta';C.sys.dns_proxy=true;C.wan.order=['eth','halow','wifi'];C.wan.wifi_standby='hot'}
  if(k==='base2'){applyPreset('base');if(h.region==='US'){h.channel=44;h.bw=8}h.lan.dhcp_start='192.168.150.150';h.lan.dhcp_end='192.168.150.199'}}
 function preset(k){applyPreset(k);C.wan.dhcp=true;Object.values(C.wan.ifs).forEach(i=>i.dhcp=true);fill();markDirty();renderWizard();
- toast(k==='remotebk'?'Pick the backup Wi-Fi network on the Wi-Fi page (Scan): its channel becomes the AP channel.':k==='base2'?'Use the same HaLow SSID and password as BASE 1, on its own channel. Set BASE 1\'s HaLow pool to .100-.149.':'Preset applied to the forms. Review, then Save & Apply.')}
+ toast(k==='remotebk'?'Pick the backup Wi-Fi network on the Wi-Fi page (Scan): its channel becomes the AP channel.':k==='base2'?'Use the same HaLow SSID and password as BASE 1, on its own channel. Set BASE 1\'s HaLow pool to .100-.149.':k==='meshgw'&&caps()&&caps().mesh_gw_max>0?'For several gateways pick a gateway number and press Fill IP and pool on the HaLow page':'Preset applied to the forms. Review, then Save & Apply.')}
 function renderWizard(){if(!C)return;const u=upl(C);const lans=[];if(C.eth.mode==='lan')lans.push('Ethernet '+C.eth.lan.ip);if(['ap','apsta'].includes(C.wifi.mode))lans.push('Wi-Fi "'+esc(C.wifi.ap_ssid)+'" '+C.wifi.lan.ip);if(['ap','mesh_gw'].includes(C.halow.mode))lans.push('HaLow "'+esc(C.halow.ssid)+'" '+C.halow.lan.ip);if(C.usb.mode==='lan')lans.push('USB '+C.usb.lan.ip);
  kv('#wzSummary',[u.length>1?['Uplinks',u.map(i=>ifShort[i]).join(' &gt; ')]:['Uplink (WAN)',ifName[wanIf(C)]],['HaLow',C.halow.mode+' — '+esc(C.halow.ssid)+' ('+C.halow.region+')'],['LAN segments',lans.join('<br>')||'none']])}
 
@@ -535,20 +574,20 @@ function pfDel(i){C.port_forwards.splice(i,1);renderPf();markDirty()}
 
 // ---------- status ----------
 async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=S.sys;$('#hdrFw').textContent='fw '+s.fw+(s.board?' · '+s.board.toUpperCase()+' · '+s.halow_backend:'');applyCaps();
- $('#cfgWarn').classList.toggle('hide',!s.config_warning);$('#cfgWarnTxt').textContent=s.config_warning||'';
+ $('#cfgWarn').classList.toggle('hide',!s.config_warning);$('#cfgWarnTxt').textContent=s.config_warning||'';const hm=S.halow.mesh;$('#meshWarn').classList.toggle('hide',!(hm&&hm.conflict));$('#meshWarnTxt').textContent=hm&&hm.conflict||'';
  kv('#stSys',[['Hostname',esc(s.hostname)],['Uptime',dur(s.uptime)],['Local time',s.time?new Date(s.time*1000).toLocaleString():'<span class="mut">not synced</span>'],['Free heap',bytes(s.heap_free)+' (min '+bytes(s.heap_min)+')'],['Free PSRAM',bytes(s.psram_free)],['Chip temp',s.temp_c.toFixed(1)+' °C'],['Last reset',s.reset_reason]]);
  const w=S.wan,m=w.multi;kv('#stWan',[['Interface',ifName[w.iface]],m&&w.iface!==w.primary&&['','<span class="warn">Running on backup uplink '+ifName[w.iface]+'</span>'],['Status',w.iface==='none'?'<span class="mut">no uplink configured</span>':yes(w.up,'connected','down'+(w.down_s?' for '+dur(w.down_s):''))],
   m&&['Health',{ok:yes(true,'ok'),checking:'<span class="mut">checking</span>',failed:yes(false,'','failed'),down:yes(false)}[w.health]+' <span class="mut">('+(w.inet_probe?'gateway and internet':'gateway')+' probe)</span>'],['Protocol',w.proto],['Address',w.ip+' / '+w.mask],['Gateway',w.gw],['DNS',w.dns1+', '+w.dns2]]);
  $('#stUplCard').classList.toggle('hide',!m);if(m)renderUpl();if(C)updateVis();
  const h=S.halow,b=h.base;kv('#stHalow',[['Mode','<span class="pill">'+h.mode+'</span>'],h.backend_state&&h.backend_state!=='running'&&['Backend','<span class="'+(h.backend_state==='starting'?'mut':'down')+'">'+esc(h.backend_state)+'</span>'+(h.error?' — '+esc(h.error):'')],h.started&&['Status',yes(h.connected,h.mode==='ap'?'running':'connected','not connected')],
-  b&&['BASE',baseLine(b)],b&&(b.paused_by||b.error)&&['','<span class="warn">'+(b.paused_by==='crash_guard'?'BASE selector paused until restart (crash guard): any AP with this SSID may be used.':b.paused_by==='flap'?'BASE moves paused: too many in 10 min.':esc(b.error))+'</span>'],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)],h.bcf&&['BCF',esc(h.bcf)]]);
+  b&&['BASE',baseLine(b)],hm&&meshLine(hm)&&['Gateway',meshLine(hm)],b&&(b.paused_by||b.error)&&['','<span class="warn">'+(b.paused_by==='crash_guard'?'BASE selector paused until restart (crash guard): any AP with this SSID may be used.':b.paused_by==='flap'?'BASE moves paused: too many in 10 min.':esc(b.error))+'</span>'],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.relay&&['Station relay',relayLine(h.relay)],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)],h.bcf&&['BCF',esc(h.bcf)]]);
  const f=S.wifi;kv('#stWifi',[['Mode','<span class="pill">'+f.mode+'</span>'],f.ap_ssid&&['AP SSID',esc(f.ap_ssid)],f.ap_ip&&['AP address',f.ap_ip+' (ch '+f.ap_channel+')'],f.clients&&['AP clients',f.clients.length],f.sta_ssid&&['Uplink',esc(f.sta_ssid)+' — '+yes(f.sta_connected,'connected','not connected')],f.sta_rssi!=null&&['Uplink signal',f.sta_rssi+' dBm, ch '+f.sta_channel]]);
  const e=S.eth;kv('#stEth',[['Mode','<span class="pill">'+e.mode+'</span>'],e.mode!=='off'&&['Chip',e.present?esc((e.chip||'').toUpperCase())+' detected':'<span class="down">not detected</span>'],e.present&&['Link',e.link_detect===false?(e.w5100&&!e.w5100.alive?yes(false,'','chip not answering'):'not reported by the W5100'):yes(e.link,e.speed+' Mbps '+(e.full_duplex?'full':'half')+' duplex')],e.w5100&&['Frames',e.w5100.rx_frames+' in / '+e.w5100.tx_frames+' out'+(e.w5100.rx_errors+e.w5100.tx_errors?', '+(e.w5100.rx_errors+e.w5100.tx_errors)+' errors':'')],e.present&&['IP',e.ip],e.mac&&['MAC',e.mac]]);
  const u=S.usb||{mode:'off'};kv('#stUsb',[['Mode','<span class="pill">'+esc(u.mode)+'</span>'],u.paused&&['Paused',(u.paused==='safe_mode'?'safe mode after repeated crashes':'reboot for flashing')+' <span class="mut">(USB-Serial/JTAG port active; the next reset turns USB networking back on)</span>'],u.mode==='lan'&&!u.paused&&['Host',u.error?'<span class="down">'+esc(u.error)+'</span>':!u.started?'<span class="mut">starting</span>':yes(u.link,'connected',u.suspended?'suspended':u.mounted?'attached, interface not active':'not connected')],u.mode==='lan'&&['Address',esc(u.ip)+(u.offer_gateway===false?' <span class="mut">(no gateway offered)</span>':'')],u.mode==='lan'&&['Frames',u.rx_frames+' in / '+u.tx_frames+' out'+(u.tx_drops||u.rx_drops?', '+(u.tx_drops+u.rx_drops)+' dropped':'')],u.stall_resets&&['Stall resets',u.stall_resets],u.host_mac&&['Host MAC',esc(u.host_mac)],u.mac&&['Router MAC',esc(u.mac)]]);
- if(page==='usb'){$('#usbLive').innerHTML=$('#stUsb').innerHTML;table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
- $('#stBaseCard').classList.toggle('hide',!b);if(b)renderBases(b);
+ if(page==='usb'){usbOwn();$('#usbLive').innerHTML=$('#stUsb').innerHTML;table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
+ $('#stBaseCard').classList.toggle('hide',!b);if(b)renderBases(b);$('#stMeshCard').classList.toggle('hide',!(hm&&(hm.multi||hm.gws&&hm.gws.length)));if(hm&&hm.gws)renderMesh(hm);
  table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
- if(page==='clients'){try{K=await api('/api/clients')}catch(e){K=null}renderClients()}}
+ if(page==='clients'){try{K=await api('/api/clients')}catch(e){K=null}renderClients(1)}}
 // Overview with several uplinks in use: their states and probe results, and "Use now" (until the next restart)
 function renderUpl(){const w=S.wan,ul=S.uplinks||[];
  $('#stUplMsg').innerHTML=(w.pinned?`<p class="warn">Pinned to ${ifName[w.pinned]}. <a href="#" onclick="useUl('auto');return false">Back to automatic</a></p>`:'')+(ul.some(x=>x.same_subnet)?'<p class="warn">Two uplinks are in the same subnet: hosts in it may be reached through either of them.</p>':'');
@@ -557,8 +596,15 @@ function renderUpl(){const w=S.wan,ul=S.uplinks||[];
    x.ip==='0.0.0.0'?'—':x.ip+' <span class="mut">gw '+x.gw+'</span>',
    [x.state==='absent'?'interface not found':x.state==='cold'?'connects only when needed':esc(x.reason),x.overlap&&'subnet overlaps the '+x.overlap,ok('gw',x.gw_ok,x.gw_rtt_ms),ok('internet',x.inet_ok,x.inet_rtt_ms),x.failback_in_s!=null&&'failback in '+x.failback_in_s+' s',x.fault&&x.fault!=='none'&&'test fault: '+x.fault].filter(s=>s).join(' · ')||'—',
    ago(x.since_s),!x.active&&['healthy','checking'].includes(x.state)?`<button class="btn" onclick="useUl('${x.iface}')">Use now</button>`:'']}))}
+const yn=v=>v==null?'?':v?'yes':'no';
+function meshLine(m){return m.role==='gw'?m.multi&&'Gateway '+m.gw_id+' of several, pool .'+m.pool.join('-.')+', internet '+yn(m.inet):m.select!=='off'&&m.switches!=null&&(m.selected?'#'+m.selected_id+' '+esc(m.selected_name)+' ('+m.selected+')':'none (DHCP gateway)')+', '+(m.pinned?'pinned':'auto')+'; '+m.switches+' switches'+(m.last_switch?' (last: '+esc(m.last_switch.reason)+')':'')}
+function renderMesh(m){const pt=m.role==='point',B=(k,l)=>`<button class="btn" onclick="meshUse('${k}')">${l}</button>`;
+ table('#stMeshGw',['Gateway','Address','Internet','Priority','Last heard','State',''],m.gws.map(x=>[x.id+' '+esc(x.name),esc(x.ip),yn(x.inet),x.prio,ago(x.age_s),`<span class="pill ${{selected:'ok',conflict:'bad'}[x.state]||''}">${x.state}</span>`,!pt?'':x.state!=='selected'?x.tier>1?B(x.id,'Use'):'':m.pinned?B('auto','Auto'):'']),'no other gateway heard')}
+async function meshUse(k){try{toast((await post('/api/mesh/use?gw='+k)).msg);refresh()}catch(e){toast(e.message,true)}}
 async function useUl(i){try{await post('/api/uplink/use?iface='+i);toast(i==='auto'?'Back to automatic uplink selection.':'Using '+ifName[i]+' until the next restart.');refresh()}catch(e){toast(e.message,true)}}
 // several BASEs (halow.base): one chosen by hand is kept until Automatic, a failure there or a restart
+// HaLow AP's station-to-station relay (halow.relay): on / isolated, frames relayed and dropped
+function relayLine(r){if(!r.on)return r.isolate?'<span class="mut">off (stations isolated)</span>':'<span class="mut">off</span>';const d=r.tx_err+r.drop_post+r.drop_nomem+r.drop_busy;return yes(true,'on')+' <span class="mut">('+r.stas+' station'+(r.stas===1?'':'s')+')</span> — '+r.ucast+' unicast, '+r.bcast+' broadcast relayed'+(d?', <span class="warn">'+d+' dropped</span>':'')+' <span class="mut" title="tx_err '+r.tx_err+', drop_post '+r.drop_post+', drop_nomem '+r.drop_nomem+', drop_busy '+r.drop_busy+', drop_off '+r.drop_off+', unknown_da '+r.unknown_da+', skipped '+r.skipped+'">(details)</span>'}
 function baseLine(b){return(b.name?esc(b.name)+' ':b.idx?'BASE '+b.idx+' ':'')+'<span class="mut">'+esc(b.bssid!=='00:00:00:00:00:00'?b.bssid:b.pin)+'</span> <span class="pill '+(b.state==='on_base'&&b.health==='ok'?'ok':['paused','no_candidate'].includes(b.state)?'bad':'')+'">'+b.state.replace(/_/g,' ')+'</span> '+yes(b.health==='ok',b.health,b.health)+(b.manual?' <span class="mut">(chosen by hand)</span>':'')}
 function renderBases(b){table('#stBases',['BASE','BSSID','Ch','Signal','State',''],(b.cands||[]).map(c=>[c.name?esc(c.name):c.idx?'BASE '+c.idx:'<span class="mut">not listed</span>',esc(c.bssid),c.chan||'—',c.rssi!=null?c.rssi+' dBm':'—',
   c.current?'<span class="pill ok">current</span>':c.bl_s?'<span class="pill bad">blacklisted '+c.bl_s+' s ('+esc(c.bl_why)+')</span>':c.seen==='absent'?'<span class="pill off">absent</span>':c.seen==='unknown'?'<span class="pill off">not seen</span>':'<span class="pill">standby</span>',
@@ -576,29 +622,121 @@ function clientsFallback(){const me=S.sys.hostname,h=S.halow,f=S.wifi,d=[];
  return{self:me,share:null,units:[{name:me,ip:S.wan.ip,mac:'',parent:'',fw:S.sys.fw,self:true,age_s:0}],devices:d}}
 const ifShort={eth:'Ethernet',wifi:'Wi-Fi',halow:'HaLow',usb:'USB'};
 function ago(s){return s==null?'—':s<5?'just now':s<60?Math.round(s)+' s ago':dur(s)+' ago'}
-function hostCell(d){return(d.host?esc(d.host):'<span class="mut">—</span>')+(d.kind==='router'?' <span class="pill">router</span>':'')}
+// hostnames come from DHCP: only a plain DNS label becomes a link to <name>.lan
+const HOST_RE=/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
+function hostLink(h){return HOST_RE.test(h)?`<a href="http://${h}.lan/" target="_blank" rel="noopener">${h}</a>`:esc(h)}
+const CP_SVG='<svg width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 1h9v10H5zM2 5v10h9" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>';
+function cpBtn(v){return v?`<button class="cp" title="Copy" aria-label="Copy ${esc(v)}" data-c="${esc(v)}">${CP_SVG}</button>`:''}
+function cpCell(v){return v?'<span class="nw">'+esc(v)+cpBtn(v)+'</span>':''}
+// plain http is not a secure context, so navigator.clipboard may be missing: fall back to execCommand
+function copyTxt(t){const ok=()=>toast('Copied '+t),fb=()=>{const a=document.createElement('textarea'),f=document.activeElement;a.value=t;a.setAttribute('readonly','');a.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(a);a.select();let r=false;try{r=document.execCommand('copy')}catch(e){}a.remove();if(f&&f.focus)f.focus();r?ok():toast('Copy failed: select the text and copy it by hand',true)};
+ navigator.clipboard&&window.isSecureContext?navigator.clipboard.writeText(t).then(ok,fb):fb()}
+function hostCell(d){return(d.host?'<span class="nw">'+hostLink(d.host)+cpBtn(d.host)+'</span>':'<span class="mut">—</span>')+(d.kind==='router'?' <span class="pill">router</span>':'')}
 function through(k,d){return esc(d.unit)+(d.unit===k.self?' <span class="mut">(this unit)</span>':'')+' <span class="mut">· '+esc(ifShort[d.iface]||d.iface)+'</span>'}
-function seen(d){return`<span class="dot ${d.active?'on':''}"></span>`+ago(d.last_seen_s)}
-function renderClients(){if(!S)return;const k=K&&Array.isArray(K.devices)?K:clientsFallback();
- const depth=u=>{let n=0,p=u.parent;while(p&&n<16){const q=k.units.find(x=>x.name===p);if(!q)break;n++;p=q.parent}return n};
- const us=k.units.slice().sort((a,b)=>depth(a)-depth(b)||a.name.localeCompare(b.name));
- table('#clUnits',['Router','WAN address','Connected to','Firmware','Last report'],us.map(u=>[esc(u.name)+(u.self?' <span class="pill">this unit</span>':''),esc(u.ip)||'—',u.parent?esc(u.parent):'<span class="mut">top of the network</span>',esc(u.fw)||'—',u.self?'—':ago(u.age_s)]));
- $('#clShareOff').classList.toggle('hide',k.share!==false);
- const peers=S.halow.peers||[],all=k.devices.slice();
+// All devices: sort and filter (pure functions; firmware/tools/clients_table_test.js)
+function ipNum(s){const m=/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s||'');return m?((+m[1]*256+ +m[2])*256+ +m[3])*256+ +m[4]:null}
+function cmpV(a,b,t){if(t==='ip'){a=ipNum(a);b=ipNum(b)}const ea=a==null||a==='',eb=b==null||b==='';if(ea||eb)return ea-eb;if(t==='num'||t==='ip')return a-b;
+ if(t==='mac'){a=String(a).toUpperCase();b=String(b).toUpperCase();return a<b?-1:+(a>b)}return String(a).localeCompare(String(b),void 0,{sensitivity:'base',numeric:true})}
+function sortRows(rows,c,d){const e=v=>v==null||v===''||c.t==='ip'&&ipNum(v)==null;return c?rows.slice().sort((x,y)=>{const a=c.s(x),b=c.s(y),ea=e(a),eb=e(b);return ea||eb?ea-eb:d*cmpV(a,b,c.t)}):rows}
+function rowOk(r,cols,F){return cols.every(c=>{const f=F[c.k];if(!f)return true;const v=c.f(r);return!f.ex.has(v)&&(!f.q||v.toLowerCase().includes(f.q.toLowerCase()))})}
+// connection methods: colours of the map, its legend and the Connection column
+const MC={'HaLow':'--cH','HaLow mesh':'--cM','Wi-Fi 2.4 GHz':'--cW','Ethernet':'--cE','USB':'--cU'};
+// columns: n title, t sort type ('num' | 'ip' | 'mac' | text), f text (filter values), s sort key, h cell HTML, a always shown;
+// live values (ages, RSSI, byte counts) filter by range, or a ticked-off value would be back on the next refresh
+const AB=s=>s==null?'':s<60?'< 1 min':s<300?'1 to 5 min':s<3600?'5 to 60 min':'over 1 h';
+const DCOLS=[{k:'host',n:'Hostname',a:1,h:r=>r.host?hostLink(r.host)+cpBtn(r.host):''},
+ {k:'type',n:'Type',a:1,f:r=>r.router?'router':'device',h:r=>r.router?'<span class="pill">router</span>'+(r.self?' <span class="pill ok">this unit</span>':''):'device'},
+ {k:'conn',n:'Connection',a:1,f:r=>r.conn||(r.u&&!r.thru?'top of the network':''),h:r=>r.conn?`<i class="sw" style="background:var(${MC[r.conn]||'--mut'})"></i>`+esc(r.conn):`<span class="mut">${r.u&&!r.thru?'top of the network':''}</span>`},
+ {k:'thru',n:'Connected through',a:1,h:r=>esc(r.thru)+(r.me?' <span class="mut">(this unit)</span>':'')},
+ {k:'ip',n:'IP',t:'ip',a:1,h:r=>cpCell(r.ip)},{k:'mac',n:'MAC',t:'mac',a:1,h:r=>cpCell(r.mac)},
+ {k:'state',n:'State'},{k:'aid',n:'AID',t:'num'},
+ {k:'rssi',n:'RSSI',t:'num',f:r=>r.rssi==null?'':r.rssi>=-60?'-60 dBm or better':r.rssi>=-75?'-61 to -75 dBm':'below -75 dBm',h:r=>r.rssi!=null?r.rssi+' dBm':''},{k:'noise',n:'Noise',t:'num',f:r=>r.noise!=null?r.noise+' dBm':''},
+ {k:'rx',n:'RX bytes',t:'num',f:r=>r.rx==null?'':r.rx<1e6?'< 1 MB':r.rx<1e8?'1 to 100 MB':'over 100 MB',h:r=>r.rx!=null?bytes(r.rx):''},
+ {k:'tx',n:'TX ok / fail',t:'num',s:r=>r.txf,f:r=>r.tx?r.txf?'with failures':'no failures':'',h:r=>esc(r.tx||'')},{k:'fw',n:'Firmware'},
+ {k:'seen',n:'Last seen',t:'num',f:r=>AB(r.seen),h:r=>r.seen!=null?`<span class="dot ${r.act?'on':''}"></span>`+ago(r.seen):''},
+ {k:'rep',n:'Last report',t:'num',f:r=>AB(r.rep),h:r=>r.rep!=null?ago(r.rep):''}];
+DCOLS.forEach(c=>{c.f=c.f||(r=>r[c.k]==null?'':String(r[c.k]));c.s=c.s||(c.t==='num'?r=>r[c.k]:c.f);c.h=c.h||(r=>esc(c.f(r)))});
+let DR=[],DC=[],DF={},DS={k:'',d:1},FK='';
+// one row per unit (with the entry that links it to its parent) and per other device; dv: all devices.
+// k /api/clients, peers S.halow.peers, mesh: this unit is a mesh point or gate, w S.wan.iface (clients_table_test.js)
+function devRows(k,peers,mesh,w){const all=k.devices.slice();
  // a mesh point's HaLow is its WAN, so its own mesh links are not in the registry: list them from /api/status
  peers.forEach(p=>{if(all.some(d=>d.unit===k.self&&d.iface==='halow'&&d.mac===p.mac))return;
   const u=k.units.find(x=>!x.self&&x.mac&&x.mac===p.mac);
   all.push({mac:p.mac,iface:'halow',ip:'',host:u?u.name:(p.host||''),rssi:p.rssi??null,noise:null,state:null,aid:null,unit:k.self,kind:u?'router':'client',dhcp:false,active:true,last_seen_s:0,lease_s:null,local:true})});
  const dv=all.sort((a,b)=>(a.unit!==k.self)-(b.unit!==k.self)||a.unit.localeCompare(b.unit)||(a.host||'~').localeCompare(b.host||'~')||a.mac.localeCompare(b.mac));
- const by=i=>dv.filter(d=>d.iface===i),dbm=v=>v!=null?esc(v)+' dBm':'—';
  const peerOf=d=>d.unit===k.self&&peers.find(p=>p.mac===d.mac);
- table('#clHalow',['Hostname','MAC','IP','State','AID','RSSI','Noise'].concat(peers.length?['RX bytes','TX ok / fail']:[],['Connected through','Last seen']),
-  by('halow').map(d=>{const p=peerOf(d);return[hostCell(d),esc(d.mac),esc(d.ip)||'—',esc(d.state||'—'),esc(d.aid??'—'),dbm(d.rssi),dbm(d.noise)].concat(peers.length?[p?bytes(p.rx_bytes):'—',p?esc(p.tx_ok)+' / '+esc(p.tx_fail):'—']:[],[through(k,d),seen(d)])}),'No HaLow stations');
- table('#clWifi',['Hostname','MAC','IP','RSSI','Connected through','Last seen'],by('wifi').map(d=>[hostCell(d),esc(d.mac),esc(d.ip)||'—',dbm(d.rssi),through(k,d),seen(d)]),'No Wi-Fi stations');
- table('#clEth',['Hostname','MAC','IP','Connected through','Last seen'],by('eth').map(d=>[hostCell(d),esc(d.mac),esc(d.ip)||'—',through(k,d),seen(d)]),'No Ethernet devices seen');
- const usb=by('usb');$('#clUsbCard').classList.toggle('hide',!usb.length);
- table('#clUsb',['Hostname','MAC','IP','Connected through','Last seen'],usb.map(d=>[hostCell(d),esc(d.mac),esc(d.ip)||'—',through(k,d),seen(d)]));
- table('#clLeases',['Interface','Hostname','MAC','IP','Connected through','Last DHCP'],dv.filter(d=>d.dhcp).map(d=>[esc(ifName[d.iface]||d.iface),hostCell(d),esc(d.mac),esc(d.ip)||'—',through(k,d),d.lease_s!=null?ago(d.lease_s):'—']),'No leases yet')}
+ const conn=d=>d.iface==='halow'?(mesh&&(d.unit===k.self||d.host===k.self)||peerOf(d)?'HaLow mesh':'HaLow'):ifName[d.iface]||d.iface;
+ // a unit's parent comes from its own record; d is the parent's entry for it, or (this unit) its own mesh link to the parent
+ const row=(d,u)=>{const p=d&&peerOf(d),o={rk:u?'u:'+u.name:'d:'+d.unit+'|'+d.iface+'|'+d.mac,u:!!u,router:!!u||d.kind==='router',self:!!(u&&u.self),host:u?u.name:d.host||'',
+   conn:d?conn(d):u.self&&w&&w!=='none'?w==='halow'?mesh?'HaLow mesh':'HaLow':ifName[w]||w:'',thru:u?u.parent||'':d.unit,ip:(u&&u.ip)||(d&&d.ip)||'',
+   mac:(d&&!(u&&d.unit!==u.parent)&&d.mac)||(u&&u.mac)||'',fw:u&&u.fw||'',rep:u&&!u.self?u.age_s:null};
+  if(d)Object.assign(o,{state:d.state||'',aid:d.aid,rssi:d.rssi,noise:d.noise,rx:p?p.rx_bytes:null,tx:p?p.tx_ok+' / '+p.tx_fail:'',txf:p?p.tx_fail:null,seen:d.last_seen_s,act:d.active});
+  o.me=!!o.thru&&o.thru===k.self;return o};
+ const used=new Set,is=(u,d)=>!used.has(d)&&d.kind==='router'&&d.unit!==u.name&&(u.mac&&d.mac===u.mac||d.host===u.name),
+  link=u=>{if(!u.parent)return;const pu=k.units.find(x=>x.name===u.parent);return dv.find(d=>is(u,d)&&d.unit===u.parent)||u.self&&pu&&dv.find(d=>peerOf(d)&&is(pu,d))};
+ const rows=k.units.map(u=>{const d=link(u);if(d)used.add(d);return row(d,u)});
+ // the other links between two routers (a mesh point hears several) are not devices
+ dv.forEach(d=>{if(!used.has(d)&&!k.units.some(u=>is(u,d)))rows.push(row(d))});
+ return{rows,dv}}
+// a focused link or button in a rebuilt table gets the focus back; a text selection in it delays the rebuild
+function fkTag(el){el.querySelectorAll('tr').forEach((tr,j)=>tr.querySelectorAll('a,button').forEach((b,i)=>b.dataset.fk||(b.dataset.fk='c'+(tr.dataset.rk||j)+'|'+i)))}
+function fkGet(el){const a=document.activeElement;return a&&el.contains(a)&&a.dataset.fk}
+function fkSet(el,fk){const f=fk&&[...el.querySelectorAll('[data-fk]')].find(x=>x.dataset.fk===fk);if(f)f.focus()}
+function selIn(el){const s=getSelection();return!!s&&!s.isCollapsed&&s.rangeCount>0&&el.contains(s.getRangeAt(0).commonAncestorContainer)}
+function renderClients(auto){if(!S)return;const k=K&&Array.isArray(K.devices)?K:clientsFallback();
+ $('#clShareOff').classList.toggle('hide',k.share!==false);
+ const{rows,dv}=devRows(k,S.halow.peers||[],/^mesh/.test(S.halow.mode),S.wan&&S.wan.iface);
+ const t=topo(rows),el=$('#clTopo');if(el._h!==t.svg){const f=!el._h;el.innerHTML=el._h=t.svg;const m=f&&el.querySelector('.me');if(m){const r=m.getBoundingClientRect(),e=el.getBoundingClientRect();el.scrollLeft+=r.left+r.width/2-e.left-e.width/2}}   // the map opens on this unit
+ DR=t.ord;DC=DCOLS.filter(c=>c.a||DF[c.k]||DR.some(r=>c.f(r)!==''));renderDev(auto);
+ const L=$('#clLeases'),lk=fkGet(L);if(auto&&selIn(L))return;
+ table('#clLeases',['Interface','Hostname','MAC','IP','Connected through','Last DHCP'],dv.filter(d=>d.dhcp).map(d=>[esc(ifName[d.iface]||d.iface),hostCell(d),cpCell(d.mac),cpCell(d.ip)||'—',through(k,d),d.lease_s!=null?ago(d.lease_s):'—']),'No leases yet');fkTag(L);fkSet(L,lk)}
+// Network map: units in a tree (Internet on top), each unit's end devices in a column below it; ord = rows in map order
+function topo(rows){const SW=170,BW=152,BH=46,LV=92,DH=54,P=8,un=new Map,kids=new Map,E=[],N=[],ord=[],done=new Set,mid=LV-(LV-BH)/2;let maxY=0,x=0;
+ rows.forEach(r=>{if(r.u)un.set(r.host,r)});
+ rows.forEach(r=>{if(!r.thru||r.thru===r.host&&r.u)return;if(!un.has(r.thru))un.set(r.thru,{u:1,router:1,host:r.thru,thru:'',ip:'',conn:'',rk:''});(kids.get(r.thru)||kids.set(r.thru,[]).get(r.thru)).push(r)});
+ const col=r=>`var(${MC[r.conn]||'--mut'})`,cut=s=>s.length>21?s.slice(0,20)+'…':s,
+  box=(r,cx,y)=>{maxY=Math.max(maxY,y+BH);N.push(`<g class="tn${r.u?' rt':''}${r.self?' me':''}"${r.rk?` tabindex="0" role="button" data-rk="${esc(r.rk)}"`:''} transform="translate(${cx-BW/2},${y})"><title>${esc((r.host||r.mac)+(r.ip?' '+r.ip:'')+(r.conn?' · '+r.conn:''))}</title><rect width="${BW}" height="${BH}" rx="6"/><text x="8" y="15" class="b">${esc(cut(r.host||r.mac||'?'))}</text><text x="8" y="29">${esc(r.ip||'—')}</text><text x="8" y="41" class="s" style="fill:${col(r)}">${esc((r.self?'this unit · ':'')+(r.conn||(r.u?'router':'')))}</text></g>`)},
+  edge=(x1,y1,x2,y2,c,l)=>E.push(`<path d="M${x1} ${y1}V${y1+mid-BH}H${x2}V${y2}" style="stroke:${c}"/>`+(l?`<text x="${x2+5}" y="${y2-6}" style="fill:${c}">${esc(l)}</text>`:'')),
+  lay=(n,x0,d)=>{done.add(n);if(n.rk)ord.push(n);const y=P+d*LV,ch=kids.get(n.host)||[],cd=ch.filter(c=>!c.u),cu=ch.filter(c=>c.u&&!done.has(c));cd.forEach(c=>ord.push(c));
+   let x=x0+(cd.length?1:0);const cs=cu.map(c=>{const s=lay(c,x,d+1);x+=s.w;return[c,s.cx]}),c0=(x0+.5)*SW,cx=cs.length?((cd.length?c0:cs[0][1])+cs[cs.length-1][1])/2:c0;
+   box(n,cx,y);cs.forEach(([c,ccx])=>edge(cx,y+BH,ccx,y+LV,col(c),c.conn));
+   if(cd.length){const bx=c0-BW/2-9;E.push(`<path d="M${cx} ${y+BH}V${y+BH+9}H${bx}V${y+LV+(cd.length-1)*DH+BH/2}" class="bus"/>`);
+    cd.forEach((c,i)=>{const yy=y+LV+i*DH;E.push(`<path d="M${bx} ${yy+BH/2}H${c0-BW/2}" style="stroke:${col(c)};stroke-width:3"/>`);box(c,c0,yy)})}
+   return{w:Math.max(1,x-x0),cx}};
+ const roots=[...un.values()].filter(u=>!u.thru||!un.has(u.thru)||u.thru===u.host),rc=[];
+ roots.forEach(r=>{const s=lay(r,x,1);rc.push([r,s.cx]);x+=s.w});
+ un.forEach(u=>{if(!done.has(u)){const s=lay(u,x,1);x+=s.w}});   // a loop in the parent links
+ if(rc.length){const cx=(rc[0][1]+rc[rc.length-1][1])/2;box({host:'Internet',ip:' ',conn:''},cx,P);
+  rc.forEach(([r,c])=>{const l=r.self&&MC[r.conn]?r.conn:'';edge(cx,P+BH,c,P+LV,l?`var(${MC[l]})`:'var(--mut)',l)})}
+ rows.forEach(r=>{if(!ord.includes(r))ord.push(r)});
+ const W=Math.max(1,x)*SW,H=maxY+P;return{ord,svg:`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="group" aria-label="Network map">${E.join('')}${N.join('')}</svg>`}}
+function fAct(k){const f=DF[k];return!!f&&(f.ex.size>0||!!f.q)}
+// rebuilt on every refresh: only when it changed (not while text in it is selected), and the focused control keeps the focus
+function renderDev(auto){const el=$('#clDev'),fk=fkGet(el),c=DC.find(c=>c.k===DS.k);
+ const rows=sortRows(DR.filter(r=>rowOk(r,DC,DF)),c,DS.d),n=DC.some(c=>fAct(c.k));
+ const b=(n?`Showing ${rows.length} of ${DR.length} <button class="btn sm" onclick="DF={};fltClose();renderDev()">Clear filters</button>`:DR.length+' in the network')+' <span class="mut">· click a column title to sort, ▾ to filter</span>';
+ if($('#clDevBar')._h!==b)$('#clDevBar').innerHTML=$('#clDevBar')._h=b;
+ const h='<tr>'+DC.map(c=>{const s=DS.k===c.k?DS.d:0;return`<th aria-sort="${s>0?'ascending':s<0?'descending':'none'}"><button class="sb" data-fk="s${c.k}" onclick="devSort('${c.k}')">${c.n}${s>0?' ▲':s<0?' ▼':''}</button><button class="fb${fAct(c.k)?' on':''}" data-fk="f${c.k}" title="Filter" aria-label="Filter ${c.n}" aria-haspopup="dialog" onclick="fltOpen('${c.k}')">▾</button></th>`}).join('')+'</tr>'+
+  (rows.length?rows.map(r=>`<tr data-rk="${esc(r.rk)}">`+DC.map(c=>'<td>'+c.h(r)+'</td>').join('')+'</tr>').join(''):`<tr><td colspan="${DC.length}" class="mut">${DR.length?'No device matches the filters':'No devices'}</td></tr>`);
+ if(FK){const a=document.activeElement;if(!(a&&a.closest('#fdd .fl'))&&fltVals().join('\n')!==$('#fdd .fl')._v)fltList()}   // new values while the filter is open
+ if(el._h===h||auto&&selIn(el))return;el.innerHTML=el._h=h;fkTag(el);if(FK)fltPos();fkSet(el,fk)}
+function devSort(k,d){if(d)DS={k,d};else if(DS.k!==k)DS={k,d:1};else if(DS.d>0)DS.d=-1;else DS.k='';renderDev()}
+// Excel-like column filter: a search box (contains) and the column's distinct values to tick
+function fltOpen(k){if(FK===k)return fltClose(1);FK=k;const c=DC.find(x=>x.k===k),f=DF[k]||(DF[k]={ex:new Set,q:''}),d=$('#fdd');
+ d.innerHTML=`<div class="bar"><button class="btn sm" onclick="devSort(FK,1);fltClose(1)">Sort ascending</button><button class="btn sm" onclick="devSort(FK,-1);fltClose(1)">Descending</button></div><input type="text" placeholder="Search ${c.n}" aria-label="Search ${c.n}" oninput="DF[FK].q=this.value.trim();fltList();renderDev()"><div class="bar"><button class="btn sm" onclick="fltAll(1)">Select all</button><button class="btn sm" onclick="fltAll(0)">Clear</button></div><div class="fl"></div><div class="bar"><button class="btn sm" onclick="delete DF[FK];fltClose(1);renderDev()">Clear filter</button><button class="btn sm pri" onclick="fltClose(1)">Close</button></div>`;
+ d.querySelector('input').value=f.q;d.classList.remove('hide');fltPos();fltList();d.querySelector('input').focus()}
+function fltPos(){const d=$('#fdd'),e=$(`#clDev [data-fk="f${FK}"]`);if(!e)return;const b=e.getBoundingClientRect();d.style.left=Math.max(scrollX+4,Math.min(b.left+scrollX,scrollX+innerWidth-d.offsetWidth-4))+'px';d.style.top=(b.bottom+scrollY+2)+'px'}
+function fltVals(){const c=DC.find(x=>x.k===FK),m=new Map,q=DF[FK].q.toLowerCase();DR.forEach(r=>{const v=c.f(r);if(!m.has(v))m.set(v,c.s(r))});
+ return[...m].filter(([v])=>!q||v.toLowerCase().includes(q)).sort((a,b)=>cmpV(a[1],b[1],c.t)).map(x=>x[0])}
+function fltList(){const f=DF[FK],l=$('#fdd .fl'),v=fltVals();l._v=v.join('\n');l.innerHTML=v.map(v=>`<label><input type="checkbox" data-v="${esc(v)}"${f.ex.has(v)?'':' checked'} onchange="fltTog(this)"> ${v?esc(v):'<span class="mut">(blank)</span>'}</label>`).join('')||'<span class="mut">no match</span>'}
+function fltTog(i){DF[FK].ex[i.checked?'delete':'add'](i.dataset.v);renderDev()}
+function fltAll(on){fltVals().forEach(v=>DF[FK].ex[on?'delete':'add'](v));fltList();renderDev()}
+function fltClose(foc){const k=FK;if(!k)return;FK='';$('#fdd').classList.add('hide');if(DF[k]&&!fAct(k))delete DF[k];renderDev();if(foc){const b=$(`#clDev [data-fk="f${k}"]`);if(b)b.focus()}}
+function showRow(rk){const tr=[...$$('#clDev tr[data-rk]')].find(t=>t.dataset.rk===rk);if(!tr)return toast('That device is hidden by a filter.');tr.scrollIntoView({behavior:'smooth',block:'center'});tr.classList.add('hl');setTimeout(()=>tr.classList.remove('hl'),2500)}
+document.addEventListener('click',e=>{const b=e.target.closest('.cp');if(b)return copyTxt(b.dataset.c);if(FK&&!e.target.closest('#fdd,.fb'))fltClose();const g=e.target.closest('#clTopo [data-rk]');if(g)showRow(g.dataset.rk)});
+document.addEventListener('scroll',e=>{if(FK&&e.target.contains&&e.target.contains($('#clDev')))fltPos()},true);   // the table scrolls sideways on a phone
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&FK)return fltClose(1);const g=e.target.closest&&e.target.closest('#clTopo [data-rk]');if(g&&(e.key==='Enter'||e.key===' ')){e.preventDefault();showRow(g.dataset.rk)}});
 
 // ---------- tools ----------
 // a client's background scan: poll every 2 s for up to 70 s; a busy start (409 ending in "try again", not "try again later") is retried in 3 s
@@ -621,7 +759,7 @@ function useWifi(s,ch){C.wifi.sta_ssid=s;if(C.wifi.mode==='apsta'){if(ch>11)toas
 async function doPing(){const r=$('#pingRes');r.textContent='pinging...';try{const p=await api('/api/ping?count=4&host='+encodeURIComponent($('#pingHost').value));r.innerHTML=`${p.ip}: ${p.recv}/${p.sent} replies`+(p.recv?`, min/avg/max ${p.min}/${p.avg}/${p.max} ms`:'')}catch(e){r.textContent=e.message}}
 async function loadLog(){const b=$('#logBox');b.textContent=await api('/api/log');b.scrollTop=b.scrollHeight}
 async function act(u,q){if(!confirm(q))return;try{await post(u);toast('Done, restarting...');waitReboot()}catch(e){toast(e.message,true)}}
-async function restoreCfg(inp){const f=inp.files[0];if(!f)return;try{const t=await f.text();JSON.parse(t);if(!confirm('Restore this configuration and reboot?'))return;const r=await post('/api/config',t);toast('Restored, rebooting...');waitReboot()}catch(e){toast(e.message,true)}inp.value=''}
+async function restoreCfg(inp){const f=inp.files[0];if(!f)return;try{const t=await f.text();JSON.parse(t);if(!confirm('Restore this configuration? The router reboots to apply it if needed.'))return;const r=await post('/api/config',t);if(r.reboot){toast('Restored, rebooting...');waitReboot()}else{toast('Restored and applied.');loadCfg();refresh()}}catch(e){toast(e.message,true)}inp.value=''}
 function flash(){const f=$('#fwFile').files[0];if(!f)return toast('Choose a .bin file first',true);if(!confirm('Flash '+f.name+' ('+bytes(f.size)+')?'))return;
  const fd=new FormData();fd.append('firmware',f,f.name);const x=new XMLHttpRequest();x.open('POST','/api/ota?size='+f.size);x.setRequestHeader('X-Requested-With','fetch');
  x.upload.onprogress=e=>$('#fwProg').textContent=Math.round(e.loaded*100/e.total)+'%';

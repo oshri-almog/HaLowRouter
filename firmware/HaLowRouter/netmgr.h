@@ -63,7 +63,7 @@ const char *netLanLabel(int lan);
 void netUsbLinkChanged(bool up);
 
 // Restart the router, recording why (status sys.last_restart after the restart)
-enum RestartCause : uint8_t { RST_NONE, RST_HALOW_WD, RST_WAN_WD, RST_CONFIG, RST_REBOOT, RST_FACTORY, RST_OTA, RST_DFU, RST_COUNT };
+enum RestartCause : uint8_t { RST_NONE, RST_HALOW_WD, RST_WAN_WD, RST_CONFIG, RST_REBOOT, RST_FACTORY, RST_OTA, RST_DFU, RST_MESH_REPEER, RST_COUNT };
 void netRestart(uint8_t cause);
 void netRestartRecord(uint8_t cause);   // the record only, right before a restart made elsewhere (usbnet)
 uint8_t netLastRestartCause();          // the record this boot started from (RST_NONE: none)

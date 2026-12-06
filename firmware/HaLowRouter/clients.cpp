@@ -45,6 +45,7 @@
 #include "dhcpkeep.h"
 #include "uplinks.h"
 #include "uplink_wrap.h"
+#include "meshgw.h"
 
 static const char *const kIfName[CIF_COUNT] = {"eth", "wifi", "halow", "usb"};
 const char *clientIfName(uint8_t iface) { return iface < CIF_COUNT ? kIfName[iface] : "?"; }
@@ -343,27 +344,32 @@ struct Hook {
 static Hook s_hooks[6];
 
 struct DhcpReq {
-  int type;          // option 53, 0 = not a usable request
+  int type;          // option 53 for dhcpkeep: DISCOVER, REQUEST, DECLINE or INFORM; 0 = not one of those
+  uint8_t raw;       // option 53 as sent (0 = none or unusable MAC), for the mesh gateway's filter
+  bool boot;         // a BOOTREQUEST (Ethernet, 6-byte address) with the DHCP cookie
   uint8_t mac[6];
   uint32_t reqIp;    // option 50, network order
   uint32_t ciaddr;   // network order
+  uint32_t sid;      // option 54 (server identifier), network order
 };
 
 static void dhcpParse(struct pbuf *p, int lan, DhcpReq &r) {
   static uint8_t b[640];   // tcpip thread only
-  r.type = 0;
+  r = DhcpReq{};
   if (!p || p->tot_len < 244) return;
   u16_t len = pbuf_copy_partial(p, b, sizeof(b), 0);
   // BOOTREQUEST, Ethernet, 6-byte hardware address, DHCP magic cookie
   if (len < 244 || b[0] != 1 || b[1] != 1 || b[2] != 6) return;
   if (b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99) return;
   const uint8_t *mac = b + 28;
-  if (!validMac(mac)) return;
+  r.boot = true;
+  memcpy(r.mac, mac, 6);
+  memcpy(&r.ciaddr, b + 12, 4);
   char host[CLIENT_HOST_MAX + 1] = "";
   const uint8_t *fqdn = nullptr;
   uint8_t fqdnLen = 0, fqdnFlags = 0;
   int type = 0;
-  uint32_t reqIp = 0;
+  uint32_t reqIp = 0, sid = 0;
   size_t off = 240;
   while (off < len) {
     uint8_t code = b[off++];
@@ -374,16 +380,19 @@ static void dhcpParse(struct pbuf *p, int lan, DhcpReq &r) {
     const uint8_t *v = b + off;
     if (code == 53 && l == 1) type = v[0];
     else if (code == 50 && l == 4) memcpy(&reqIp, v, 4);
+    else if (code == 54 && l == 4) memcpy(&sid, v, 4);
     else if (code == 12 && l) clientsSanitizeName((const char *)v, l, host, sizeof(host));
     else if (code == 81 && l > 3) { fqdnFlags = v[0]; fqdn = v + 3; fqdnLen = l - 3; }
     off += l;
   }
+  r.raw = (uint8_t)type;
+  r.reqIp = reqIp;
+  r.sid = sid;
+  if (!validMac(mac)) return;   // raw / sid still set: the mesh gateway's filter classifies it
   if (type != 1 && type != 3 && type != 4 && type != 8) return;   // DISCOVER, REQUEST, DECLINE, INFORM
   r.type = type;
-  memcpy(r.mac, mac, 6);
-  r.reqIp = reqIp;
-  memcpy(&r.ciaddr, b + 12, 4);
-  if (lan < 0 || type == 4) return;   // hostnames: from DISCOVER, REQUEST and INFORM
+  // hostnames: from DISCOVER, REQUEST and INFORM; never from `mesh inject` test MACs
+  if (lan < 0 || type == 4 || dhcpKeepTestMac(mac)) return;
   if (!host[0] && fqdn) {
     if (fqdnFlags & 0x04) {   // E bit: DNS wire format, take the first label
       uint8_t ll = fqdn[0];
@@ -395,16 +404,30 @@ static void dhcpParse(struct pbuf *p, int lan, DhcpReq &r) {
   if (host[0]) noteHostname((uint8_t)lan, mac, host);
 }
 
-static void dhcpHook(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
-  udp_recv_fn orig = nullptr;
-  for (const Hook &h : s_hooks)
-    if (h.pcb == pcb) { orig = h.orig; break; }
+// lan is passed in: ip_current_input_netif() is NULL outside packet input (`mesh inject`).
+// A numbered mesh gateway's filter sees HaLow requests first (meshgw.h; a no-op otherwise).
+static void dhcpHandle(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port, int lan,
+                       udp_recv_fn orig) {
   DhcpReq r;
-  dhcpParse(p, netLanOfNetif(ip_current_input_netif()), r);
+  dhcpParse(p, lan, r);
+  MgDhcpMsg m{r.raw, r.boot, {}, r.reqIp, r.ciaddr, r.sid};
+  memcpy(m.mac, r.mac, 6);
+  if (orig && lan == CIF_HALOW && meshgwDhcpBeforeT(arg, pcb, m) == MG_DROP) {
+    pbuf_free(p);
+    return;
+  }
   if (r.type && orig) dhcpKeepBefore(arg, pcb, r.mac, r.type, r.reqIp, r.ciaddr);
   if (orig) orig(arg, pcb, p, addr, port);   // the server owns and frees p
   else pbuf_free(p);                         // not reachable: hooked PCBs always have an entry
   if (r.type && orig) dhcpKeepAfter(arg, pcb, r.mac, r.type);
+  if (orig && lan == CIF_HALOW) meshgwDhcpAfterT(arg, pcb, m);
+}
+
+static void dhcpHook(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
+  udp_recv_fn orig = nullptr;
+  for (const Hook &h : s_hooks)
+    if (h.pcb == pcb) { orig = h.orig; break; }
+  dhcpHandle(arg, pcb, p, addr, port, netLanOfNetif(ip_current_input_netif()), orig);
 }
 
 static bool pcbAlive(const struct udp_pcb *x) {
@@ -431,6 +454,47 @@ static void hookScan() {
     udp_recv(pcb, dhcpHook, pcb->recv_arg);
     dhcpKeepServerHooked(pcb->recv_arg, pcb);   // reserve the addresses devices had before a restart
   }
+}
+
+// The hooked server of LAN lan (its layout recognised), with its original receive function.
+static bool dhcpServerOf(int lan, void **arg, struct udp_pcb **pcb, udp_recv_fn *orig) {
+  for (const Hook &h : s_hooks) {
+    if (!h.pcb || !pcbAlive(h.pcb) || h.pcb->recv != dhcpHook) continue;
+    if (dhcpKeepServerLan(h.pcb->recv_arg, h.pcb) != lan) continue;
+    *arg = h.pcb->recv_arg;
+    *pcb = h.pcb;
+    if (orig) *orig = h.orig;
+    return true;
+  }
+  return false;
+}
+
+bool clientsDhcpServerT(int lan, void **arg, struct udp_pcb **pcb) { return dhcpServerOf(lan, arg, pcb, nullptr); }
+
+// A hooked, alive DHCP server serving netif n (bound to its address or to n itself) whose layout
+// dhcpkeep does not recognise: it runs, but its leases cannot be read or purged.
+bool clientsDhcpServerUnrecognisedT(struct netif *n) {
+  if (!n) return false;
+  uint32_t ip = ip4_addr_get_u32(netif_ip4_addr(n));
+  for (const Hook &h : s_hooks) {
+    if (!h.pcb || !pcbAlive(h.pcb) || h.pcb->recv != dhcpHook) continue;
+    bool ours = (ip && ip4_addr_get_u32(ip_2_ip4(&h.pcb->local_ip)) == ip) ||
+                (h.pcb->netif_idx != NETIF_NO_INDEX && h.pcb->netif_idx == netif_get_index(n));
+    if (ours && dhcpKeepServerLan(h.pcb->recv_arg, h.pcb) < 0) return true;
+  }
+  return false;
+}
+
+bool clientsDhcpInjectT(int lan, struct pbuf *p) {
+  void *arg;
+  struct udp_pcb *pcb;
+  udp_recv_fn orig;
+  if (!dhcpServerOf(lan, &arg, &pcb, &orig)) {
+    pbuf_free(p);
+    return false;
+  }
+  dhcpHandle(arg, pcb, p, IP4_ADDR_ANY, 68, lan, orig);   // the server does not read ip_data
+  return true;
 }
 
 static void hookCb(void *) { hookScan(); }
@@ -530,13 +594,41 @@ struct TxBatch {
   uint32_t dst;
   uint8_t n;
   bool viaUplink;   // dst is our WAN gateway (a REPORT)
+  // REPORT fan-out (a mesh point following several gateways, meshgw.h): one build, sent to nd
+  // destinations; every part starts {"nr":0, and its byte 6 is set to each destination's nr
+  uint8_t nd;
+  uint32_t dsts[4];
+  uint8_t nrs[4];
+  bool fan;
   uint16_t len[MAX_PARTS];
   char data[MAX_PARTS][DGRAM_MAX];
 };
 
 static void txCb(void *arg) {
   TxBatch *b = (TxBatch *)arg;
-  if (s_pcb) {
+  if (s_pcb && b->fan) {
+    // Every gateway on the mesh, the selected one included, is inside the HaLow netif's subnet:
+    // pinned to that netif (not F2's gw == dst guard, which only the selection passes), else
+    // routed as usual.
+    struct netif *o = g_ulNif[wanIdx(WAN_HALOW)];
+    uint32_t a = o && netif_is_up(o) ? ip4_addr_get_u32(netif_ip4_addr(o)) : 0;
+    uint32_t m = a ? ip4_addr_get_u32(netif_ip4_netmask(o)) : 0;
+    for (int k = 0; k < b->nd; k++) {
+      ip_addr_t dst;
+      ip_addr_set_ip4_u32(&dst, b->dsts[k]);
+      IP_SET_TYPE(&dst, IPADDR_TYPE_V4);
+      bool pin = a && ((b->dsts[k] ^ a) & m) == 0;
+      for (int i = 0; i < b->n; i++) {
+        b->data[i][6] = (char)('0' + b->nrs[k]);   // each send copies the data: patching between sends is safe
+        struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, b->len[i], PBUF_RAM);
+        if (!p) break;
+        memcpy(p->payload, b->data[i], b->len[i]);
+        if (pin) udp_sendto_if(s_pcb, p, &dst, CLIENTS_PORT, o);
+        else udp_sendto(s_pcb, p, &dst, CLIENTS_PORT);
+        pbuf_free(p);
+      }
+    }
+  } else if (s_pcb) {
     ip_addr_t dst;
     ip_addr_set_ip4_u32(&dst, b->dst);
     IP_SET_TYPE(&dst, IPADDR_TYPE_V4);
@@ -586,6 +678,7 @@ struct View {
   uint32_t src;       // sender IP, 0 = unused
   uint32_t rxMs;      // when the last complete message arrived
   uint32_t replyMs;   // downstream: last NETWORK sent back
+  uint8_t nr;         // downstream: 1 = the sender reports to us but uses another gateway (no NETWORK back)
   char from[CLIENT_HOST_MAX + 1];
   uint8_t nUnits;
   URec units[VIEW_UNITS];
@@ -596,6 +689,7 @@ struct View {
 struct Stage {   // a message being reassembled
   View v;
   uint8_t type;  // 0 free, 1 rep, 2 net
+  uint8_t nr;    // the message's "nr" (0 when absent)
   uint16_t id;
   uint8_t parts;
   uint32_t mask, t0;
@@ -607,6 +701,9 @@ static Stage *s_stage = nullptr;
 static uint16_t s_msgId = 0;
 static uint32_t s_repLastMs = 0;              // last REPORT sent (reportTick), 0 = send now
 static volatile bool s_upChanged = false;     // clientsUplinkChanged() -> clientsLoop
+// REPORT counters (loop): received with nr 0 / nr 1, NETWORK replies sent; REPORTs sent to an
+// nr-0 / nr-1 destination
+static uint32_t s_repRx = 0, s_repRxNr = 0, s_netTx = 0, s_repTx = 0, s_repTxNr = 0;
 
 static bool fresh(const View &v, uint32_t now) { return v.src && now - v.rxMs < VIEW_TTL_MS; }
 
@@ -737,7 +834,9 @@ static void buildMerged(bool withUp, uint32_t now) {
   memset(&me, 0, sizeof(me));
   me.self = me.sub = true;
   scpy(me.u.name, sizeof(me.u.name), cfg.sys.hostname);
-  scpy(me.u.parent, sizeof(me.u.parent), upFresh ? s_up->from : "");
+  // before the selected gateway's first NETWORK, a mesh point names that gateway itself, so every
+  // gateway it reports to (nr 1 too) shows the same parent ("" when not following gateways)
+  scpy(me.u.parent, sizeof(me.u.parent), upFresh ? s_up->from : meshgwSelectedName());
   sanitizeFw(FW_VERSION, me.u.fw, sizeof(me.u.fw));
   me.u.gw = netWanGateway();
   me.u.ip = me.u.gw ? (uint32_t)netWanIp() : 0;
@@ -821,6 +920,7 @@ struct PartWriter {
   TxBatch *b;
   const char *type;
   uint16_t id;
+  bool fan = false;   // header starts {"nr":0, (the digit, byte 6, is set per destination)
   int cur = -1, cnt = 0;
   bool inD[MAX_PARTS];
   bool overflow = false;
@@ -833,8 +933,8 @@ struct PartWriter {
   bool open(bool dPhase) {
     if (b->n >= MAX_PARTS) { overflow = true; return false; }
     cur = b->n++;
-    int l = snprintf(b->data[cur], DGRAM_MAX, "{\"v\":1,\"t\":\"%s\",\"s\":\"%s\",\"id\":%u,\"part\":%d,\"u\":[%s", type,
-                     cfg.sys.hostname, (unsigned)id, cur, dPhase ? "],\"d\":[" : "");
+    int l = snprintf(b->data[cur], DGRAM_MAX, "{%s\"v\":1,\"t\":\"%s\",\"s\":\"%s\",\"id\":%u,\"part\":%d,\"u\":[%s",
+                     fan ? "\"nr\":0," : "", type, cfg.sys.hostname, (unsigned)id, cur, dPhase ? "],\"d\":[" : "");
     b->len[cur] = l > 0 ? l : 0;
     inD[cur] = dPhase;
     cnt = 0;
@@ -863,18 +963,30 @@ struct PartWriter {
   }
 };
 
-// Send the merged view (as built) to dst. skip: a downstream view whose units
+// Send the merged view (as built) to dst[0..n-1]. skip: a downstream view whose units
 // (and their devices) are left out because the receiver reported them itself.
 // viaUplink: dst is our WAN gateway, reached over the active uplink (see txCb).
-static void sendMerged(uint32_t dst, const char *type, const View *skip, bool viaUplink) {
+// nr: null for one plain destination; otherwise the REPORT fan-out, each destination with its
+// nr (0: the gateway we use, 1: another one). false: nothing was posted.
+static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const char *type, const View *skip,
+                         bool viaUplink) {
+  if (n < 1) return false;
+  if (n > 4) n = 4;
   TxBatch *b = (TxBatch *)heap_caps_malloc(sizeof(TxBatch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!b) b = (TxBatch *)malloc(sizeof(TxBatch));
-  if (!b) return;
-  b->dst = dst;
+  if (!b) return false;
+  b->dst = dst[0];
   b->n = 0;
   b->viaUplink = viaUplink;
+  b->fan = nr != nullptr;
+  b->nd = b->fan ? (uint8_t)n : 0;
+  for (int k = 0; k < b->nd; k++) {
+    b->dsts[k] = dst[k];
+    b->nrs[k] = nr[k] ? 1 : 0;
+  }
   PartWriter w;
   w.b = b;
+  w.fan = b->fan;
   w.type = type;
   w.id = ++s_msgId;
   bool skipU[M_UNITS];
@@ -905,7 +1017,15 @@ static void sendMerged(uint32_t dst, const char *type, const View *skip, bool vi
     lastWarn = millis();
     logf("clients: network list larger than %d datagrams, truncated", MAX_PARTS);
   }
-  if (tcpip_callback(txCb, b) != ERR_OK) free(b);
+  if (tcpip_callback(txCb, b) != ERR_OK) {
+    free(b);
+    return false;
+  }
+  return true;
+}
+
+static bool sendMerged(uint32_t dst, const char *type, const View *skip, bool viaUplink) {
+  return sendMergedTo(&dst, nullptr, 1, type, skip, viaUplink);
 }
 
 static uint32_t parseIp(const char *s) {
@@ -990,11 +1110,26 @@ static void commitReport(Stage &st, uint32_t now) {
     }
   for (int i = 0; i < MAX_DOWN && !slot; i++)
     if (!fresh(s_down[i], now)) slot = &s_down[i];
-  if (!slot) return;   // 8 downstream units already
-  // replyMs stays with the slot when its sender or address changes: alternating
+  // 8 downstream units already: a unit using us (nr 0) displaces the oldest one that uses
+  // another gateway (nr 1); otherwise the report is dropped
+  View *old = nullptr;
+  for (int i = 0; i < MAX_DOWN && !slot && !st.nr; i++)
+    if (s_down[i].nr && (!old || (int32_t)(s_down[i].rxMs - old->rxMs) < 0)) old = &s_down[i];
+  if (!slot && old) {   // a different unit: the evicted sender's reply limit does not carry over
+    slot = old;
+    slot->replyMs = 0;
+  }
+  if (!slot) return;
+  // otherwise replyMs stays with the slot when its sender or address changes: alternating
   // source addresses under one name must not defeat the per-sender reply limit.
   viewCopy(*slot, st.v, DOWN_DEV);
   slot->rxMs = now;
+  slot->nr = st.nr;
+  if (st.nr) {   // it uses another gateway: listed as it reports itself (its parent), no NETWORK back
+    s_repRxNr++;
+    return;
+  }
+  s_repRx++;
   int k = viewFind(*slot, slot->from);   // the sender is attached to us
   if (k >= 0) scpy(slot->units[k].parent, sizeof(slot->units[k].parent), cfg.sys.hostname);
   static uint32_t budgetMs = 0;   // and at most REPLY_BUDGET NETWORK replies per second overall
@@ -1004,7 +1139,7 @@ static void commitReport(Stage &st, uint32_t now) {
     slot->replyMs = now;
     budgetN++;
     buildMerged(true, now);
-    sendMerged(slot->src, "net", slot, false);
+    if (sendMerged(slot->src, "net", slot, false)) s_netTx++;
   }
 }
 
@@ -1021,6 +1156,10 @@ static void handleDatagram(const RxSlot &rx, uint32_t now) {
             jint(cJSON_GetObjectItemCaseSensitive(root, "part"), 0, parts - 1, &part) && s &&
             clientsSanitizeName(s, strlen(s), from, sizeof(from)) && strcasecmp(from, cfg.sys.hostname);
   // REPORTs only from hosts on our LANs, NETWORK only from our WAN gateway on the WAN
+  // "nr" (REPORT fan-out): absent means 0; present, it must be 0 or 1
+  long nr = 0;
+  const cJSON *nrj = cJSON_GetObjectItemCaseSensitive(root, "nr");
+  if (ok && nrj && !(jint(nrj, 0, 1, &nr) && nrj->valuedouble == (double)nr)) ok = false;
   if (ok && type == 1) ok = rx.role != ROLE_WAN && netIsLanClient(IPAddress(rx.src));
   if (ok && type == 2) ok = rx.role == ROLE_WAN && rx.src == netWanGateway();
   if (!ok) { cJSON_Delete(root); return; }
@@ -1035,8 +1174,10 @@ static void handleDatagram(const RxSlot &rx, uint32_t now) {
     for (int i = 1; i < STAGES; i++)
       if ((int32_t)(s_stage[i].t0 - st->t0) < 0) st = &s_stage[i];
   }
-  if (st->type != type || st->v.src != rx.src || st->id != id || st->parts != parts || now - st->t0 > STAGE_TTL_MS) {
+  if (st->type != type || st->v.src != rx.src || st->id != id || st->parts != parts || st->nr != nr ||
+      now - st->t0 > STAGE_TTL_MS) {
     st->type = type;
+    st->nr = (uint8_t)nr;
     st->id = (uint16_t)id;
     st->parts = (uint8_t)parts;
     st->mask = 0;
@@ -1064,18 +1205,37 @@ static void handleDatagram(const RxSlot &rx, uint32_t now) {
 }
 
 static void reportTick(uint32_t now) {
-  static uint32_t lastSig = 0, lastGw = 0;
-  uint32_t gw = netWanGateway();
+  static uint32_t lastSig = 0, lastGw = 0, lastDst = 0;
+  // A mesh point following announced gateways reports to every usable one: the selection
+  // first (nr 0), the others with nr 1 (meshgw.h). Otherwise the WAN gateway only.
+  uint32_t d[4];
+  uint8_t nr[4];
+  int n = meshgwReportTargets(d, nr);
+  if (n > 4) n = 4;
+  uint32_t gw = n > 0 ? d[0] : netWanGateway();
   if (!gw) { s_repLastMs = 0; return; }
+  uint32_t dst = 0;   // destination signature: a new set of gateways hears us at once
+  if (n > 0) {
+    dst = 2166136261u;
+    for (int k = 0; k < n; k++) dst = ((dst ^ d[k]) * 16777619u) ^ nr[k];
+    dst |= 1;
+  }
   buildMerged(false, now);
   uint32_t sig = mergedSignature();
-  bool due = !s_repLastMs || gw != lastGw || now - s_repLastMs >= REPORT_MS ||
+  bool due = !s_repLastMs || gw != lastGw || dst != lastDst || now - s_repLastMs >= REPORT_MS ||
              (sig != lastSig && now - s_repLastMs >= REPORT_MIN_MS);
   if (!due) return;
-  sendMerged(gw, "rep", nullptr, true);
+  if (n > 0 ? sendMergedTo(d, nr, n, "rep", nullptr, true) : sendMerged(gw, "rep", nullptr, true)) {
+    if (n <= 0) s_repTx++;
+    for (int k = 0; k < n; k++) {
+      if (nr[k]) s_repTxNr++;
+      else s_repTx++;
+    }
+  }
   s_repLastMs = now ? now : 1;
   lastSig = sig;
   lastGw = gw;
+  lastDst = dst;
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,6 +1326,14 @@ bool clientsDnsLookup(const char *q, uint32_t *ip) {
 // of small internal-RAM allocations. Every string written here is sanitised
 // ([A-Za-z0-9.+:-] only), so none needs escaping.
 void clientsUplinkChanged() { s_upChanged = true; }
+
+void clientsReportStats(uint32_t out[5]) {
+  out[0] = s_repRx;
+  out[1] = s_repRxNr;
+  out[2] = s_netTx;
+  out[3] = s_repTx;
+  out[4] = s_repTxNr;
+}
 
 String clientsJson() {
   if (!s_mu) return "{\"self\":\"\",\"share\":false,\"units\":[],\"devices\":[]}";

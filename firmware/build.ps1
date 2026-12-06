@@ -215,6 +215,10 @@ if ($HalowBackend -eq 'morse') {
   }
   # one uplink only: the multi-uplink engine (uplinks.cpp; its uplinksLoop is extern "C") must not be linked
   if ($wrapSyms | Select-String -CaseSensitive -Quiet '\buplinksLoop\b') { throw "Morse build must not link the uplink engine" }
+  # no mesh on this backend: meshgw.cpp compiles empty (its tick is extern "C" so unmangled)
+  if ($wrapSyms | Select-String -CaseSensitive -Quiet '\bmeshgwTickT\b') { throw "Morse build must not link the several-gateway mesh code" }
+  # no HaLow AP on this backend: the station-to-station relay (halow_relay.cpp) must not be linked
+  if ($wrapSyms | Select-String -CaseSensitive -Quiet '\bbssRelayInput\b') { throw "Morse build must not link the HaLow station relay" }
   $mapTxt = [IO.File]::ReadAllText($Map)
   if ($mapTxt.Contains("libheltec_halow.a(HaLow.cpp.o)")) { throw "Morse build pulled libheltec_halow.a(HaLow.cpp.o)" }
   if ($Board -eq 'xiao') {
@@ -226,8 +230,14 @@ if ($HalowBackend -eq 'morse') {
   throw "uplink engine not linked: uplinksLoop missing"
 } elseif (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\b__wrap_tcpip_input\b')) {
   throw "uplink engine's input filter not linked: __wrap_tcpip_input missing"
+} elseif (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\bmeshgwTickT\b')) {
+  throw "several-gateway mesh code not linked: meshgwTickT missing"
 }
-Write-Host "Post-link checks: uplink wraps linked, probe core linked$(if ($HalowBackend -eq 'morse') { ', no uplink engine' } else { ', uplink engine linked' })"
+if ($HalowBackend -ne 'morse' -and -not ($wrapSyms | Select-String -CaseSensitive -Quiet '\bbssRelayInput\b')) {
+  # the HaLow AP's station-to-station relay (halow_relay.cpp; extern "C" so unmangled)
+  throw "HaLow station relay not linked: bssRelayInput missing"
+}
+Write-Host "Post-link checks: uplink wraps linked, probe core linked$(if ($HalowBackend -eq 'morse') { ', no uplink engine, no mesh gateway code, no station relay' } else { ', uplink engine, mesh gateway code and station relay linked' })"
 
 # 5b) one image for a blank chip (web flasher / esptool at 0x0):
 #     bootloader @0x0, partition table @0x8000, boot_app0 @0xe000, app @0x10000

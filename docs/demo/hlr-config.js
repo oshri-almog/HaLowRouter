@@ -22,6 +22,8 @@
  *   uplinks(cfg)                 the configured uplinks in wan.order (configUplinks)
  *   halowBases(cfg)              how many BSSIDs halow.bases lists (configHalowBases)
  *   halowDefaultCreds(cfg)       the HaLow SSID or password is the factory one (configHalowDefaultCreds)
+ *   usbDefaultThird(mac)         N of a unit's default USB LAN 192.168.N.0/24 (configUsbThirdForMac)
+ *   sampleMac(board)             the demo unit's factory MAC (ESP_MAC_WIFI_STA)
  *   baseWdMinMinutes(cfg)        the shortest WAN watchdog other than off with BASEs listed (configBaseWdMinMinutes)
  * board is 'rc32' (all features) or 'xiao' (HaLow off/sta, US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet,
  * USB LAN). backend is the HaLow backend: 'heltec' (default; up to 3 uplinks) or 'morse' (HaLow off/sta,
@@ -35,7 +37,9 @@
   var HLR_BASES = 4;   // BASEs a HaLow client can list (halow.bases)
   var HALOW_DEFAULT_SSID = 'HaLowRouter', HALOW_DEFAULT_PASS = 'halowrouter';   // the factory HaLow network
   var WIFI_MAX_CHANNEL = 11;   // no Wi-Fi country set: the driver's world-safe default allows 1-11
-  var MAC_SUFFIX = { rc32: 'DDC4', xiao: '5E10' };   // sample MAC suffixes (hostname / AP SSID)
+  // sample factory MACs (ESP_MAC_WIFI_STA, as hlr-status.js): the hostname / AP SSID suffix and the USB subnet
+  var SAMPLE_MAC = { rc32: '2A:84:85:9D:DD:C4', xiao: '2A:84:85:6A:5E:10' };
+  var MAC_SUFFIX = { rc32: 'DDC4', xiao: '5E10' };   // last two bytes of SAMPLE_MAC
 
   // Morse regulatory database (libraries/wifi-halow/src/mmregdb.c): S1G channel numbers per
   // bandwidth. AU is the board package's default list (s1g_channel_list_au_80211_2020).
@@ -59,6 +63,7 @@
   function backendOf(board, backend) { return board === 'xiao' || backend === 'morse' ? 'morse' : 'heltec'; }
   function halowModeAllowed(backend, m) { return backend === 'morse' ? (m === 'off' || m === 'sta') : true; }
   function maxUplinks(backend) { return backend === 'morse' ? 1 : 3; }   // configMaxUplinks
+  function meshGwMax(backend) { return backend === 'morse' ? 0 : 4; }   // configMeshGwMax
   var XIAO_REGIONS = ['US', 'CA', 'AU'];
   function regionAllowed(board, r) { return board !== 'xiao' || XIAO_REGIONS.indexOf(r) >= 0; }
   function boardHasWifi(board) { return board !== 'xiao'; }
@@ -257,7 +262,7 @@
   function dup(n) { return JSON.parse(JSON.stringify(n)); }
   function jstr(o, k) { var v = item(o, k, true); return v && v.t === 's' ? cstr(v.v) : null; }
 
-  // ---- uplinks (configIsUplink / configUplinks / configWanIf / configInetProbeOn) ----
+  // ---- uplinks (configIsUplink / configUplinks / configWanIf / configInetProbeOn / configMeshGwNumbered) ----
 
   var UL_ORDER = ['eth', 'halow', 'wifi'];   // the default wan.order
   var UL_LABEL = { eth: 'Ethernet', wifi: 'Wi-Fi client', halow: 'HaLow client' };   // wanIfLabel
@@ -275,9 +280,20 @@
     return order.filter(function (w) { return isUplink(c, w); });
   }
   function primaryOf(c) { return uplinksOf(c)[0] || 'none'; }
+  // A mesh gateway with a number (halow.mesh_gw_id 1-4; none on the Morse backend, where the
+  // mesh modes are rejected anyway): one of several gateways on one mesh
+  function meshGwNumbered(c) { return !!c.halow && c.halow.mode === 'mesh_gw' && c.halow.mesh_gw_id >= 1; }
+  // configMeshPointFollows: a mesh point that follows the numbered gateways (mesh_select not off)
+  function meshPointFollows(c) { return !!c.halow && c.halow.mode === 'mesh_point' && c.halow.mesh_select !== 'off'; }
+  function meshUses5357(c) { return meshGwNumbered(c) || meshPointFollows(c); }   // configMeshUses5357
+  var MESHGW_PORT = 5357;
+  function meshSlice(k) { var lo = 100 + 25 * (k - 1); return [lo, lo + 24]; }   // configMeshSlice
+  function hasEnabledUdpForward(c, port) {
+    return (c.port_forwards || []).some(function (p) { return p.enabled && p.proto === 'udp' && p.ext_port === port; });
+  }
   function inetProbeOn(c) {
     var p = c.wan.inet_probe;
-    return p === 'on' ? true : p === 'off' ? false : uplinksOf(c).length >= 2;
+    return p === 'on' ? true : p === 'off' ? false : uplinksOf(c).length >= 2 || meshGwNumbered(c);
   }
   function addrOf(w) { var a = {}; UL_KEYS.forEach(function (k) { a[k] = w[k]; }); return a; }
   function sameField(k, a, b) { return k === 'dhcp' ? a === b : ipNorm(a) === ipNorm(b); }   // one UL_KEYS field
@@ -308,6 +324,19 @@
              dhcp_end: '192.168.' + third + '.199', lease_min: 120, nat: true };
   }
 
+  // The USB LAN's default third octet for a factory MAC (configUsbThirdForMac): 170 + FNV-1a 32 of
+  // the 6 MAC bytes % 80, so 170..249, with 178 (the Fritz!Box LAN) moved to 179.
+  // tools/check_validate_parity.js checks it against the expectations written in config.cpp.
+  function usbDefaultThird(mac) {
+    var b = String(mac).split(':'), h = 0x811c9dc5;
+    for (var i = 0; i < 6; i++) {
+      h ^= parseInt(b[i], 16) & 0xff;
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    var n = 170 + (h >>> 0) % 80;
+    return n === 178 ? 179 : n;
+  }
+
   // WAN: the legacy mirror of the primary uplink, and the template of every uplink
   function wanDefaults() {
     function t() { return { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0', gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' }; }
@@ -332,10 +361,12 @@
       wifi: { mode: 'ap', ap_ssid: 'HaLowRouter-' + suffix, ap_pass: 'halowsetup', ap_channel: 6, ap_hidden: false,
               ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0 },
       halow: { mode: 'ap', region: 'US', ssid: HALOW_DEFAULT_SSID, pass: HALOW_DEFAULT_PASS, channel: 28, bw: 8, max_stas: 8,
-               tx_power_dbm: 0, beacon_tu: 0, dtim: 0, lan: lanDefaults(150), mesh_peers: ['', '', '', ''],
+               tx_power_dbm: 0, beacon_tu: 0, dtim: 0, ap_isolate: false, lan: lanDefaults(150), mesh_peers: ['', '', '', ''],
                // no BASEs listed: the BASE selector stays off (the same on every board and backend)
-               bases: ['', '', '', ''], base_names: ['', '', '', ''], bases_only: false, failback: false, fail_s: 40 },
-      usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(170) },
+               bases: ['', '', '', ''], base_names: ['', '', '', ''], bases_only: false, failback: false, fail_s: 40,
+               // several gateways on one mesh: the only gateway; a mesh point follows them when several announce
+               mesh_gw_id: 0, mesh_prio: 5, mesh_select: 'auto', mesh_failback_s: 60 },
+      usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(usbDefaultThird(SAMPLE_MAC[board])) },
       port_forwards: []
     };
     if (backendOf(board, backend) === 'morse') {
@@ -445,8 +476,9 @@
               tx_power_qdbm: f.tx_power_qdbm },
       halow: { mode: h.mode, region: h.region, ssid: h.ssid, pass: h.pass, channel: h.channel, bw: h.bw,
                max_stas: h.max_stas, tx_power_dbm: h.tx_power_dbm, beacon_tu: h.beacon_tu, dtim: h.dtim,
-               lan: lanToJson(h.lan), mesh_peers: peers, bases: bases, base_names: names, bases_only: !!h.bases_only,
-               failback: !!h.failback, fail_s: h.fail_s },
+               ap_isolate: !!h.ap_isolate, lan: lanToJson(h.lan), mesh_peers: peers, bases: bases, base_names: names, bases_only: !!h.bases_only,
+               failback: !!h.failback, fail_s: h.fail_s, mesh_gw_id: h.mesh_gw_id, mesh_prio: h.mesh_prio,
+               mesh_select: String(h.mesh_select), mesh_failback_s: h.mesh_failback_s },
       usb: { mode: u.mode, offer_gateway: !!u.offer_gateway, lan: lanToJson(u.lan) },
       port_forwards: (c.port_forwards || []).map(function (p) {
         return { enabled: !!p.enabled, name: p.name, proto: p.proto === 'udp' ? 'udp' : 'tcp', ext_port: p.ext_port,
@@ -508,6 +540,19 @@
     if (optional && p === -1) return false;
     if (p < 0 || p > 48 || (p >= 22 && p <= 25)) return true;
     return RESERVED_PINS.indexOf(p) >= 0;
+  }
+
+  // meshGwLanOk: a numbered mesh gateway's HaLow LAN rules; the reason, or ''
+  function meshGwLanErr(c) {
+    var k = c.halow.mesh_gw_id, sl = meshSlice(k), l = c.halow.lan, pre = 'Mesh gateway ' + k + ': ';
+    var ip = ipU32(l.ip), s = ipU32(l.dhcp_start), e = ipU32(l.dhcp_end);
+    if (ipU32(l.mask) !== 0xFFFFFF00) return pre + 'the HaLow LAN must be a /24 (netmask 255.255.255.0)';
+    if ((ip & 0xFF) !== k) return pre + 'the router IP must end in .' + k;
+    if (!l.dhcp) return pre + 'the HaLow DHCP server must be on';
+    if ((s & 0xFF) < sl[0] || (e & 0xFF) > sl[1])
+      return pre + 'the DHCP pool must lie inside .' + sl[0] + '-.' + sl[1] + ", this gateway's share of the mesh subnet";
+    if (!l.nat) return pre + 'NAT must be on (mesh points reach the internet through this gateway)';
+    return '';
   }
 
   // blen: byte lengths of strings set by this request (slen), which can differ from u8len() of the
@@ -626,6 +671,13 @@
                  ' minutes with BASEs listed: a move between BASEs can take fail_s + 110 s';
       }
     }
+    // several gateways on one mesh
+    if (meshGwNumbered(c)) {
+      if ((err = meshGwLanErr(c))) return err;
+      if (!s.dns_proxy) return 'Several mesh gateways need the DNS proxy (sys.dns_proxy): mesh points send their DNS queries to the gateway they use';
+    }
+    if (meshPointFollows(c) && !s.dns_proxy)
+      return 'A mesh point that follows several gateways needs the DNS proxy (sys.dns_proxy), or set halow.mesh_select to off';
     if (e.mode !== 'off') {
       if (e.spi_mhz < 1 || e.spi_mhz > 40) return 'Ethernet SPI clock must be 1-40 MHz (the W5100 is capped at 13 MHz)';
       var pins = [e.pins.cs, e.pins.sck, e.pins.mosi, e.pins.miso, e.pins.rst, e.pins['int']];
@@ -643,9 +695,9 @@
       if (!p.ext_port || !p.port) return 'port forward: ports must be 1-65535';
       if (!p.enabled) continue;
       if ((!udp && p.ext_port === 80) || (udp && (p.ext_port === 53 || p.ext_port === 67 || p.ext_port === 5353)) ||
-          (udp && p.ext_port === 5356 && s.share_clients))
+          (udp && p.ext_port === 5356 && s.share_clients) || (udp && p.ext_port === MESHGW_PORT && meshUses5357(c)))
         return 'port forward: external port ' + p.ext_port + '/' + (udp ? 'udp' : 'tcp') +
-               ' is used by the router itself (web UI, DNS, DHCP, mDNS or client-list sharing)';
+               ' is used by the router itself (web UI, DNS, DHCP, mDNS, client-list sharing or mesh gateway announcements)';
       var d = ipU32(p.ip);
       var bad = !d || d === 0xFFFFFFFF || (d >>> 24) === 127 || (d >>> 28) === 0xE;
       var inLan = false;
@@ -691,11 +743,67 @@
     return out;
   }
 
+  // halow.mesh_select (meshSelectFrom): "auto", "off" or "1"-"4" (any case), or the number 1-4 -> the
+  // stored string, or null
+  function meshSelectFrom(x) {
+    if (x.t === 'n') return x.v === Math.floor(x.v) && x.v >= 1 && x.v <= 4 ? String(x.v) : null;
+    if (x.t !== 's') return null;
+    var l = asciiLower(cstr(x.v));
+    return l === 'auto' || l === 'off' || /^[1-4]$/.test(l) ? l : null;
+  }
+  // printf("%g") with precision P (6 by default)
+  function fmtG(n, P) {
+    P = P || 6;
+    if (n !== n) return 'nan';
+    if (!isFinite(n)) return n > 0 ? 'inf' : '-inf';
+    if (n === 0) return '0';
+    var ex = n.toExponential(P - 1), at = ex.indexOf('e'), X = parseInt(ex.slice(at + 1), 10), t;
+    function trim(m) { return m.indexOf('.') >= 0 ? m.replace(/0+$/, '').replace(/\.$/, '') : m; }
+    if (X < -4 || X >= P) {
+      t = Math.abs(X);
+      return trim(ex.slice(0, at)) + 'e' + (X < 0 ? '-' : '+') + (t < 10 ? '0' : '') + t;
+    }
+    return trim(n.toFixed(P - 1 - X));
+  }
+  // cJSON_PrintUnformatted of a parsed node
+  function cjsonPrint(x) {
+    switch (x.t) {
+      case 'z': return 'null';
+      case 'b': return x.v ? 'true' : 'false';
+      case 's': return JSON.stringify(cstr(x.v));
+      case 'n': {
+        var n = x.v;
+        if (!isFinite(n)) return 'null';
+        if (n === Math.floor(n) && Math.abs(n) <= 2147483647) return String(n);
+        var g = fmtG(n, 15);
+        return Number(g) === n ? g : fmtG(n, 17);
+      }
+      case 'a': return '[' + x.v.map(cjsonPrint).join(',') + ']';
+      default: return '{' + x.k.map(function (k, i) { return JSON.stringify(k) + ':' + cjsonPrint(x.v[i]); }).join(',') + '}';
+    }
+  }
+  // jsonValText: a value as an error message quotes it (a string's text, a number as %g, else the JSON
+  // text cut to 20 characters)
+  function jsonValText(x) {
+    if (x.t === 's') return cstr(x.v);
+    if (x.t === 'n') return fmtG(x.v);
+    return scpy(cjsonPrint(x), 21);
+  }
+  // configPreF3Doc: a whole exported document from firmware without F3 (sections, the HaLow keys every
+  // version exports, none of the F3-only keys; not fail_s, which F1 ships too)
+  function preF3Doc(root) {
+    if (!['sys', 'wan', 'wifi', 'halow'].every(function (k) { return isObj(item(root, k, true)); })) return false;
+    var h = item(root, 'halow', true);
+    return ['mode', 'lan', 'mesh_peers'].every(function (k) { return !!item(h, k, true); }) &&
+           !['mesh_gw_id', 'mesh_prio', 'mesh_select', 'mesh_failback_s'].some(function (k) { return !!item(h, k, true); });
+  }
+
   // Every section of root on top of base: type and range checks only (parseInto), then -> {cfg, blen} | {err}.
   // posted: a user's change on top of the running config (POST /api/config), not a saved config.
   function parseInto(root, base, posted) {
     var c = dup(base), err = '', ok = true, o, s, v, blen = {};
     var legacyGiven = false, ifsGiven = {};
+    var msGiven = false, failSGiven = false;   // halow.mesh_select / halow.fail_s in this document
 
     function getStr(o, k, dst, key, size, lenKey) {
       var x = jstr(o, k);
@@ -856,6 +964,7 @@
       c.halow.region = asciiUpper(c.halow.region);
       getStr(o, 'ssid', c.halow, 'ssid', 33);
       getStr(o, 'pass', c.halow, 'pass', 65, 'halow_pass');
+      getBool(o, 'ap_isolate', c.halow, 'ap_isolate');
       ok = ok && getNum(o, 'channel', c.halow, 'channel', 0, 255) && getNum(o, 'bw', c.halow, 'bw', 0, 8) &&
            getNum(o, 'max_stas', c.halow, 'max_stas', 1, 8) && getNum(o, 'tx_power_dbm', c.halow, 'tx_power_dbm', 0, 36) &&
            getNum(o, 'beacon_tu', c.halow, 'beacon_tu', 0, 10000) &&
@@ -889,6 +998,16 @@
       getBool(o, 'bases_only', c.halow, 'bases_only');
       getBool(o, 'failback', c.halow, 'failback');
       ok = ok && getNum(o, 'fail_s', c.halow, 'fail_s', 20, 600);
+      failSGiven = !!item(o, 'fail_s', true);
+      // several gateways on one mesh (parsed and range-checked on every backend, inert on Morse)
+      ok = ok && getNum(o, 'mesh_gw_id', c.halow, 'mesh_gw_id', 0, 4) && getNum(o, 'mesh_prio', c.halow, 'mesh_prio', 1, 9) &&
+           getNum(o, 'mesh_failback_s', c.halow, 'mesh_failback_s', 0, 3600);
+      var ms = item(o, 'mesh_select', true);
+      msGiven = !!ms;
+      if (ok && ms) {
+        if ((v = meshSelectFrom(ms)) !== null) c.halow.mesh_select = v;
+        else { err = "halow.mesh_select: unknown value '" + jsonValText(ms) + "' (auto, off or a gateway number 1-4)"; ok = false; }
+      }
     }
     if (ok && (o = item(root, 'usb'))) {
       if (!isObj(o)) { err = 'usb must be an object'; ok = false; }
@@ -955,6 +1074,16 @@
     if (ok && p === 'none' && legacyGiven && !ifsGiven.eth && !ifsGiven.wifi && !ifsGiven.halow)
       UL_ORDER.forEach(function (w) { c.wan.ifs[w] = addrOf(c.wan); });   // no uplink yet: keep the block for later
     if (ok && p !== 'none') UL_KEYS.forEach(function (k) { c.wan[k] = c.wan.ifs[p][k]; });
+    // A whole document from firmware without F3 (a 1.2 backup, a 1.2 saved config): every F3 key it
+    // lacks takes its default, as a factory unit would have
+    if (ok && preF3Doc(root)) {
+      c.halow.mesh_gw_id = 0; c.halow.mesh_prio = 5; c.halow.mesh_failback_s = 60; c.halow.mesh_select = 'auto';
+      if (!failSGiven) c.halow.fail_s = 40;
+    }
+    // Demote: a document that keeps or makes a mesh point and does not mention mesh_select is never
+    // rejected for it (1.2 accepted it); posted or not, judged on the resulting config
+    if (ok && !msGiven && c.halow.mode === 'mesh_point' && (!c.sys.dns_proxy || hasEnabledUdpForward(c, MESHGW_PORT)))
+      c.halow.mesh_select = 'off';
     return ok ? { cfg: c, blen: blen } : { err: err };
   }
 
@@ -990,10 +1119,41 @@
   }
   function jsonSet(o, key, v) { delItem(o, key, true); addItem(o, key, v); }
 
+  // jsonMeshGwId: the gateway number of a tree that makes a numbered mesh gateway (Heltec only), else 0
+  function jsonMeshGwId(root, backend) {
+    var h = item(root, 'halow'), m = isObj(h) ? jstr(h, 'mode') : null, id = isObj(h) ? item(h, 'mesh_gw_id', true) : null;
+    if (!meshGwMax(backend) || m === null || modeFrom(HALOW_MODES, m) !== 'mesh_gw' || !id || id.t !== 'n') return 0;
+    return id.v === Math.floor(id.v) && id.v >= 1 && id.v <= 4 ? id.v : 0;
+  }
+  // meshFill (Fill(k)): halow.lan becomes mesh gateway k's; a.b.c from the stored halow.lan.ip if it
+  // parses, else 192.168.150; the other lan keys stay
+  function meshFill(root, k) {
+    var l = jsonSection(jsonSection(root, 'halow'), 'lan'), ip = jstr(l, 'ip'), a = [192, 168, 150], b = ip !== null ? ipParse(ip) : null;
+    if (b) a = b.slice(0, 3);
+    var sl = meshSlice(k);
+    function host(d) { return { t: 's', v: a.join('.') + '.' + d }; }
+    jsonSet(l, 'ip', host(k));
+    jsonSet(l, 'mask', { t: 's', v: '255.255.255.0' });
+    jsonSet(l, 'dhcp', { t: 'b', v: true });
+    jsonSet(l, 'dhcp_start', host(sl[0]));
+    jsonSet(l, 'dhcp_end', host(sl[1]));
+    jsonSet(l, 'nat', { t: 'b', v: true });
+  }
+  // disableUdpForward: every enabled UDP forward of port in a tree is turned off
+  function disableUdpForward(root, port) {
+    var pf = item(root, 'port_forwards');
+    if (!pf || pf.t !== 'a') return;
+    pf.v.forEach(function (r) {
+      var en = item(r, 'enabled', true), ext = item(r, 'ext_port', true), proto = jstr(r, 'proto');
+      if (!(en && en.t === 'b' && en.v === false) && proto !== null && strcasecmpEq(proto, 'udp') && ext && ext.t === 'n' && ext.v === port)
+        jsonSet(r, 'enabled', { t: 'b', v: false });
+    });
+  }
+
   function configRepair(text, def, board, backend) {
     var root = cjsonParse(text);
     if (!root) return { err: 'malformed JSON' };
-    var fixed = '', res = null, err = '';
+    var fixed = '', res = null, err = '', gk4 = 0;   // gk4: step 4's numbered mesh gateway
     var what = ['', 'port forwards removed', 'Ethernet turned off', 'LAN/WAN addressing reset to defaults',
                 'reset to defaults, HaLow/Wi-Fi AP/admin settings kept'];
     for (var step = 0; step <= 4 && !res; step++) {
@@ -1045,6 +1205,33 @@
               fixed += 'WAN watchdog raised to ' + wdMin + ' min (needed with several BASEs)';
             }
           }
+          // several gateways on one mesh (Heltec only)
+          var f2Proxy = wans > 1 && !t.sys.dns_proxy;   // the uplink rule above turned the proxy on
+          var addFix = function (what) { fixed += (fixed ? ', ' : '') + what; };
+          if (meshGwMax(backend) && meshGwNumbered(t)) {
+            var gk0 = t.halow.mesh_gw_id;
+            if (meshGwLanErr(t)) {
+              meshFill(root, gk0);
+              addFix('HaLow LAN set to mesh gateway ' + gk0 + "'s address and pool");
+            }
+            if (!t.sys.dns_proxy && !f2Proxy) {
+              jsonSet(jsonSection(root, 'sys'), 'dns_proxy', { t: 'b', v: true });
+              addFix('DNS proxy turned on (needed by several mesh gateways)');
+            }
+            if (hasEnabledUdpForward(t, MESHGW_PORT)) {
+              disableUdpForward(root, MESHGW_PORT);
+              addFix('port forward on UDP 5357 disabled (mesh gateway announcements)');
+            }
+          }
+          // a following point with an explicit mesh_select (a config without it is demoted by the parse)
+          if (meshGwMax(backend) && meshPointFollows(t)) {
+            var fwd = hasEnabledUdpForward(t, MESHGW_PORT), noProxy = !t.sys.dns_proxy && !f2Proxy;
+            if (fwd || noProxy) {
+              jsonSet(jsonSection(root, 'halow'), 'mesh_select', { t: 's', v: 'off' });
+              addFix(fwd ? 'gateway selection turned off on this mesh point (UDP 5357 is port-forwarded)'
+                         : 'gateway selection turned off on this mesh point (it needs the DNS proxy)');
+            }
+          }
         }
         if (!fixed) continue;
       }
@@ -1054,7 +1241,9 @@
         if (e) { delItem(e, 'pins'); delItem(e, 'lan'); replaceItem(e, 'mode', { t: 's', v: 'off' }); }
       }
       if (step === 3) {
-        ['eth', 'wifi', 'halow', 'usb'].forEach(function (k) { var o = item(root, k); if (o) delItem(o, 'lan'); });
+        var gk3 = jsonMeshGwId(root, backend);   // a numbered mesh gateway gets its own address and pool instead
+        ['eth', 'wifi', 'halow', 'usb'].forEach(function (k) { var o = item(root, k); if (o && !(gk3 && k === 'halow')) delItem(o, 'lan'); });
+        if (gk3) meshFill(root, gk3);
         delItem(root, 'wan');
       }
       if (step === 4) {
@@ -1075,6 +1264,13 @@
               bk.v.push({ t: 's', v: bs });
             }
           }
+          // the mesh gateway keys, each only with a valid type and range (fail_s goes back to its default)
+          [['mesh_gw_id', 0, 4], ['mesh_prio', 1, 9], ['mesh_failback_s', 0, 3600]].forEach(function (r) {
+            var mv = item(h, r[0], true);
+            if (mv && mv.t === 'n' && mv.v === Math.floor(mv.v) && mv.v >= r[1] && mv.v <= r[2]) addItem(hk, r[0], dup(mv));
+          });
+          var msv = item(h, 'mesh_select', true);
+          if (msv && meshSelectFrom(msv) !== null) addItem(hk, 'mesh_select', dup(msv));
         }
         if (w) {
           var wk = addItem(keep, 'wifi', { t: 'o', k: [], v: [] });
@@ -1099,6 +1295,15 @@
           }
         }
         addItem(ek, 'mode', { t: 's', v: hm === 'sta' || hm === 'mesh_point' ? 'off' : 'wan' });
+        // a numbered mesh gateway: its address and pool on the stored HaLow subnet (192.168.150 if
+        // that one does not validate, see below), and the DNS proxy (never on Morse)
+        gk4 = jsonMeshGwId(keep, backend);
+        if (gk4) {
+          var hl = h ? item(h, 'lan') : null, sip = isObj(hl) ? jstr(hl, 'ip') : null;
+          if (sip !== null) jsonSet(jsonSection(jsonSection(keep, 'halow'), 'lan'), 'ip', { t: 's', v: sip });
+          meshFill(keep, gk4);
+          jsonSet(jsonSection(keep, 'sys'), 'dns_proxy', { t: 'b', v: true });
+        }
         if (board === 'xiao') {
           var hk3 = item(keep, 'halow');
           var rg = hk3 ? item(hk3, 'region') : null;
@@ -1110,6 +1315,12 @@
         root = keep;
       }
       var r = parseTree(dup(root), def, board, backend);
+      if (!r.cfg && step === 4 && gk4) {
+        // the stored HaLow subnet clashes with the defaults: mesh gateway gk4's address on 192.168.150
+        delItem(jsonSection(jsonSection(root, 'halow'), 'lan'), 'ip');
+        meshFill(root, gk4);
+        r = parseTree(dup(root), def, board, backend);
+      }
       if (r.cfg) {
         var done = step === 0 ? fixed : what[step];
         if (step >= 1 && step <= 3 && fixed) done += ', ' + fixed;
@@ -1138,6 +1349,8 @@
 
   HLR.defaults = function (board, backend) { return defaults(board, backend); };
   HLR.sampleConfig = function (board) { return sampleConfig(board); };
+  HLR.usbDefaultThird = function (mac) { return usbDefaultThird(mac); };
+  HLR.sampleMac = function (board) { return SAMPLE_MAC[boardOf(board)]; };
   HLR.publicConfig = function (cfg) { return toJson(cfg, false); };
   HLR.exportConfig = function (cfg) { return toJson(cfg, true); };
 

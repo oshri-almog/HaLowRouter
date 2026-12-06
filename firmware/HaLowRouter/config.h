@@ -102,6 +102,7 @@ struct HalowCfg {
   uint8_t txPowerDbm;   // max TX power override in dBm, 0 = regulatory maximum
   uint16_t beaconTU;    // 0 = default
   uint8_t dtim;         // 0 = default
+  bool apIsolate;       // AP: stations cannot reach each other (no station relay); applies without a restart
   LanCfg lan;           // AP / mesh gateway
   char meshPeers[4][18];// optional mesh peer whitelist (MAC strings)
   // Several BASEs (HaLow client): the BASE selector keeps the station pinned to one of them
@@ -110,6 +111,11 @@ struct HalowCfg {
   bool basesOnly;       // never join another AP with the same SSID, only a listed BASE
   bool failback;        // move back to an earlier listed BASE once it is healthy again
   uint16_t failS;       // a BASE that stays bad this long is left (s)
+  // Several gateways on one mesh
+  uint8_t meshGwId;     // 0 = the only gateway (1.2 behaviour); 1-4 = gateway number when several share the mesh
+  uint8_t meshPrio;     // 1-9, lower preferred by points (numbered gateway; announced)
+  uint8_t meshSelect;   // MESH_SEL_AUTO 0, 1-4 = prefer that gateway, MESH_SEL_OFF 255 (mesh point)
+  uint16_t meshFailbackS;   // 0-3600; 0 = never move back automatically (mesh point)
 };
 
 struct UsbCfg {
@@ -147,6 +153,10 @@ struct RouterConfig {
 extern RouterConfig cfg;
 
 void configDefaults(RouterConfig &c);
+// This unit's default USB LAN subnet 192.168.N.0/24: N = 170 + FNV-1a-32(factory MAC) % 80 (170..249)
+uint8_t configUsbThirdForMac(const uint8_t mac[6]);
+uint8_t configUsbDefaultThird();         // N for this unit's factory MAC (ESP_MAC_WIFI_STA)
+IPAddress configUsbDefaultIp();          // 192.168.N.1
 bool configLoad();                       // load from NVS (defaults if absent/corrupt)
 bool configSave();                       // write the running cfg to NVS
 void configErase();                      // factory reset
@@ -156,8 +166,10 @@ String configToJson(const RouterConfig &c, bool includeSecrets);
 // change on top of the running config (web POST, serial `config set`), not a stored config.
 bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, String &err, bool posted = false);
 // Parse + validate on top of the running cfg and save to flash WITHOUT touching
-// the running cfg (applied at the next boot).
-bool configSaveJson(const char *json, String &err);
+// the running cfg (applied at the next boot). Exception: when the only change is one that
+// applies without a restart (halow.ap_isolate), it is copied into the running cfg too and
+// *live is set (callers then skip the reboot).
+bool configSaveJson(const char *json, String &err, bool *live = nullptr);
 // The same parse and validation as configSaveJson, but nothing is saved or changed (serial
 // `config check`).
 bool configCheckJson(const char *json, String &err);
@@ -182,6 +194,14 @@ bool configHalowDefaultCreds(const RouterConfig &c);  // the HaLow SSID or passw
 // The shortest WAN watchdog (minutes) other than off that a HaLow client with BASEs listed may
 // use: max(5, ceil((fail_s + 110) / 60)), because a move between BASEs can take that long
 int configBaseWdMinMinutes(const RouterConfig &c);
+// Several gateways on one mesh (F3): their announcements go to UDP MESHGW_PORT
+#define MESHGW_PORT 5357
+enum : uint8_t { MESH_SEL_AUTO = 0, MESH_SEL_OFF = 255 };
+int configMeshGwMax();                               // gateways one mesh may number: 0 on the Morse backend, else 4
+bool configMeshGwNumbered(const RouterConfig &c);    // a mesh gateway with a number (halow.mesh_gw_id 1-4)
+bool configMeshPointFollows(const RouterConfig &c);  // a mesh point that follows the numbered gateways (mesh_select not off)
+bool configMeshUses5357(const RouterConfig &c);      // numbered gateway or following point: UDP 5357 is the router's
+void configMeshSlice(uint8_t k, uint8_t &lo, uint8_t &hi);   // gateway k's DHCP pool share: .lo-.hi, lo = 100+25(k-1)
 // Non-empty when the saved config could not be used as-is at boot (shown in the UI)
 extern String configWarning;
 

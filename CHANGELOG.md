@@ -1,5 +1,84 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Web flasher: hardware choice and settings before flashing.** The page now installs the RC32
+  and the XIAO images (Seeed or Elecrow HaLow module), and can flash the settings with the
+  firmware: *Keep the settings on the board*, *Factory settings*, or *Flash with my settings*, which
+  embeds the board's own web UI (every page: role presets, HaLow mode, region, channel and
+  bandwidth, SSIDs, passwords, TX power, BASEs and failover, Wi-Fi, Ethernet, uplinks, LANs, DHCP and
+  DNS, port forwarding, USB network, admin login), checks the result with the firmware's rules for
+  that hardware and lists what will be written. The settings go to the NVS partition at `0x9000`
+  as the firmware stores them, and only the ones that differ from the factory defaults, so each
+  board keeps its own MAC-based hostname, Wi-Fi network name and USB subnet. Nothing leaves the
+  browser. `firmware/tools/stage_flasher.py` copies the builds of every hardware type into the page
+  for a release; `firmware/tools/flasher_test.js` tests the settings image.
+- **HaLow stations reach each other.** The HaLow AP (base station) now relays frames between its
+  stations, so remotes of the same base can reach one another's HaLow addresses, as on a normal
+  Wi-Fi AP. Before, a remote could reach the base but not another remote. Relayed: unicast between
+  authorized stations, and copies of their broadcast / multicast frames (ARP). Never relayed: EAPOL,
+  bridge link-local groups, DHCP to port 67, IPv6 duplicate-address checks. Status: `halow.relay`
+  (on, stations, frames relayed, drops). Heltec backend in HaLow AP mode only; the relay connects the
+  stations of one base only (several bases are separate networks).
+- **HaLow → Isolate stations** (`halow.ap_isolate`, default off) turns the relay off. It applies at
+  once: a save that changes only this setting does not reboot the unit.
+- **Several gateways on one HaLow mesh** (Heltec backend, RC32). Up to 4 mesh gateways, each with
+  its own uplink, serve one 802.11s mesh; mesh points use the best gateway with internet and move when
+  it fails. New HaLow settings: **Gateway number** (`halow.mesh_gw_id`, 0 = the only gateway, as
+  before), **Priority** (`halow.mesh_prio`) and a **Fill IP and pool** button on a gateway (gateway k:
+  router IP `.k`, DHCP pool `.100+25(k-1)` to `.124+25(k-1)`, DHCP, NAT and DNS proxy on);
+  **Gateway choice** (`halow.mesh_select`: automatic, prefer 1-4, or off), **Failback after**
+  (`halow.mesh_failback_s`) and **Leave a silent gateway after** (`halow.fail_s`) on a point.
+  Numbered gateways announce themselves on UDP 5357 (now reserved for them) and filter their DHCP
+  servers so that each one answers only its own points. Their one uplink is probed for internet
+  (`wan.probe_only` in `/api/status`; the internet probe's *Automatic* setting now includes a numbered
+  gateway). Status: `halow.mesh` (role, the gateways heard, the selection and its switches, DHCP filter
+  counters, conflicts) and `sys.caps.mesh_gw_max`. The overview lists the gateways and shows a banner
+  for conflicts (duplicate numbers or addresses, a gateway outside the mesh subnet, overlapping pools,
+  a DHCP server that does not announce itself); a point gets **Use** / **Auto** buttons
+  (`POST /api/mesh/use?gw=<1-4|auto>`, until a restart). Serial console: `mesh` (status),
+  `mesh use`, `mesh set failback`, `mesh fault` (test faults), `mesh leases`, `mesh inject`
+  (DHCP test messages), `mesh poke gw` and `mesh renew`. See *Mesh with several gateways* in
+  firmware/README.md. A classic mesh gateway (number 0) and a mesh point that hears no announcement
+  behave exactly as before.
+  A point asks for a fresh mesh path (PREQ) to its gateway when that gateway restarts, is heard again
+  after silence, or is newly chosen, so unicast to it (DHCP renewals, the uplink) resumes sooner.
+  `mesh renew` that the HaLow layer refuses (no mesh path yet) answers "renew pending" and retries
+  for 20 s instead of failing. A restarted gateway no longer knows the point's mesh peer link,
+  which the point keeps (the HaLow driver cannot close one link): when the selected gateway restarted
+  and two link checks in a row (~20 s) fail within 90 s of that, even after one passed, the point restarts to re-peer at once instead of after the
+  whole watchdog ladder (~60 s); same capped restart, logged as a stale mesh peer link
+  (`sys.last_restart` cause `mesh_repeer`). Not when
+  another usable gateway (the point moves there) or another healthy uplink is available. Status: `halow.mesh.path` (PREQs sent, last reason) and
+  `halow.mesh.renew` (pending, last lwIP result, retried, gave up).
+- Serial console command `ping <host> [n]` (n 1-10, default 4): `OK {json}` as the web UI's ping returns it, or `ERR <reason>`.
+
+### Changed
+- **The web flasher no longer offers "Erase device".** ESP Web Tools erases the whole chip, and on
+  an RC32 that also erases the per-chip Heltec HaLow license, after which the HaLow radio never
+  starts again. *Factory settings* clears only the settings partition instead.
+- **Clients & Leases page redesigned.** A network map draws every router and device of the shared
+  client list as a tree, coloured by link type (HaLow, HaLow mesh, Wi-Fi, Ethernet, USB); clicking a
+  box finds it in the table. One **All devices** table replaces the separate lists, with sorting and
+  per-column filters, copy buttons for hostnames, IP and MAC addresses, and hostnames that link to
+  `http://<hostname>.lan/`.
+- **Mesh points follow several gateways after an upgrade** (when their DNS proxy is on and UDP 5357
+  is not port-forwarded): `halow.mesh_select` starts as *Automatic*. Until a numbered gateway
+  announces itself nothing changes. A restored 1.2 backup comes back as gateway 0 / automatic choice.
+- **Security: stations are no longer isolated by default.** With `halow.ap_isolate` off (the default,
+  also after an upgrade), each remote's HaLow address, its port forwards and its web UI (with remote
+  admin on) can be reached from the other remotes of the same base and, through their NAT, from the
+  devices on their LANs. Turn *Isolate stations* on to keep the remotes apart.
+- **Each unit's USB network has its own subnet by default**: 192.168.N.0/24 with N = 170-249 taken
+  from the unit's factory MAC (FNV-1a hash), instead of 192.168.170.0/24 on every unit. The USB
+  hosts of different units no longer all show up as 192.168.170.100 in the shared client list, and a
+  host plugged into two units most likely sees two different networks (two units share N with a
+  chance of about 1 in 80; then set one unit's USB LAN by hand on **Network → USB network**). N = 178,
+  the Fritz!Box factory LAN, is skipped (179 instead). Saved configs keep their USB subnet:
+  **Network → USB network** shows the unit's own subnet and a *Use this unit's own subnet* button.
+  New `usb.lan_default` in `/api/status`.
+
 ## v1.2.0 (2026-12-03)
 
 ### Added

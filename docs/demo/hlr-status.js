@@ -15,6 +15,7 @@
  *   HLR.ping(host, cfg, board, count, rt)  GET /api/ping   handlePing()           webui.cpp
  *   HLR.uplinkUse(cfg, board, rt, iface)   POST /api/uplink/use  uplinksUse()    webui.cpp, uplinks.cpp
  *   HLR.halowSwitch(cfg, board, rt, to)    POST /api/halow/switch  baseSelSwitch()  webui.cpp, basesel.cpp
+ *   HLR.meshUse(cfg, board, rt, gw)        POST /api/mesh/use  meshgwUse()          webui.cpp, meshgw.cpp
  *   HLR.bootLog(cfg, board, reason, opts)  boot lines of /api/log (logf formats of setup() and netBegin());
  *                                    opts.usbPaused as rt.usbPaused
  *
@@ -22,7 +23,8 @@
  *          HaLow off/sta, regions US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet, one uplink)
  *   rt:    { uptimeS, nowS, resetReason, configWarning, tick, usbPaused,
  *            pin, hold, holdUntilS, switches, lastSwitch, lastRestart,
- *            basePin, baseManual, baseMoveAt, baseBl, baseMoves, lastBaseMove }
+ *            basePin, baseManual, baseMoveAt, baseBl, baseMoves, lastBaseMove,
+ *            meshPin, meshSwitches, meshLast }
  *          tick = seconds since page load; usbPaused = "maintenance" for the one boot after POST
  *          /api/usb/flashmode, or "safe_mode". The rest is the RAM state of the running unit that
  *          demo.js keeps, from HLR.uplinkUse() and reboots: the uplink chosen with "Use now", the
@@ -31,6 +33,8 @@
  *          restart record ({cause, uptimeS}, sys.last_restart). The base* keys are the BASE
  *          selector's, from HLR.halowSwitch(): the BASE chosen by hand and when that move began,
  *          blacklisted BSSIDs ({bssid: {until, why}}, uptimes), moves made by hand, the last move.
+ *          The mesh* keys are a mesh point's, from HLR.meshUse(): the gateway chosen with Use (0 =
+ *          automatic), the switches since the first selection and the last one.
  *          With sys.wan_watchdog_min set and no uplink up, the uptime is folded into the watchdog
  *          period and reset_reason becomes "software" (the unit has restarted itself).
  *
@@ -44,6 +48,8 @@
  *     (same SSID, password and LAN, for a client that lists several BASEs) and "farm-gateway" (ch 44, SAE)
  *   - remote unit "halow-router-dd60": a HaLow client of SSID "HaLowRouter" / "halowrouter" (US),
  *     sharing its clients camera, nas (Ethernet) and tablet (Wi-Fi)
+ *   - sample XIAO "halow-xiao-3f10": a second HaLow station of a unit's HaLow AP (max_stas 2 or
+ *     more), sharing "field-laptop" on its USB network
  *   - LAN devices: phone and laptop on Wi-Fi, a printer on an Ethernet LAN, "usb-pc" on USB.
  *     A unit with a HaLow uplink plays the remote role: tablet on Wi-Fi, camera and nas on
  *     Ethernet.
@@ -167,6 +173,12 @@
       { mac: '02:1A:7D:30:44:11', ip: '192.168.120.20', iface: 'eth', host: '', dhcp: false, seen: 4 },   // static address: no DHCP hostname
       { mac: '5E:21:9A:0B:C3:77', ip: '192.168.105.100', iface: 'wifi', host: 'tablet', rssi: -55, dhcp: true, seen: 1 }
     ]
+  };
+
+  // sample XIAO USB adapter: a HaLow station of a unit's HaLow AP, sharing a laptop on its USB network
+  var XIAO = {
+    name: 'halow-xiao-3f10', mac: '7A:72:64:ED:3F:10', rssi: -66, join: 40,
+    devices: [{ mac: '02:5C:11:0A:00:01', ip: '192.168.191.100', iface: 'usb', host: 'field-laptop', dhcp: true, seen: 3 }]
   };
 
   // Devices on this unit's LANs. join = seconds after boot when the device appeared.
@@ -334,7 +346,7 @@
               ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0 },
       halow: { mode: 'ap', region: 'US', ssid: 'HaLowRouter', pass: 'halowrouter', channel: 28, bw: 8, max_stas: 8,
                tx_power_dbm: 0, beacon_tu: 0, dtim: 0, lan: lanDefaults(150), mesh_peers: ['', '', '', ''] },
-      usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(170) },
+      usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(HLR.usbDefaultThird(B.mac.sta)) },   // this unit's own subnet
       port_forwards: []
     };
     if (B.morse) {
@@ -499,6 +511,8 @@
         (h.isAp ? Number(c.halow.max_stas) >= 1
                 : Number(c.halow.channel) === REMOTE.meshCh && h.chan[1] === REMOTE.meshBw &&
                   (!peersCfg.length || has(peersCfg, REMOTE.mac))) && up >= LOCAL.dd60Join;
+      // the sample XIAO joins a HaLow AP that takes a second station
+      h.xiao = h.dd60 && h.isAp && Number(c.halow.max_stas) >= 2 && lc(M.me) !== XIAO.name && up >= XIAO.join;
     }
     // several BASEs: the selector decides which AP of the network the station is on
     var lb = (c.halow.bases || []).map(function (x) { return String(x || '').toUpperCase(); });
@@ -554,7 +568,10 @@
     M.present = M.order.filter(function (k) { return L[k].present; });
     // the engine runs with two or more present uplinks; the Morse backend has none
     M.multi = !B.morse && M.present.length >= 2;
-    M.probeOn = c.wan.inet_probe === 'on' || (c.wan.inet_probe !== 'off' && M.order.length >= 2);   // configInetProbeOn
+    // configMeshGwNumbered: a mesh gateway with a number (halow.mesh_gw_id 1-4), Heltec only
+    var numbered = !B.morse && c.halow.mode === 'mesh_gw' && c.halow.mesh_gw_id >= 1;
+    M.probeOn = c.wan.inet_probe === 'on' || (c.wan.inet_probe !== 'off' && (M.order.length >= 2 || numbered));   // configInetProbeOn
+    M.probeOnly = numbered && !M.multi && M.present.length >= 1;   // uplinksProbeOnly
     var okS = (Number(c.wan.ok_n) || 3) * (Number(c.wan.probe_s) || 5);   // wan.ok_n passed rounds make it healthy
     // A cold Wi-Fi standby (wan.wifi_standby) stays parked while another uplink will do; with
     // none it connects once the start-up time is over.
@@ -661,7 +678,8 @@
     place('eth', pool.eth);
     var wl = pool.wifi.slice(0, Math.max(0, Number(c.wifi.ap_max_clients) || 0));
     place('wifi', wl);
-    if (h.dd60) place('halow', [{ mac: REMOTE.mac, host: REMOTE.name, rssi: REMOTE.rssi, dhcp: true, join: LOCAL.dd60Join }]);
+    if (h.dd60) place('halow', [{ mac: REMOTE.mac, host: REMOTE.name, rssi: REMOTE.rssi, dhcp: true, join: LOCAL.dd60Join }]
+      .concat(h.xiao ? [{ mac: XIAO.mac, host: XIAO.name, rssi: XIAO.rssi, dhcp: true, join: XIAO.join }] : []));
     if (M.usb.started) place('usb', [LOCAL.usb]);
     devs.forEach(function (d, i) {
       d.seed = i + 1;
@@ -669,7 +687,7 @@
       if (d.iface === 'usb') d.state = 1;
       if (d.iface === 'halow') {
         d.rssi = d.rssi + wob(d.seed, t, 2);
-        if (h.isAp) { d.state = 2; d.aid = 1; d.noise = REMOTE.noise + wob(d.seed + 7, t, 1); }
+        if (h.isAp) { d.state = 2; d.aid = d.mac === XIAO.mac ? 2 : 1; d.noise = REMOTE.noise + wob(d.seed + 7, t, 1); }
         else d.state = 2;   // mesh link stats
       }
       var renew = Math.max(60, (Number(M.lan[d.iface].l.lease_min) || 120) * 30);   // DHCP renewal at T1
@@ -779,9 +797,99 @@
 
   // ------------------------------------------------------------------ /api/status
 
+  // Several gateways on one mesh: the other gateways of the factory mesh "HaLowRouter" (the world of
+  // mock_server.py --mesh). Gateway 3 has no internet; a mesh point has not heard it for 55 s.
+  var MESH_GWS = [
+    { id: 1, name: 'halow-router-1a20', mac: '7A:72:64:ED:1A:20', prio: 5, inet: true, pool: [100, 124], up0: 86400 },
+    { id: 2, name: 'halow-router-2b31', mac: '7A:72:64:ED:2B:31', prio: 5, inet: true, pool: [125, 149], up0: 51200 },
+    { id: 3, name: 'halow-router-3c42', mac: '7A:72:64:ED:3C:42', prio: 5, inet: false, pool: [150, 174], up0: 7300 }];
+
+  // The gateways this unit hears (gws[] before states): on the factory mesh only, without itself.
+  function meshHeard(c, M) {
+    var h = c.halow, gw = h.mode === 'mesh_gw', mn = M.hnets[0], hl = M.halow;
+    var on = gw ? hl.started && h.ssid === mn.ssid && String(h.pass) === mn.pass && has(mn.regions, h.region) &&
+                  Number(h.channel) === mn.channel && hl.chan && hl.chan[1] === mn.bw : hl.started && hl.connected;
+    if (!on) return [];
+    var net = gw ? norm(h.lan.ip).split('.').slice(0, 3).join('.') : '192.168.150';
+    return MESH_GWS.filter(function (g) { return !(gw && g.id === h.mesh_gw_id); }).map(function (g) {
+      var age = g.id === 3 ? (gw ? 7 : 55) : (M.up + g.id) % 5;
+      return { id: g.id, name: g.name, ip: net + '.' + g.id, mac: g.mac, prio: g.prio, inet: g.inet, pool: g.pool.slice(),
+               age_s: age, up_s: g.up0 + M.up, rx: Math.floor((g.up0 + M.up) / 5), loss_pct: 0, reboots: 0 };
+    });
+  }
+  // mgTierOf(): 0 not heard for fail_s, 1 no internet, 2 unknown, 3 internet (no conflicts in this world)
+  function meshTier(c, g) { return g.age_s >= (c.halow.fail_s || 40) ? 0 : g.inet ? 3 : g.inet === false ? 1 : 2; }
+  // mgBest() with mgBetter(): tier, the mesh_select preference, prio, then the number
+  function meshBest(c, gws, except) {
+    var pref = String(c.halow.mesh_select), b = null;
+    gws.forEach(function (g) {
+      if (g === except || meshTier(c, g) === 0) return;
+      var k = function (x) { return [-meshTier(c, x), pref === String(x.id) ? 0 : 1, x.prio, x.id]; };
+      var ka = k(g), kb = b && k(b), i = 0;
+      while (kb && i < 4 && ka[i] === kb[i]) i++;
+      if (!b || (i < 4 && ka[i] < kb[i])) b = g;
+    });
+    return b;
+  }
+  // the point's selection: the gateway chosen with Use while usable (rt.meshPin), else the best
+  function meshSel(c, gws, pin) {
+    var p = null;
+    gws.forEach(function (g) { if (pin && g.id === pin && meshTier(c, g) >= 2) p = g; });
+    return p || meshBest(c, gws, null);
+  }
+
+  // halow.mesh (meshgwStatusJson), Heltec mesh modes
+  function meshObj(c, M) {
+    var h = c.halow, gw = h.mode === 'mesh_gw', fault = { mode: 'none', arg: '', left_s: 0 };
+    if (gw && !(h.mesh_gw_id >= 1)) return { role: 'gw', multi: false };
+    var sel = String(h.mesh_select == null ? 'auto' : h.mesh_select);
+    if (!gw && sel === 'off') return { role: 'point', multi: false, select: 'off' };
+    var gws = meshHeard(c, M), n = gws.length, rt = M.rt || {}, up5 = Math.floor(M.up / 5);
+    var cur = gw ? null : meshSel(c, gws, Number(rt.meshPin) || 0);
+    var rows = gws.map(function (g) {
+      var t = meshTier(c, g), r = { id: g.id, name: g.name, ip: g.ip, mac: g.mac, prio: g.prio, inet: g.inet, pool: g.pool,
+                                    age_s: g.age_s, up_s: g.up_s, rx: g.rx, loss_pct: 0, reboots: 0 };
+      if (!gw) r.tier = t;
+      r.state = t === 0 ? 'stale' : gw ? 'fresh' : g === cur ? 'selected' : 'standby';
+      r.conflict = '';
+      return r;
+    });
+    if (gw) {
+      var k = h.mesh_gw_id, lo = 100 + 25 * (k - 1), oct = function (ip) { return Number(String(ip).split('.')[3]) || 0; };
+      // mgInetEval: no WAN link; the internet probe not running; any present uplink healthy
+      var inet = !(M.wan && M.wan.up) ? [false, 'link'] : !M.probeOn || !(M.multi || M.probeOnly) ? [null, 'off']
+        : M.present.some(function (u) { return M.ul[u].state === 'healthy'; }) ? [true, 'probe']
+        : M.present.some(function (u) { return M.ul[u].state === 'checking'; }) ? [null, 'starting'] : [false, 'probe'];
+      return { role: 'gw', multi: true, gw_id: k, prio: h.mesh_prio == null ? 5 : h.mesh_prio, share: [lo, lo + 24],
+               pool: [oct(h.lan.dhcp_start), oct(h.lan.dhcp_end)], inet: inet[0], inet_basis: inet[1],
+               listening: true, error: '',
+               announce: { tx: up5, tx_err: 0, rx: n * up5, bad: 0, self: 0, rx_drop: 0, cb_fail: 0 },
+               gws: rows, conflict: '', conflicts: [], fault: fault,
+               dhcp: { filter: true, layout_ok: true, nodes: 1, offers: 3 + Math.floor(M.up / 600), passed: 9 + Math.floor(M.up / 120),
+                       acks: 3 + Math.floor(M.up / 600), naks: 0, drop_sid: n ? Math.floor(M.up / 300) : 0, drop_slice: 0,
+                       drop_other: 0, purged: n ? Math.floor(M.up / 900) : 0, swept: 0, foreign: '' },
+               report: { rx: n ? Math.floor(M.up / 30) : 0, rx_nr: n ? Math.floor(M.up / 60) : 0, net_tx: 0 } };
+    }
+    // a point: inactive until a gateway is heard (applied_gw is then the HaLow netif's DHCP gateway)
+    var hg = cur ? cur.ip : M.ul.halow && M.ul.halow.gw && M.ul.halow.gw !== '0.0.0.0' ? M.ul.halow.gw : '';
+    var last = cur ? rt.meshLast || { from: '', to: cur.ip, reason: 'first selection', at_s: Math.min(41, M.up) } : null;
+    return { role: 'point', multi: !!cur, select: sel, listening: true, active: !!cur, error: '',
+             failback_s: h.mesh_failback_s == null ? 60 : h.mesh_failback_s, fail_s: h.fail_s == null ? 40 : h.fail_s,
+             selected: cur ? cur.ip : null, selected_id: cur ? cur.id : 0, selected_name: cur ? cur.name : '',
+             pinned: cur && cur.id === Number(rt.meshPin) ? cur.id : 0, applied_gw: hg, lease_from: n ? '192.168.150.1' : '',
+             failback_in_s: null, switches: cur ? 1 + (Number(rt.meshSwitches) || 0) : 0,
+             last_switch: last ? { from: last.from, to: last.to, reason: last.reason, at_s: last.at_s } : null,
+             reasserts: 0, gw_overwrites: 0, addr_changes: 0, dns_reasserts: 0, dhcp_keys_erased: cur ? 1 : 0,
+             wd: { reselects: 0, preqs: 0 }, path: { preqs: cur ? 1 : 0, last_why: cur ? 'gateway switch' : '', repeer_armed: false, repeer_fails: 0 },
+             renew: { pending: false, last_err: 0, retried: 0, gave_up: 0 }, announce: { rx: n * up5, bad: 0, self: 0, rx_drop: 0, cb_fail: 0 },
+             report: { tx: cur ? Math.floor(M.up / 30) : 0, tx_nr: n ? Math.floor(M.up / 60) : 0 },
+             gws: rows, conflict: '', conflicts: [], fault: fault };
+  }
+
   function caps(B) {
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
-             eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 3, halow_bases: 4, halow_scan_async: true };
+             eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 3, halow_bases: 4, halow_scan_async: true,
+             mesh_gw_max: B.morse ? 0 : 4 };
   }
 
   function memObj(M, heap) {
@@ -857,7 +965,7 @@
     var A = M.ul[M.active];
     out.wan = { iface: wan.iface, up: wan.up, proto: (A ? A.a.dhcp : c.wan.dhcp) ? 'dhcp' : 'static', ip: wan.ip,
                 mask: wan.mask, gw: wan.gw, dns1: wan.dns[0], dns2: wan.dns[1], down_s: wan.downS, multi: M.multi,
-                default_if: wan.up ? M.active : 'none' };
+                probe_only: M.probeOnly, default_if: wan.up ? M.active : 'none' };
     if (M.multi) {
       var last = lastSwitch(M, rtx);
       out.wan.primary = M.present[0];
@@ -876,7 +984,7 @@
       var x = M.ul[k], d = M.multi || k === M.active ? dnsFor(M, k) : [ZERO, ZERO];
       var o = { iface: k, prio: x.prio, active: k === M.active, state: x.state, link: x.link, proto: x.a.dhcp ? 'dhcp' : 'static',
                 ip: x.ip, mask: x.mask, gw: x.gw, dns1: d[0], dns2: d[1] };
-      if (!M.multi) {   // nothing is probed
+      if (!M.multi && !M.probeOnly) {   // nothing is probed (probe-only: a numbered mesh gateway's one uplink is)
         o.gw_ok = null; o.gw_rtt_ms = null; o.inet_ok = null; o.inet_rtt_ms = null;
         return o;
       }
@@ -988,6 +1096,12 @@
           if (d.host) x.host = d.host;
           return x;
         });
+        // station-to-station relay (halow_relay.cpp): on unless halow.ap_isolate
+        var rOn = !c.halow.ap_isolate, nSta = ho.clients.length;
+        ho.relay = { on: rOn, isolate: !!c.halow.ap_isolate, stas: rOn ? nSta : 0,
+                     ucast: rOn && nSta > 1 ? 1200 + M.up * 3 + t : 0, bcast: rOn && nSta ? 40 + Math.floor(M.up / 20) : 0,
+                     tx_err: 0, drop_post: 0, drop_nomem: 0, drop_busy: 0, drop_off: 0, unknown_da: 0,
+                     skipped: rOn && nSta ? 6 + Math.floor(M.up / 120) : 0 };
       } else if (h.isSta) {
         ho.ssid = c.halow.ssid;
         if (h.connected) {
@@ -1011,6 +1125,22 @@
                        tx_ok: 8400 + M.up * 3, tx_fail: 9 + Math.floor(M.up / 1200) });
         }
         ho.peers = peers;
+        ho.mesh = meshObj(c, M);
+        var ms = ho.mesh.selected;
+        if (ms) {   // the selection is the HaLow netif's gateway and its DNS (meshgwApplyGwT, meshgwDns)
+          var g2 = meshBest(c, meshHeard(c, M).filter(function (g) { return g.ip !== ms; }), null);
+          var d2 = g2 && meshTier(c, g2) >= 2 ? g2.ip : null;   // the second DNS: the next best usable gateway
+          out.uplinks.forEach(function (o) {
+            if (o.iface !== 'halow') return;
+            o.gw = ms; o.dns1 = ms;
+            if (d2) o.dns2 = d2;
+          });
+          if (out.wan.iface === 'halow') {
+            out.wan.gw = ms; out.wan.dns1 = ms;
+            if (d2) out.wan.dns2 = d2;
+            out.routing.dns_global = [out.wan.dns1, out.wan.dns2];
+          }
+        }
       }
     }
     // the link watchdog while HaLow is an uplink (no stuck link in the simulated world)
@@ -1019,7 +1149,8 @@
     out.halow = ho;
 
     // USB network adapter (usbnetGetStatus)
-    var uo = { mode: M.usb.on ? 'lan' : 'off', started: M.usb.started, mounted: M.usb.started, suspended: false, link: M.usb.link };
+    var uo = { mode: M.usb.on ? 'lan' : 'off', started: M.usb.started, mounted: M.usb.started, suspended: false, link: M.usb.link,
+               lan_default: '192.168.' + HLR.usbDefaultThird(B.mac.sta) + '.1' };   // this unit's own subnet, whatever the mode
     if (M.usb.on) {
       if (!M.usb.paused) {   // the MACs are picked when USB networking starts
         uo.mac = B.mac.usb;
@@ -1099,6 +1230,17 @@
       REMOTE.devices.forEach(function (d) {
         devices.push({ mac: d.mac, ip: d.ip, iface: d.iface, host: d.host, rssi: d.rssi ? d.rssi + wob(41, t, 2) : 0,
                        unit: REMOTE.name, dhcp: d.dhcp, seen: d.seen + age, lease: null, local: false });
+      });
+    }
+    var xd = null;
+    M.devs.forEach(function (d) { if (d.mac === XIAO.mac && d.ip) xd = d; });
+    if (M.share && xd) {   // the XIAO's REPORT
+      var xage = 1 + (t % 6);
+      units.push({ name: XIAO.name, ip: xd.ip, mac: XIAO.mac, parent: me, gw: norm(M.c.halow.lan.ip), fw: FW,
+                   self: false, age_s: xage });
+      XIAO.devices.forEach(function (d) {
+        devices.push({ mac: d.mac, ip: d.ip, iface: d.iface, host: d.host, unit: XIAO.name, dhcp: d.dhcp,
+                       seen: d.seen + xage, lease: null, local: false });
       });
     }
 
@@ -1516,6 +1658,36 @@
       r.hold = cur;
       r.holdUntilS = at;
       r.then = sw;
+    }
+    return r;
+  };
+
+  // ------------------------------------------------------------------ POST /api/mesh/use
+
+  // meshgwUse(): gw = 1-4 (a gateway that is usable now, until "auto" or a restart) or auto. Returns
+  // {ok:false, status, error}, or {ok:true, msg, pin, sw, log}: the new rt.meshPin, the switch made
+  // now (from, to, reason, at_s; null for none) and the log lines.
+  HLR.meshUse = function (cfg, board, rt, arg) {
+    rt = rt || {};
+    var M = model(cfg, board, rt), c = M.c, h = c.halow, a = lc(String(arg == null ? '' : arg).trim());
+    function no(status, error) { return { ok: false, status: status, error: error }; }
+    if (a !== 'auto' && !/^[1-4]$/.test(a)) return no(400, 'gw must be 1-4 or auto');
+    if (M.B.morse) return no(409, 'not available on this firmware (no mesh)');
+    if (h.mode !== 'mesh_point' || String(h.mesh_select) === 'off') return no(409, 'this unit is not a mesh point with gateway selection');
+    var gws = meshHeard(c, M), pin = Number(rt.meshPin) || 0, cur = meshSel(c, gws, pin), k = a === 'auto' ? 0 : Number(a), g = null;
+    if (k) {
+      gws.forEach(function (x) { if (x.id === k) g = x; });
+      if (!g) return no(409, 'unknown gateway ' + k);
+      var t = meshTier(c, g);
+      if (t < 2) return no(409, 'gateway ' + k + ' is not usable now (' + (t === 0 ? 'not heard' : 'no internet') + ')');
+    }
+    var to = k ? g : meshBest(c, gws, null);
+    var r = { ok: true, pin: k, sw: null, log: [],
+              msg: k ? 'using gateway ' + k + ' (' + g.ip + ') until auto or a restart' : 'automatic gateway choice' };
+    if (k !== pin) r.log.push(k ? 'mesh: manual choice gateway ' + k : 'mesh: automatic gateway choice');
+    if (to && to !== cur && (!cur || to.id !== cur.id)) {
+      r.sw = { from: cur ? cur.ip : '', to: to.ip, reason: k ? 'manual choice of gw' + k : 'priority: gw' + to.id + ' preferred', at_s: M.up };
+      r.log.push('mesh: gateway ' + r.sw.from + ' -> ' + to.ip + ' (' + r.sw.reason + ')');
     }
     return r;
   };

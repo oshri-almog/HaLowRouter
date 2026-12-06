@@ -92,15 +92,22 @@ check power, solder joints and the pin map.
 ### Option A: web flasher (easiest)
 
 1. Open **https://oshri-almog.github.io/HaLowRouter/** in Chrome or Edge.
-2. Connect the RC32 over USB-C and click **Connect & install**. Pick the board's serial port.
-3. On the first install, tick **Erase device**. When updating, leave it unticked to keep your settings.
-4. If the port doesn't connect, put the board in download mode: hold **BOOT**, tap **RST**, release
+2. Pick the hardware (RC32, or a XIAO with the Seeed or the Elecrow HaLow module).
+3. Pick what happens to the settings: **Keep the settings on the board** when updating,
+   **Factory settings** for a new board or to start over, or **Flash with my settings** to set
+   everything up first in the board's own web UI, embedded in the page (role, region, channel, SSIDs,
+   passwords, TX power, BASEs, uplinks, LANs, port forwarding, admin login...). Only the settings you
+   change are written; the board keeps its own MAC-based hostname, Wi-Fi name and USB subnet.
+4. Connect the board over USB-C, click **Connect & install** and pick its serial port. The page never
+   erases the whole flash: that would also erase the RC32's HaLow license.
+5. If an RC32 doesn't connect, put it in download mode: hold **BOOT**, tap **RST**, release
    **BOOT**, and try again. Press **RST** after flashing in that case.
-5. If the unit has the USB network on, its USB-Serial/JTAG port is gone. Press **Reboot for flashing**
+6. If the unit has the USB network on (a XIAO by default), its USB-Serial/JTAG port is gone. Press **Reboot for flashing**
    (Network → USB network) in the web UI, or type `dfu` on the new serial port. The board reboots once
    with the USB network paused. Then connect to the port that comes back.
 
-The web flasher installs the RC32 image only. For a XIAO, use Option B with the XIAO image.
+The web flasher installs the RC32 and XIAO images from v1.3.0 on. For older versions of the XIAO
+image use Option B.
 
 ### Option B: esptool
 
@@ -194,16 +201,17 @@ A Seeed XIAO ESP32S3 with the *Wi-Fi HaLow Module for XIAO* can join your HaLow 
 and give the PC (or Raspberry Pi, or phone) it is plugged into a network connection over USB:
 
 ```
- [RC32 Base station] ))) HaLow ((( [XIAO + HaLow module] ──USB-C── PC  (192.168.170.x, DHCP)
+ [RC32 Base station] ))) HaLow ((( [XIAO + HaLow module] ──USB-C── PC  (192.168.N.x, DHCP)
 ```
 
 - It needs its own firmware: write `HaLowRouter-xiao-vX.Y.Z-merged.bin` from the
   [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) at `0x0` with esptool
   (Option B above, on the XIAO's serial port), or build it with `firmware\build.ps1 -Board xiao`
-  (`build\xiao\HaLowRouter-xiao-merged.bin`). The web flasher installs the RC32 image only. RC32
-  images do not run on the XIAO, and the web upload refuses them.
+  (`build\xiao\HaLowRouter-xiao-merged.bin`), or use the web flasher (from v1.3.0; pick the XIAO
+  there). RC32 images do not run on the XIAO, and the web upload refuses them.
 - It starts as a HaLow client of SSID `HaLowRouter` / password `halowrouter`, region US, with the
-  USB network on. Plug it into the PC, open http://192.168.170.1/ (`admin` / `admin`), set the region
+  USB network on. Plug it into the PC and open http://192.168.N.1/ (`admin` / `admin`; see
+  [USB network](#usb-network) for N), set the region
   and your HaLow network on **Wi-Fi HaLow**, and press Save & Apply.
 - Region **US, CA or AU** only (902-928 MHz module). HaLow can only be off or a client; the 2.4 GHz
   Wi-Fi radio stays off and there is no Ethernet, so those pages are hidden.
@@ -296,7 +304,7 @@ adapter (or over the serial console: `config set {"usb":{"mode":"lan"}}`). After
 
 - **Windows 11** (tested with an RC32 and a XIAO): the *USB Serial Device (COMx)* of the board disappears; a new composite device
   appears with a new COM port (the console) and a network adapter, *HaLowRouter HaLowRouter USB network*, which gets an
-  address from 192.168.170.100-199. Open http://192.168.170.1. Windows 10 uses the same driver
+  address from 192.168.N.100-199. Open http://192.168.N.1. Windows 10 uses the same driver
   (not tested).
 - **Linux / Raspberry Pi (not tested):** a new `ethX` / `enx...` interface (driver `cdc_ncm`) plus `/dev/ttyACM0`.
   NetworkManager and dhcpcd pick up the lease on their own.
@@ -304,11 +312,25 @@ adapter (or over the serial console: `config set {"usb":{"mode":"lan"}}`). After
   can use it for internet.
 - **macOS:** should appear as a USB 10/100 LAN adapter (not tested).
 
+**The address:** 192.168.N.1, where N (170-249) is the unit's own: it comes from the unit's factory
+MAC, so units usually differ (two units share N with a chance of about 1 in 80: then set one of them
+by hand on **Network → USB network**), and stays the same across factory resets. The unit is the DHCP server (and, with
+*Offer default gateway* on, the default gateway) of the host's new network adapter, so `ipconfig`
+(Windows) or `ip route` (Linux) shows it. It is also on this page (*This unit's own subnet*), in
+`/api/status` and the serial `status` command (`usb.lan_default`; `usb.ip` is the address in use), and
+in the boot log (`usb: LAN 192.168.N.1/...`). With the DNS proxy on (the default) the unit is the DNS
+server it hands out, so `http://router.lan` (or `http://<hostname>.lan`) works too, as long as the
+host asks that server: a host with another network connection may ask that connection's DNS first.
+
+Units with a config saved by older firmware keep 192.168.170.0/24, the subnet every unit used before.
+The page shows a *Use this unit's own subnet* button then: it fills in the fields, and the change
+takes effect when you save.
+
 **Offer default gateway** (on by default) lets the host route its internet traffic through the router.
 Turn it off for a management-only link: the host keeps its own internet and over USB reaches only the
-router itself (192.168.170.1: web UI, DNS, API). To reach devices on the router's other LANs with it
-off, add a static route on the host via 192.168.170.1 (for example
-`route add 192.168.4.0 mask 255.255.255.0 192.168.170.1` on Windows), or turn the option on. The link
+router itself (192.168.N.1: web UI, DNS, API). To reach devices on the router's other LANs with it
+off, add a static route on the host via 192.168.N.1 (for example
+`route add 192.168.4.0 mask 255.255.255.0 192.168.N.1` on Windows), or turn the option on. The link
 runs at USB full speed, about 5 Mbit/s.
 
 **Power:** the board is powered by the host. A phone may not supply the current peaks of the HaLow

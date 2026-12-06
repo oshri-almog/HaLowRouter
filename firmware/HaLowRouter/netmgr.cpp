@@ -38,6 +38,9 @@
 #include "uplinks.h"
 #include "ulprobe.h"
 #include "basesel.h"
+#include "meshgw.h"
+#include "dhcpkeep.h"
+#include "halow_relay.h"
 #include <esp_heap_caps.h>
 #if HLR_HALOW_MORSE
 #include <bootloader_random.h>
@@ -66,6 +69,40 @@ static uint32_t s_staBackoffMs = 5000;
 static uint8_t s_staLastReason = 0;
 static bool s_halowStarted = false;
 static bool s_halowDhcpOn = false;
+#if !HLR_HALOW_MORSE
+// The HaLow AP's netif for the station relay, looked up once per HaLow start in the tcpip
+// thread (HaLow.netif() walks netif_list without the lock and falls back to netif_default).
+// Loop task only; the HaLow netif is never freed.
+static struct netif *s_halowNif = nullptr;
+static struct netif *volatile s_halowNifFound = nullptr;   // written by the tcpip thread
+static volatile uint8_t s_halowNifLookup = 0;              // 0 idle, 1 posted, 2 answered
+static uint32_t s_halowNifRetryAt = 0;
+static void halowNifFindCb(void *) {   // tcpip thread: netif_list is only safe to walk here
+  struct netif *found = nullptr;
+  for (struct netif *n = netif_list; n; n = n->next)
+    if (n->name[0] == 'M' && n->name[1] == 'M') { found = n; break; }
+  s_halowNifFound = found;
+  __sync_synchronize();
+  s_halowNifLookup = 2;
+}
+// netLoop, every pass: the cached AP netif, or nullptr (not an AP, not started, not found yet)
+static struct netif *halowApNif(uint32_t now) {
+  if (!s_halowStarted || cfg.halow.mode != HALOW_AP) return nullptr;
+  if (s_halowNif) return s_halowNif;
+  if (s_halowNifLookup == 2) {
+    s_halowNif = s_halowNifFound;
+    s_halowNifLookup = 0;
+    s_halowNifRetryAt = now + 1000;   // not there yet: ask again in a second
+  } else if (s_halowNifLookup == 0 && (int32_t)(now - s_halowNifRetryAt) >= 0) {
+    s_halowNifLookup = 1;
+    if (tcpip_try_callback(halowNifFindCb, nullptr) != ERR_OK) {
+      s_halowNifLookup = 0;
+      s_halowNifRetryAt = now + 1000;
+    }
+  }
+  return s_halowNif;
+}
+#endif
 static uint32_t s_wanLostSince = 0;   // millis() when WAN went down (0 = up)
 // The active uplink (a WanIf): the default route, the router's DNS and every "WAN" function
 // and status field follow it. The configured primary until uplinksDecide() has seen which
@@ -109,6 +146,7 @@ static Lease s_leases[MAX_LEASES];
 static portMUX_TYPE s_leaseMux = portMUX_INITIALIZER_UNLOCKED;
 
 static void leaseRecord(uint8_t iface, const uint8_t mac[6], uint32_t ip) {
+  if (dhcpKeepTestMac(mac)) return;   // a `mesh inject` test request, not a device
   portENTER_CRITICAL(&s_leaseMux);
   int slot = -1, oldest = 0;
   for (int i = 0; i < MAX_LEASES; i++) {
@@ -231,6 +269,11 @@ IPAddress netUpstreamDnsFor(int u, uint8_t idx) {
     const UlAddr &a = cfg.ul.ifs[u];
     uint32_t st = idx == 0 ? a.dns1 : a.dns2;
     if (!a.dhcp && st) return IPAddress(st);
+  }
+  // a mesh point following several gateways: the selected gateway, then the next best
+  if (u == wanIdx(WAN_HALOW)) {
+    uint32_t g = meshgwDns(idx);
+    if (g) return IPAddress(g);
   }
   if (uplinksMulti()) {
     uint32_t d;
@@ -372,6 +415,8 @@ static void applyRoutingCb(void *) {
   struct netif *wan = netUplinkNetif(a);
   g_ulActive = wan;
   g_ulActiveIdx = wanIdx(a);
+  // 0) a mesh point following several gateways: the selected gateway on the HaLow netif
+  meshgwApplyGwT();
 
   // 1) default route -> WAN. esp_netif re-picks the default whenever one of
   //    its interfaces changes state and it does not know about the HaLow
@@ -435,8 +480,10 @@ static void applyRoutingCb(void *) {
   s_dnsLast[0] = wanIp ? up : 0;
   s_dnsLast[1] = wanIp ? up1 : 0;
   g_ulDnsDirty = false;
-  // queries still waiting for an answer went out over the old uplink: drop them, clients retry
-  if (g_ulMulti && g_ulActiveIdx != s_lastActiveIdx) dnsProxyFlushT();
+  // queries still waiting for an answer went out over the old uplink (or to the mesh gateway
+  // used before): drop them, clients retry. The mesh test is always made, so it is consumed.
+  bool meshSw = meshgwSelChangedT();
+  if ((g_ulMulti && g_ulActiveIdx != s_lastActiveIdx) || meshSw) dnsProxyFlushT();
   s_lastActiveIdx = g_ulActiveIdx;
 
   // 4) several uplinks: a parked Ethernet uplink has its lwIP link held down, so no route
@@ -910,7 +957,8 @@ static void halowEvent(HaLowEvent_t ev) {
   logf("halow: %s", HaLow.eventName(ev));
   // HaLow as a configured uplink, not only as the primary: it is the uplink in use when the
   // primary's interface did not start
-  if (ev == ARDUINO_HALOW_EVENT_GOT_IP && configIsUplink(cfg, WAN_HALOW) && !uplinksMulti()) {
+  // not on a mesh point with a selected gateway: lwIP's list then holds the mesh DNS we set
+  if (ev == ARDUINO_HALOW_EVENT_GOT_IP && configIsUplink(cfg, WAN_HALOW) && !uplinksMulti() && !meshgwPointActive()) {
     learnWanDns(HaLow.dnsIP(0), HaLow.dnsIP(1));
   }
   scheduleRouting();   // as the Morse backend does: route / DNS follow the link at once
@@ -1018,6 +1066,8 @@ static void halowBegin() {
     default: break;
   }
   s_halowStarted = ok;
+  s_halowNif = nullptr;   // looked up again by halowApNif()
+  s_halowNifRetryAt = millis();
   if (ok && isLan) HaLow.setDhcpLeaseCallback(halowLeaseCb);
 }
 #endif
@@ -1087,7 +1137,8 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
 RTC_NOINIT_ATTR static uint32_t s_rstMagic;
 RTC_NOINIT_ATTR static uint32_t s_rstCause;
 RTC_NOINIT_ATTR static uint32_t s_rstUptime;
-static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota", "dfu"};
+static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota", "dfu",
+                                                          "mesh_repeer"};
 static uint8_t s_lastRstCause = RST_NONE;   // the record this boot started from (RST_NONE = none)
 static uint32_t s_lastRstUptime = 0;
 
@@ -1184,12 +1235,12 @@ static uint32_t s_halowLastReassoc = 0;   // millis() of the last re-association
 static uint8_t s_wdEscLogged = 0;         // the escalation line logged this episode: 1 restart planned, 2 backup
 
 // the capped restart (WD_MAX_RESTARTS across restarts, then stand down)
-static void halowWdRestart(const char *why) {
+static void halowWdRestart(const char *why, uint8_t cause = RST_HALOW_WD) {
   if (s_wdMagic != WD_MAGIC) { s_wdMagic = WD_MAGIC; s_wdRestarts = 0; }   // power-on: RTC RAM is random
   if (s_wdRestarts < WD_MAX_RESTARTS) {
     s_wdRestarts++;
     logf("halow: %s; restarting to recover the link (%u/%u)", why, (unsigned)s_wdRestarts, (unsigned)WD_MAX_RESTARTS);
-    netRestart(RST_HALOW_WD);
+    netRestart(cause);
   } else if (!s_wdGaveUp) {
     s_wdGaveUp = true;
     logf("halow: gateway still unreachable after %u restarts; link watchdog paused (check the WAN gateway setting)",
@@ -1318,13 +1369,29 @@ static bool halowGwResult(bool ok) {
     s_halowStuckSince = 0;
     s_halowAwaySince = 0;
     s_wdEscLogged = 0;
+    meshgwGwOk();   // a mesh point: the selected gateway is reachable, its PREQ episode over
     return false;
   }
   if (!s_halowStuckSince) {
     uint32_t t = millis();
     s_halowStuckSince = t ? t : 1;
   }
+  // A mesh point whose gateway restarted keeps a peer link the gateway no longer has: a restart
+  // is the only way to re-peer, so take it after 2 fresh failed checks instead of the whole
+  // ladder. Only where the ladder would end in a restart too: not with a healthy other uplink.
+  if (cfg.halow.mode == HALOW_MESH_POINT && !(uplinksMulti() && uplinksOtherHealthy(WAN_HALOW) != WAN_NONE) &&
+      meshgwRepeerDue()) {
+    s_gwFails = 0;
+    halowWdRestart("the mesh gateway restarted and does not answer since (stale mesh peer link)", RST_MESH_REPEER);
+    return false;
+  }
   if (++s_gwFails >= 4) {
+    // A mesh point with several gateways first moves to another one, then refreshes the mesh
+    // path once (PREQ); only then the usual path. Both keep the stuck clock running: only an
+    // answer ends an episode. The next check starts this tick (to the new selection after 1).
+    int r = cfg.halow.mode == HALOW_MESH_POINT ? meshgwOnGwDead() : 0;
+    if (r == 1) { s_gwFails = 0; return false; }   // reselected: a new episode
+    if (r == 2) { s_gwFails = 2; return false; }   // PREQ sent: two more failed checks first
     const char *why = "associated but the gateway has not answered for ~40 s";
     if (cfg.halow.mode == HALOW_STA && !s_wdReassocTried) {
       s_wdReassocTried = true;
@@ -1397,10 +1464,10 @@ static void halowLinkCheck() {
     if (!s_gwPingDone) return;              // previous probe still running
     esp_ping_delete_session(s_gwPing);
     s_gwPing = nullptr;
-    if (watching && halowGwResult(s_gwPingOk)) return;   // re-associating: no probe this tick
+    if (watching && halowGwResult(s_gwPingOk && !meshgwFaultUnreach())) return;   // re-associating: no probe this tick
   } else if (s_gwProbeDue) {
     s_gwProbeDue = false;
-    if (watching && halowGwResult(ulProbeHalowDataOk())) return;
+    if (watching && halowGwResult(ulProbeHalowDataOk() && !meshgwFaultUnreach())) return;
   }
   if (!watching) {
     s_gwFails = 0;   // s_wdReassocTried stays set on purpose
@@ -1416,7 +1483,8 @@ static void halowLinkCheck() {
   }
   s_wdReassocAt = 0;   // associated again: the gateway probe takes over
   struct netif *w = netUplinkNetif(WAN_HALOW);
-  uint32_t gw = w ? ip4_addr_get_u32(netif_ip4_gw(w)) : 0;
+  // a mesh point with several gateways checks the selected one (never a gateway it has left)
+  uint32_t gw = meshgwPingTarget(w ? ip4_addr_get_u32(netif_ip4_gw(w)) : 0);
   if (!gw) return;
   if (uplinksMulti()) {   // the uplink engine probes HaLow anyway: no ping session of our own
     s_gwProbeDue = true;
@@ -1576,8 +1644,9 @@ void netBegin() {
   memset(s_leases, 0, sizeof(s_leases));
   Network.onEvent(onNetEvent);
   uplinksInit();
-  // the health probes' state: for the uplink engine (F2's own rule) or the BASE selector
-  if (configUplinks(cfg) >= 2 || baseSelConfigured()) ulProbeInit();
+  // the health probes' state: for the uplink engine (F2's own rule, or a numbered mesh gateway's
+  // probe-only mode) or the BASE selector
+  if (configUplinks(cfg) >= 2 || configMeshGwNumbered(cfg) || baseSelConfigured()) ulProbeInit();
   s_activeWan = configWanIf(cfg);   // until uplinksDecide() knows which interfaces started
   {
     WanIf ul[WAN_IF_COUNT];
@@ -1613,17 +1682,19 @@ void netBegin() {
   usbnetBegin();
   HEAPWATCH("after usbnetBegin");
   {
-    // what the health probes watch (1 << wanIdx): in multi mode the present uplinks, and HaLow
-    // for the BASE selector, by the configuration (on Morse HaLow becomes present only later,
-    // in netLoop). None: the probe state is freed, no socket and no tick.
+    // what the health probes watch (1 << wanIdx): in multi or probe-only mode the present
+    // uplinks, and HaLow for the BASE selector, by the configuration (on Morse HaLow becomes
+    // present only later, in netLoop). None: the probe state is freed, no socket and no tick.
+    // (A selector is a HaLow station, a numbered gateway a mesh gateway: never both.)
     uint8_t mask = 0;
-    if (uplinksMulti())
+    if (uplinksMulti() || uplinksProbeOnly())
       for (int k = 0; k < WAN_IF_COUNT; k++)
         if (uplinksPresent((WanIf)(k + 1))) mask |= 1 << k;
     if (baseSelActive()) mask |= 1 << wanIdx(WAN_HALOW);
     baseSelBegin();
     ulProbeBegin(mask);
   }
+  meshgwBegin(s_halowStarted);   // several gateways on one mesh: the role (none on Morse)
   scheduleRouting();
 }
 
@@ -1637,6 +1708,12 @@ void netLoop() {
   static uint32_t lastTick = 0;
   uint32_t now = millis();
   uplinksLoop(now);   // several uplinks: every pass, so a link event is acted on at once
+  meshgwLoop(now);    // several gateways on one mesh: every pass (announcement timing), own 1 s timer
+#if !HLR_HALOW_MORSE
+  // HaLow AP: station-to-station relay on / off and its station snapshot, every pass, so a
+  // station is reachable from the others as soon as it is authorized (halow_relay.h)
+  bssRelayLoop(halowApNif(now));
+#endif
   if (now - lastTick < 1000) return;
   lastTick = now;
   // a routing post failed (tcpip mbox full), or the dns_setserver wrap's or the HaLow
@@ -1818,16 +1895,19 @@ static void addUplinkStatus(cJSON *root) {
   addIp(wan, "dns2", netUpstreamDns(1));
   cJSON_AddNumberToObject(wan, "down_s", s_wanLostSince ? (millis() - s_wanLostSince) / 1000 : 0);
   cJSON_AddBoolToObject(wan, "multi", uplinksMulti());
+  // probe_only: a numbered mesh gateway's one uplink is probed (uplinks[] has the probe fields)
+  cJSON_AddBoolToObject(wan, "probe_only", uplinksProbeOnly());
   uint8_t di = s_defaultIf;
   cJSON_AddStringToObject(wan, "default_if", di == DEFAULT_IF_OTHER ? "other" : wanIfName((WanIf)di));
 
-  // Uplinks, the configured ones in priority order. With several in use, the engine reports
-  // their health (uplinks.cpp). With one, nothing is probed: the active uplink's state is its
-  // link, and an uplink whose interface did not start is listed as absent (the UI warns about it).
+  // Uplinks, the configured ones in priority order. With several in use, or in probe-only mode,
+  // the engine reports their health (uplinks.cpp). Otherwise nothing is probed: the active
+  // uplink's state is its link, and an uplink whose interface did not start is listed as absent
+  // (the UI warns about it).
   WanIf ul[WAN_IF_COUNT];
   int nul = configUplinks(cfg, ul);
   cJSON *ups = cJSON_AddArrayToObject(root, "uplinks");
-  if (uplinksMulti()) {
+  if (uplinksMulti() || uplinksProbeOnly()) {
     uplinksStatusJson(wan, ups);
   } else {
     for (int i = 0; i < nul; i++) {
@@ -1937,6 +2017,7 @@ String netStatusJson() {
     cJSON_AddNumberToObject(caps, "max_uplinks", configMaxUplinks());
     cJSON_AddNumberToObject(caps, "halow_bases", HLR_BASES);   // halow.bases entries (BASE selector)
     cJSON_AddBoolToObject(caps, "halow_scan_async", true);     // GET /api/scan/halow?async=1
+    cJSON_AddNumberToObject(caps, "mesh_gw_max", configMeshGwMax());   // several gateways on one mesh (0 on Morse)
   }
 
   addUplinkStatus(root);
@@ -2075,6 +2156,7 @@ String netStatusJson() {
         addHost(c, LAN_HALOW, sta[i].mac_addr);
         cJSON_AddItemToArray(cl, c);
       }
+      bssRelayStatus(hl);
     } else if (cfg.halow.mode == HALOW_STA) {
       cJSON_AddStringToObject(hl, "ssid", cfg.halow.ssid);
       if (HaLow.status() == WL_CONNECTED) {
@@ -2107,6 +2189,7 @@ String netStatusJson() {
         addHost(p, LAN_HALOW, ls[i].peer);
         cJSON_AddItemToArray(pl, p);
       }
+      meshgwStatusJson(hl);   // halow.mesh: several gateways on one mesh
     }
 #endif
   }
@@ -2140,6 +2223,7 @@ String netStatusJson() {
     cJSON_AddBoolToObject(u, "mounted", st.mounted);
     cJSON_AddBoolToObject(u, "suspended", st.suspended);
     cJSON_AddBoolToObject(u, "link", st.linkUp);
+    addIp(u, "lan_default", configUsbDefaultIp());   // this unit's own subnet (.1), whatever the mode
     if (cfg.usb.mode == USB_LAN) {
       if (!st.paused) {   // the MACs are picked when USB networking starts
         cJSON_AddStringToObject(u, "mac", macStr(st.mac).c_str());

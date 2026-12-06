@@ -9,9 +9,17 @@
 // Settings are kept in this browser only (localStorage), so a reload keeps them.
 // Saving settings, Reboot, Factory reset and a firmware upload "reboot" the
 // simulated router: it stops answering for a few seconds, like a real unit.
+//
+// Provisioning mode (?provision=1&board=rc32|xiao, used by the web flasher's settings editor in
+// an iframe): starts from the factory defaults, saves without a simulated reboot, keeps its own
+// settings per board, tells the parent page about every save (postMessage {type:'hlr-config'}),
+// and hides what only a running unit has (status pages, scans, firmware upload, reboot).
 (function () {
   'use strict';
-  var KEY = 'hlr-demo-v1';
+  var QS = new URLSearchParams(location.search);
+  var PROV = QS.get('provision') === '1';
+  var PROV_BOARD = QS.get('board') === 'xiao' ? 'xiao' : 'rc32';
+  var KEY = PROV ? 'hlr-prov-v1-' + PROV_BOARD : 'hlr-demo-v1';
   var FW = '1.3.0';             // the simulated firmware (hlr-config.js / hlr-status.js)
   var DOWN_MS = 7000;           // simulated reboot: no answers for this long
   var BOOT_AT = Date.now();     // page load, for counters that move
@@ -58,6 +66,12 @@
   }
 
   function fresh(board) {
+    if (PROV) {   // the factory defaults of the board to flash; no sample data, no fake log
+      st = { v: 2, board: board, cfg: HLR.defaults(board), bootAt: Date.now(), resetReason: 'power-on',
+             downUntil: 0, fw: FW, log: [] };
+      persist();
+      return;
+    }
     var cfg = HLR.sampleConfig ? HLR.sampleConfig(board) : HLR.defaults(board);
     st = { v: 2, board: board, cfg: cfg, bootAt: Date.now() - (3 * 3600 + 17 * 60) * 1000, resetReason: 'power-on',
            downUntil: 0, fw: FW, log: [] };
@@ -95,6 +109,8 @@
       st.baseMoveAt = st.lastBaseMove = st.hscan = null;
       st.baseBl = {};
       st.baseMoves = 0;
+      st.meshPin = st.meshSwitches = 0;   // a mesh point's gateway choice: RAM only too
+      st.meshLast = null;
       st.bootAt = st.downUntil;
       bootLines(st.bootAt);
       persist();
@@ -124,7 +140,8 @@
              pin: st.pin || '', hold: st.hold || '', holdUntilS: st.holdUntil == null ? null : st.holdUntil,
              switches: st.switches || 0, lastSwitch: st.lastSwitch || null, lastRestart: st.lastRestart || null,
              basePin: st.basePin || '', baseManual: !!st.baseManual, baseMoveAt: st.baseMoveAt == null ? null : st.baseMoveAt,
-             baseBl: st.baseBl || {}, baseMoves: st.baseMoves || 0, lastBaseMove: st.lastBaseMove || null };
+             baseBl: st.baseBl || {}, baseMoves: st.baseMoves || 0, lastBaseMove: st.lastBaseMove || null,
+             meshPin: st.meshPin || 0, meshSwitches: st.meshSwitches || 0, meshLast: st.meshLast || null };
   }
 
   // ---------------------------------------------------------------- API
@@ -170,6 +187,22 @@
         case '/api/config': {
           var res = HLR.applyConfig(cfg, body || '', board);
           if (!res.ok) { log('web: config rejected: ' + res.error); persist(); return r(err(res.error, res.status || 400)); }
+          if (PROV) {   // kept for the flashing page: no reboot, and the parent hears about every save
+            st.cfg = res.cfg;
+            persist();
+            notifyParent();
+            return r(ok('kept for flashing'));
+          }
+          // only halow.ap_isolate changed: applied at once, without the reboot (configSaveJson)
+          var was = JSON.parse(JSON.stringify(cfg));
+          was.halow.ap_isolate = !!res.cfg.halow.ap_isolate;
+          if (!!cfg.halow.ap_isolate !== !!res.cfg.halow.ap_isolate &&
+              JSON.stringify(HLR.exportConfig(was)) === JSON.stringify(HLR.exportConfig(res.cfg))) {
+            st.cfg = res.cfg;
+            log('config: halow.ap_isolate=' + !!res.cfg.halow.ap_isolate + ' applied without a restart');
+            persist();
+            return r(ok('saved and applied'));
+          }
           st.cfg = res.cfg;
           var apply = q.get('apply') !== '0';
           log('web: configuration saved' + (apply ? ', rebooting to apply' : ' (applies at next reboot)'));
@@ -177,8 +210,16 @@
           return r(ok(apply ? 'saved' : 'saved, applies at next reboot', apply));
         }
         case '/api/log/clear': st.log = []; persist(); return r(ok());
-        case '/api/reboot': log('web: reboot requested'); reboot('software', '', 'reboot'); return r(ok('rebooting', true));
+        case '/api/reboot':
+          if (PROV) return r(err('not available before flashing', 409));
+          log('web: reboot requested'); reboot('software', '', 'reboot'); return r(ok('rebooting', true));
         case '/api/factory':
+          if (PROV) {   // back to the board's factory defaults, kept for flashing
+            st.cfg = HLR.defaults(board);
+            persist();
+            notifyParent();
+            return r(ok('factory defaults restored'));
+          }
           log('web: factory reset requested');
           st.cfg = HLR.defaults(board);
           reboot('software', '', 'factory');
@@ -199,6 +240,18 @@
           persist();
           return r(json({ ok: true, active: u2.active }));
         }
+        case '/api/mesh/use': {   // a mesh point: a gateway chosen with Use (until auto or a restart), or automatic
+          var m2 = HLR.meshUse(cfg, board, rt(), q.get('gw') || '');
+          if (!m2.ok) return r(err(m2.error, m2.status));
+          m2.log.forEach(function (l) { log(l); });
+          st.meshPin = m2.pin;
+          if (m2.sw) {
+            st.meshSwitches = (st.meshSwitches || 0) + 1;
+            st.meshLast = m2.sw;
+          }
+          persist();
+          return r(json({ ok: true, msg: m2.msg }));
+        }
         case '/api/halow/switch': {   // a BASE chosen by hand, the next BASE, or automatic again
           var b2 = HLR.halowSwitch(cfg, board, rt(), q.get('to') || '');
           if (!b2.ok) return r(err(b2.error, b2.status));
@@ -215,6 +268,7 @@
           return r(json(b2.reply));
         }
         case '/api/usb/flashmode':
+          if (PROV) return r(err('not available before flashing', 409));
           if (!(cfg.usb && cfg.usb.mode === 'lan'))
             return r(err('USB networking is not running; the USB port is already the USB-Serial/JTAG port', 409));
           if (st.usbPaused)
@@ -310,6 +364,7 @@
     };
     if (offline()) { setTimeout(function () { if (x.onerror) x.onerror(); }, 1200); return; }
     if (!/\/api\/ota/.test(x._url) || x._method !== 'POST') { setTimeout(function () { done(404, { ok: false, error: 'Not found' }); }, 100); return; }
+    if (PROV) { setTimeout(function () { done(409, { ok: false, error: 'not available before flashing' }); }, 100); return; }
     if (!file) { setTimeout(function () { done(500, { ok: false, error: 'update failed: no firmware image received' }); }, 300); return; }
     var size = file.size || 0;
     var reader = new FileReader();
@@ -355,8 +410,44 @@
     setTimeout(function () { URL.revokeObjectURL(link.href); }, 2000);
   }, true);
 
+  // ---------------------------------------------------------------- provisioning
+  // The flasher page (same origin) gets the whole exported config after every save.
+  function notifyParent() {
+    if (!PROV || window.parent === window) return;
+    try {
+      window.parent.postMessage({ type: 'hlr-config', board: st.board, cfg: HLR.exportConfig(st.cfg) }, location.origin);
+    } catch (e) {}
+  }
+
+  // What only a running unit has: status and log pages, scans (they would list made-up
+  // networks), the USB host card, firmware upload, reboot. Settings, backup and restore stay.
+  function provisionUi() {
+    var css = document.createElement('style');
+    css.textContent =
+      'nav a[data-p=status],nav a[data-p=clients],nav a[data-p=tools],nav a[data-p=log],nav .grp:first-child{display:none!important}' +
+      'button[onclick="scanWifi()"],button[onclick^="basePick"],#basePick,#wifiScan,#usbOwn,.wanAct,#ulAbsent{display:none!important}' +
+      '#pfTable th:nth-child(7),#pfTable td:nth-child(7){display:none}' +
+      'button[onclick^="act(\'/api/usb/flashmode\'"]{display:none!important}' +
+      '#hdrFw{display:none}';
+    document.head.appendChild(css);
+    var hideCard = function (sel) {
+      var e = document.querySelector(sel), c = e && e.closest ? e.closest('.card') : null;
+      if (c) c.style.display = 'none';
+    };
+    hideCard('#fwFile');                                    // firmware upgrade
+    hideCard('button[onclick^="act(\'/api/reboot\'"]');      // reboot / factory reset
+    hideCard('#usbLive');                                   // the connected USB host
+    var m = document.getElementById('dirtyMsg');
+    if (m) m.textContent = 'Unsaved changes. Save them to use them for flashing.';
+    var b = document.querySelector('#saveBar .btn.pri');
+    if (b) b.textContent = 'Save';
+    // the parent page knows the saved settings as soon as the editor is open
+    notifyParent();
+  }
+
   // ---------------------------------------------------------------- banner
   function banner() {
+    if (PROV) { provisionUi(); return; }
     var css = document.createElement('style');
     css.textContent =
       '#demoBar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:8px 16px;background:#fff4d6;color:#4a3800;' +
@@ -398,7 +489,8 @@
 
   // ---------------------------------------------------------------- start
   st = load();
-  if (!st || !HLR.status) fresh(st && st.board || 'rc32');
+  if (PROV && st && st.board !== PROV_BOARD) st = null;   // a settings draft belongs to one board
+  if (!st || !HLR.status) fresh(PROV ? PROV_BOARD : st && st.board || 'rc32');
   checkBoot();
   if (document.body) banner(); else document.addEventListener('DOMContentLoaded', banner);
 })();
