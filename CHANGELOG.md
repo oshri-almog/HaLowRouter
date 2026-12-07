@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## v1.5.0 (2026-12-07)
 
 ### Added
 
-- **Optional LoRa module (RC32 only):** a Waveshare Core2021-HF-M (Semtech LR2021, 850-930 MHz) on the
+- **Optional LoRa module (RC32):** a Waveshare Core2021-HF-M (Semtech LR2021, 850-930 MHz) on the
   SPI3 bus next to the Ethernet chip, through the vendored RadioLib 8.0.0. It is off by default
   (`lora.enabled`), and its pins, frequency, power, SF, bandwidth and coding rate can be configured. The
   band and power limit follow the HaLow region. In 902-928 MHz the automatic frequency is the band edge

@@ -76,7 +76,7 @@ MULTIBASE = False   # --multibase
 BIGNET = False   # --bignet
 MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
-FW = "1.4.0"
+FW = "1.5.0"
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {

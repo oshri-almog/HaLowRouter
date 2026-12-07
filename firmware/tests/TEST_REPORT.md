@@ -299,6 +299,25 @@ release look newer, BASE first got a test image of the same code reporting versi
 - Without hardware: `check_validate_parity.js` 131/131 and migration 8/8, `flasher_test.js` 57/57, the
   UI against `mock_server.py` (check, progress, restart, the automatic-update switch).
 
+## v1.5.0 runs (2026-12-07)
+
+LoRa, on two RC32s with Waveshare Core2021-HF-M modules (LR2021) and a Seeed XIAO ESP32S3 with a Wio-SX1262,
+about 1 m apart, HaLow running on the RC32s. Bench scripts, not the hardware-in-the-loop suite (no entries in
+results.jsonl).
+
+| Test | Result |
+|---|---|
+| Single unit, each RC32 (ping TX and clean timeouts, FLRC link at 260/325/520/1300 kb/s with beacons, unknown-peer command, MeshCore US preset, advert, node key kept over a reboot, 6 validation cases) | 21/21 on each |
+| RC32 + RC32: ping, FLRC link at 260 and 1300 kb/s (each hears the other, `status` and `halow` commands both ways), link on the LoRa modem, wrong key (auth_fail rises), reboot over LoRa, MeshCore neighbours | 20/20; ping 5/5 both ways, about 640 ms, -35 to -40 dBm |
+| MeshCore bridge: one RC32 a HaLow client of the other, radios on different frequencies | 0 packets heard over the air; each unit lists the other as a neighbour via the bridge, bridge tx/rx counters match |
+| RC32 + XIAO (SX1262), XIAO HaLow off: ping, LoRa link beacons and all three commands, wrong key, MeshCore adverts and forwarding | All passed; ping 3/3 both ways, about 600 ms |
+| XIAO with HaLow running | SX1262 not readable: the running HaLow module drives MISO (GPIO8) while deselected (`lora diag`: MISO idle high, version FF; with the MM6108 held in reset the SX1262 answers). The status says so |
+| LR2021 start after warm reboots | Before the fix 2 of about 50 boots failed with RadioLib -707; with the setup retry 110 of 110 came up ready |
+| Config validation against the web demo | 29 LoRa cases sent to an RC32 (`config check`) give the same answers in docs/demo/hlr-config.js |
+
+- **Not tested:** range, a W5500 sharing the SPI bus with LoRa (neither RC32 has one; with Ethernet on and no
+  chip LoRa starts normally), HaLow throughput while LoRa transmits, the Elecrow XIAO with a LoRa module.
+
 ## Files
 
 - `tests/hil.py`: the hardware test suite (18 groups). `tests/stall.py`: AP-reboot recovery test.

@@ -37,6 +37,10 @@ upload firmware. Nothing leaves your browser; **Reset demo** starts over.
 - **2.4 GHz Wi-Fi:** AP, client uplink with scan, or both at once.
 - **Ethernet on SPI3:** a W5500 (the hat) or a common W5100 module, detected automatically; WAN or LAN,
   with configurable pins.
+- **LoRa backup radio (optional):** a Waveshare Core2021-HF-M (LR2021) on the RC32 or a Seeed
+  Wio-SX1262 on the XIAO: a range test, a signed backup link (FLRC or LoRa) that shows the other units'
+  HaLow state and can reboot them when HaLow is down, or a MeshCore repeater bridged between units
+  over the network. See [docs/LORA.md](docs/LORA.md).
 - **USB network adapter (optional):** plug a PC, Raspberry Pi or Android phone into the USB-C port and
   it gets a routed LAN (CDC-NCM, about 5 Mbit/s) plus a serial console on the same cable.
 - **Network-wide client list:** every unit lists every device in the network (HaLow, Wi-Fi, Ethernet)
@@ -97,6 +101,7 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | Web flasher settings image (v1.3.0) | Checked by `firmware/tools/flasher_test.js` and on an RC32: settings images of one and of two chunks were written and loaded by the firmware. **Not tested:** the settings image on a XIAO. |
 | XIAO + Elecrow HaLow module (v1.3.0) | Separate build (`build.ps1 -Board xiao -XiaoModule elecrow`). Tested on one unit: HaLow client of an RC32 base station, USB network on Windows 11 (19 checks of the `validate_morse` and `usb` groups passed, internet included). **Not tested:** web OTA, Android and Linux hosts. |
 | Online firmware update, automatic updates (v1.4.0) | Every build. Tested on an RC32 base station with a test image reporting 1.1.99: the check found the v1.3.0 release in 2 s, **Install** downloaded it (2.28 MB in 6 s) and flashed it with all 114 settings kept, and the automatic update installed it by itself inside its hour window. **Not tested on hardware:** the no-internet message (mock server only) and the rule that skips a version that did not start; on a XIAO only the build, the board tag and the status were checked. |
+| LoRa (v1.5.0) | Optional, off by default. Tested on two RC32s with Core2021 modules (LR2021) about 1 m apart: ping 5/5 both ways, the FLRC backup link at 260 and 1300 kb/s with status, HaLow and reboot commands, wrong-key rejection, the link on LoRa, MeshCore neighbours, and the MeshCore bridge over HaLow (radios on different frequencies, neighbours seen only via the bridge); 110 of 110 reboots brought the radio up. An RC32 and a XIAO with a Wio-SX1262 talked on ping, the LoRa link and MeshCore with the XIAO's HaLow off. **Limits:** on the XIAO the running Seeed HaLow module holds the shared MISO line, so LoRa works only with HaLow off there. **Not tested:** range, a W5500 sharing the bus with LoRa. Details in [docs/LORA.md](docs/LORA.md#hardware-test-status). |
 | W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
 
 ## Repository layout
