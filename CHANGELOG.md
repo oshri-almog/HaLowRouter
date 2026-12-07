@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Optional LoRa module (RC32 only):** a Waveshare Core2021-HF-M (Semtech LR2021, 850-930 MHz) on the
+  SPI3 bus next to the Ethernet chip, through the vendored RadioLib 8.0.0. It is off by default
+  (`lora.enabled`), and its pins, frequency, power, SF, bandwidth and coding rate can be configured. The
+  band and power limit follow the HaLow region. In 902-928 MHz the automatic frequency is the band edge
+  farther from the HaLow channel. The status JSON has a `lora` object (detected, frequency, packet
+  counts, last RSSI/SNR) and `caps.lora`. The web UI has a LoRa page and an Overview card. Two units can
+  test the link with `lora ping` on the serial console or `GET /api/lora/ping`. A missing module shows
+  as "not found" without delaying the boot. A crash while the radio starts keeps LoRa off for one boot.
+  The radio's setup is retried up to three times: after a warm reboot the LR2021 now and then rejects a
+  setup command (RadioLib -707), and a second attempt starts it.
+  A W5100 cannot share the bus, so that combination is refused. Wiring: docs/SETUP.md; how it works:
+  docs/LORA.md.
+- **LoRa jobs** (`lora.mode`): besides the range test (`ping`), an **FLRC backup link** (`link`) and a
+  **MeshCore repeater** (`meshcore`).
+  - Backup link: every unit beacons its HaLow role, HaLow and uplink state over FLRC; the LoRa page lists
+    the other units and can ask one for its status, make it reconnect HaLow or reboot it (`lora cmd`,
+    `POST /api/lora/cmd`). Packets are signed (HMAC-SHA256) with `lora.link.key`, or a key derived from
+    the HaLow SSID and password; commands use a one-time challenge, so a recorded command cannot run
+    again. `lora.link.remote_cmds` turns commands off on a unit.
+  - MeshCore: MeshCore's core (MIT, vendored in `firmware/libraries/MeshCore`) on the LR2021, with the
+    region's MeshCore preset by default. It repeats packets, advertises itself under the host name,
+    lists the nodes it hears, and with `lora.meshcore.bridge` carries MeshCore packets between the
+    MeshCore radios of several units over the network (UDP 5357). The node key is kept in NVS. In EU/GB
+    it caps its air time at the duty cycle of the sub-band.
+- **LoRa on the XIAO:** a Seeed Wio-SX1262 for XIAO (Semtech SX1262) on the XIAO ESP32S3's B2B
+  connector, with the same three jobs; the defaults of `lora.pins` match the board. The SX1262 shares
+  the HaLow module's SPI bus, and a running Seeed HaLow module holds MISO, so on that combination LoRa
+  works only with HaLow off (the status names the cause). The link can run on LoRa
+  (`lora.link.modem`: `auto` = FLRC on the LR2021, LoRa on the SX1262), so RC32 and XIAO units share a
+  link. New: `caps.lora_chip`, `lora.pins.rxen`, XIAO console `lora probe` (finds the SX1262 by
+  bit-banging, without the SPI driver) and `lora diag` (shows whether the HaLow module holds MISO).
+
 ## v1.3.0 (2026-12-06)
 
 > **Downgrading to 1.2.x:** first reduce the unit to one uplink (set the other interfaces back to

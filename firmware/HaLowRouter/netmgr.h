@@ -8,6 +8,9 @@
 
 void netBegin();
 void netLoop();
+class SPIClass;
+SPIClass &netEthSpi();   // the SPI3 bus (Ethernet chip, and the optional LoRa module beside it)
+bool netEthW5100();      // Ethernet runs a W5100 (it never releases MISO: nothing else can share SPI3)
 
 bool netWanUp();
 IPAddress netWanIp();

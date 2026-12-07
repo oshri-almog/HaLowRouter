@@ -193,6 +193,11 @@ foreach ($w in '__wrap_netif_set_default', '__wrap_dns_setserver') {
 }
 # every variant: the uplink health probes (ulprobe.cpp; its tick is extern "C" so unmangled)
 if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\bulProbeTickT\b')) { throw "probe core not linked: ulProbeTickT missing" }
+# the optional LoRa radio (lora.cpp + RadioLib): the LR2021 on the RC32, the SX1262 on the XIAO
+$hasLr = [bool]($wrapSyms | Select-String -CaseSensitive -Quiet '_ZN6LR2021')
+$hasSx = [bool]($wrapSyms | Select-String -CaseSensitive -Quiet '_ZN6SX1262')
+if ($Board -eq 'xiao' -and ($hasLr -or -not $hasSx)) { throw "XIAO build must link the SX1262 radio and not the LR2021 (LR2021 $hasLr, SX1262 $hasSx)" }
+if ($Board -ne 'xiao' -and ($hasSx -or -not $hasLr)) { throw "RC32 build must link the LR2021 radio and not the SX1262 (LR2021 $hasLr, SX1262 $hasSx)" }
 # every variant: exactly one board tag, matching the variant (OTA board marker, see HaLowRouter\imgtag.h)
 $bin = [IO.File]::ReadAllBytes($AppBin)
 $txt = [Text.Encoding]::ASCII.GetString($bin)

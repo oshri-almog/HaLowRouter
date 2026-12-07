@@ -33,6 +33,7 @@ segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of 
 - **mDNS** (`http://<hostname>.local/`), **NTP** with a POSIX timezone
 - **Admin**: HTTP Basic auth, CSRF protection, optional remote admin from the WAN (off by default)
 - **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.N.1/24 by default, N = 170-249 and different per unit) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). See [USB network adapter](#usb-network-adapter).
+- **LoRa module** (optional, off by default): on the RC32 a Waveshare Core2021-HF-M (Semtech LR2021) on the SPI3 bus next to the Ethernet chip; on the XIAO a Seeed Wio-SX1262 on the B2B connector (only with HaLow off next to the Seeed HaLow module). One job at a time: a range test (`lora ping`), a backup link (FLRC or LoRa) that shows the other units' HaLow state and can reboot them when HaLow is down, or a MeshCore repeater bridged between units over the network. See [docs/LORA.md](../docs/LORA.md).
 - **Maintenance**: firmware upgrade from the web page (OTA, A/B partitions), config backup/restore as JSON, reboot, factory reset, ping, system log
 
 ## Typical setup: two units as a long-range Ethernet link

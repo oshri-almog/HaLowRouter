@@ -41,6 +41,7 @@
 #include "meshgw.h"
 #include "dhcpkeep.h"
 #include "halow_relay.h"
+#include "lora.h"
 #include <esp_heap_caps.h>
 #if HLR_HALOW_MORSE
 #include <bootloader_random.h>
@@ -58,9 +59,11 @@ static_assert((int)LAN_ETH == (int)CIF_ETH && (int)LAN_WIFI == (int)CIF_WIFI && 
               "LanIdx != ClientIf");
 
 static SPIClass s_ethSpi(HSPI);       // SPI3: HaLow owns SPI2
+SPIClass &netEthSpi() { return s_ethSpi; }
 static bool s_ethStarted = false;
 static bool s_ethLinkUp = false;
 static EthChip s_ethChip = ETH_CHIP_AUTO;   // chip actually started (AUTO = none)
+bool netEthW5100() { return s_ethStarted && s_ethChip == ETH_CHIP_W5100; }
 static bool s_ethWanRx = true;   // W5100 WAN: frames seen recently (see ethW5100WanCheck)
 static bool s_wifiStarted = false;
 // Wi-Fi client reconnect with exponential backoff (see onNetEvent / netLoop)
@@ -2018,6 +2021,8 @@ String netStatusJson() {
     cJSON_AddNumberToObject(caps, "halow_bases", HLR_BASES);   // halow.bases entries (BASE selector)
     cJSON_AddBoolToObject(caps, "halow_scan_async", true);     // GET /api/scan/halow?async=1
     cJSON_AddNumberToObject(caps, "mesh_gw_max", configMeshGwMax());   // several gateways on one mesh (0 on Morse)
+    cJSON_AddBoolToObject(caps, "lora", loraBoardHas());               // optional LoRa module (lora.cpp)
+  cJSON_AddStringToObject(caps, "lora_chip", loraChip());            // LR2021 (RC32) / SX1262 (XIAO)
   }
 
   addUplinkStatus(root);
@@ -2212,6 +2217,8 @@ String netStatusJson() {
     if (ri >= 0) cJSON_AddNumberToObject(wd, "reboot_in_s", ri);
     else cJSON_AddNullToObject(wd, "reboot_in_s");
   }
+
+  loraStatusJson(root);   // optional LoRa module
 
   // USB network adapter
   {

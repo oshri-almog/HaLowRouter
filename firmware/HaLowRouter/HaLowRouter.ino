@@ -3,7 +3,8 @@
  * MM6108 Wi-Fi HaLow) + W5500 Ethernet hat.
  *
  * Interfaces:   W5500/W5100 Ethernet (SPI3), 2.4 GHz Wi-Fi, Wi-Fi HaLow (SPI2),
- *               optional USB network adapter (CDC-NCM on the USB-C port)
+ *               optional USB network adapter (CDC-NCM on the USB-C port),
+ *               optional LoRa module (LR2021 on SPI3 beside Ethernet, RC32 only)
  * Roles:        any one interface can be the WAN (DHCP/static client);
  *               the others are routed LANs with their own subnet + DHCP server
  * Router:       NAPT, port forwarding, DNS proxy with local names, NTP, mDNS,
@@ -35,6 +36,7 @@
 #include "meshgw.h"
 #include "usbnet.h"
 #include "imgtag.h"
+#include "lora.h"
 
 static const int RESET_BUTTON_PIN = 0;   // BOOT button
 static const uint32_t RESET_HOLD_MS = 6000;
@@ -80,7 +82,7 @@ static void timeAndMdnsLoop() {
 // Serial console (115200): recovery and provisioning without the web UI. It is the
 // USB-Serial/JTAG port, or the new USB serial port while USB networking is on.
 //   help | status | clients | config | config set {json} | config check {json} | log | log clear | uplink ... |
-//   halow base ... | mesh ... | ping <host> [n] | halowtest selcrash [sw] | reboot | dfu | factory
+//   halow base ... | mesh ... | ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | halowtest selcrash [sw] | reboot | dfu | factory
 static void serialConsole() {
   static String line;
   Stream &con = consoleStream();
@@ -98,7 +100,7 @@ static void serialConsole() {
     if (cmd == "help") {
       con.println("commands: status | clients | config | config set {json} | config check {json} | log | log clear | "
                   "uplink | halow base [switch|fault|clear|scan] | mesh [use|set|fault|leases|inject|poke|renew] ... | "
-                  "ping <host> [n] | halowtest selcrash [sw] | reboot | dfu | factory");
+                  "ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | halowtest selcrash [sw] | reboot | dfu | factory");
       if (usbnetActive())
         con.println("USB networking is on. To flash: `dfu` (or open this port at 1200 baud, or upload with "
                     "UploadMode=cdc) reboots once with USB networking paused; then flash on the USB-Serial/JTAG port.");
@@ -176,6 +178,8 @@ static void serialConsole() {
       else if (c < 1 || c > 10 || String(c) != (n.isEmpty() ? String("4") : n)) con.println("ERR n must be 1-10");
       else if (pingRun(host.c_str(), (int)c, json, err)) con.println("OK " + json);
       else con.println("ERR " + err);
+    } else if (cmd == "lora" || cmd.startsWith("lora ")) {   // optional LoRa module: status, ping, link commands, MeshCore
+      con.println(loraConsole(cmd.substring(4)));
     } else if (cmd == "halow base" || cmd.startsWith("halow base ")) {   // the BASE selector (all builds)
       con.println(baseSelCommand(cmd.c_str() + 10));
     } else if (cmd == "halowtest selcrash" || cmd == "halowtest selcrash sw") {   // tests the selector's crash guard
@@ -229,6 +233,7 @@ void setup() {
   dnsProxyBegin();
   portFwdBegin();
   clientsBegin();
+  loraBegin();   // after netBegin(): the Ethernet driver has set up the shared SPI3 bus
   webBegin();
 }
 
@@ -238,6 +243,7 @@ void loop() {
   clientsLoop();
   dhcpKeepLoop();
   webLoop();
+  loraLoop();
   timeAndMdnsLoop();
   checkResetButton();
   serialConsole();

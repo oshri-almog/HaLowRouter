@@ -124,6 +124,44 @@ struct UsbCfg {
   LanCfg lan;
 };
 
+// Optional LoRa module (lora.cpp, Waveshare Core2021-HF-M / Semtech LR2021). Off by default.
+// One radio, one job at a time (lora.mode):
+//   ping      LoRa, HaLowRouter's own packets: detection and a range test between two units
+//   link      FLRC backup link: authenticated beacons and remote commands between HaLowRouters
+//   meshcore  a MeshCore repeater (lora_mesh.cpp), optionally bridged to other units over the network
+enum LoraMode : uint8_t { LORA_PING = 0, LORA_LINK, LORA_MESHCORE };
+// lora.link.modem: auto = FLRC on a chip that has it (LR2021), else LoRa. Every unit of one link must end up on the same one.
+enum LoraLinkModem : uint8_t { LINK_MODEM_AUTO = 0, LINK_MODEM_FLRC, LINK_MODEM_LORA };
+struct LoraCfg {
+  bool enabled;
+  LoraMode mode;
+  uint32_t freqKhz;     // ping / link: 0 = auto (from the HaLow region, away from the HaLow channel)
+  int8_t txDbm;         // -9..22, capped by the region
+  uint8_t sf;           // ping: 5-12
+  uint16_t bwKhz;       // ping: 125 / 250 / 500
+  uint8_t cr;           // ping: 5-8 (4/5 .. 4/8)
+  uint8_t syncWord;     // ping: 0x12 private (default), 0x34 is LoRaWAN public
+  uint8_t spiMhz;       // 1-16
+  uint8_t irqDio;       // LR2021 DIO used as IRQ: 7, 8 or 11 (module default 11); SX1262: always DIO1
+  int8_t pinNss, pinRst, pinBusy, pinIrq, pinSck, pinMosi, pinMiso;   // RC32: SCK/MOSI/MISO = Ethernet's while Ethernet is on
+                                                                      // XIAO: = the HaLow module's SPI bus (7/9/8)
+  int8_t pinRxen;       // RF switch RX enable (SX1262 modules such as the Wio-SX1262), -1 = none
+  // link
+  uint8_t linkModem;    // LoraLinkModem: FLRC (LR2021 only) or LoRa (lora.sf / bw_khz / cr)
+  uint16_t flrcKbps;    // 260, 325, 520, 650, 1040, 1300, 2080, 2600
+  char linkKey[33];     // shared secret; empty = derived from the HaLow SSID and password
+  uint16_t beaconS;     // beacon interval, 5-600 s
+  bool linkCmds;        // carry out authenticated commands from other units (reboot, HaLow reconnect)
+  // meshcore (0 = the region's MeshCore preset for that field)
+  uint32_t mcFreqKhz;
+  uint32_t mcBwHz;      // 62500, 125000, 250000, 500000
+  uint8_t mcSf;         // 5-12
+  uint8_t mcCr;         // 5-8
+  bool mcBridge;        // also carry MeshCore packets to / from other HaLowRouters over the network (UDP)
+  uint8_t mcAdvertH;    // flood advert interval in hours, 0 = only at boot
+  char mcName[24];      // advertised name, empty = hostname
+};
+
 struct SysCfg {
   char hostname[32];
   char adminUser[32];
@@ -146,6 +184,7 @@ struct RouterConfig {
   WifiCfg wifi;
   HalowCfg halow;
   UsbCfg usb;
+  LoraCfg lora;
   PortForward pf[MAX_PORT_FORWARDS];
   uint8_t pfCount;
 };
@@ -210,6 +249,7 @@ const char *wifiModeName(WifiMode m);
 const char *ethModeName(EthMode m);
 const char *ethChipName(EthChip c);
 const char *usbModeName(UsbMode m);
+const char *loraModeName(LoraMode m);
 
 // What this firmware / board supports (board.h): validation, defaults and the
 // "caps" object in /api/status all use these.

@@ -82,9 +82,10 @@ FW = "1.3.0"
 CAPS = {
     "rc32": {"halow_modes": ["off", "ap", "sta", "mesh_gw", "mesh_point"], "regions": None, "wifi": True,
              "eth": True, "halow_scan": True, "max_uplinks": 3, "halow_bases": 4, "halow_scan_async": True,
-             "mesh_gw_max": 4},
+             "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021"},
     "xiao": {"halow_modes": ["off", "sta"], "regions": ["US", "CA", "AU"], "wifi": False, "eth": False,
-             "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True, "mesh_gw_max": 0},
+             "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True, "mesh_gw_max": 0,
+             "lora": True, "lora_chip": "SX1262"},
 }
 
 
@@ -148,6 +149,12 @@ CFG = {
               "mesh_gw_id": 0, "mesh_prio": 5, "mesh_select": "auto", "mesh_failback_s": 60},
     # USB network adapter (CDC-NCM); set mode to "lan" to see the connected-host sample
     "usb": {"mode": "off", "offer_gateway": True, "lan": lan(usb_default_third(SAMPLE_MAC["rc32"]))},
+    # optional LoRa module (RC32: LR2021, XIAO: SX1262): set enabled to see the detected-module sample of the chosen mode
+    "lora": {"enabled": False, "mode": "ping", "freq_khz": 0, "tx_dbm": 14, "sf": 9, "bw_khz": 125, "cr": 5, "sync_word": 18,
+             "spi_mhz": 8, "irq_dio": 11,
+             "pins": {"nss": 5, "rst": 6, "busy": 16, "irq": 17, "sck": 41, "mosi": 40, "miso": 38, "rxen": -1},
+             "link": {"modem": "auto", "flrc_kbps": 260, "key": "", "beacon_s": 10, "remote_cmds": True},
+             "meshcore": {"freq_khz": 0, "bw_khz": 0, "sf": 0, "cr": 0, "bridge": True, "advert_h": 12, "name": ""}},
     "port_forwards": [
         {"enabled": True, "name": "remote-web", "proto": "tcp", "ext_port": 8081, "ip": "192.168.150.100", "port": 80},
         {"enabled": True, "name": "camera", "proto": "tcp", "ext_port": 8554, "ip": "192.168.150.100", "port": 554},
@@ -218,7 +225,63 @@ def status():
     uplinks_status(s)
     base_status(s)
     mesh_status(s)
+    lora_status(s)
     return s
+
+
+def lora_status(s):
+    """status.lora as lora.cpp reports it, per lora.mode: a detected module (ping: one packet heard; link: two
+    peers, one with HaLow down; meshcore: two neighbours, one bridge peer), or off / unsupported."""
+    lc = CFG.get("lora", {})
+    sx = BOARD == "xiao"
+    on = bool(lc.get("enabled"))
+    mode = lc.get("mode", "ping")
+    st = {"enabled": on, "mode": mode, "state": "ready" if on else "off", "detected": on, "chip": "SX1262" if sx else "LR2021",
+          "node_id": "61B3F0" if sx else "9DDD60", "region": CFG["halow"]["region"], "tx_dbm": lc.get("tx_dbm", 14), "halow_overlap": False}
+    if mode == "meshcore":
+        mc = lc.get("meshcore", {})
+        st.update({"modem": "lora", "freq_khz": mc.get("freq_khz") or 910525, "bw_khz": mc.get("bw_khz") or 62.5,
+                   "sf": mc.get("sf") or 7, "cr": mc.get("cr") or 5})
+        if not (mc.get("freq_khz") and mc.get("bw_khz") and mc.get("sf") and mc.get("cr")):
+            st["preset"] = "MeshCore USA/Canada"
+        if on:
+            st["meshcore"] = {
+                "name": mc.get("name") or CFG["sys"]["hostname"], "public_key": "5c1f0a9e" + "00" * 28,
+                "rx_packets": 41, "rx_errors": 1, "tx_packets": 17, "tx_errors": 0, "forwarded": 15, "flood_rx": 30,
+                "direct_rx": 11, "flood_tx": 14, "direct_tx": 3, "adverts_sent": 2, "air_time_s": 9,
+                "duty_cycle_pct": 50.0, "free_packets": 16, "stack_free_b": 3120, "next_advert_s": 41000,
+                "bridge": {"enabled": bool(mc.get("bridge", True)), "port": 5357, "tx": 12, "rx": 9, "dup": 3, "drop": 0,
+                           "peers": [{"ip": "192.168.150.1", "age_s": 8, "rx": 9}] if mc.get("bridge", True) else []},
+                "neighbours": [
+                    {"name": "Hilltop RPT", "key": "a1b2c3d4e5f6", "type": "repeater", "hops": 0, "via_bridge": False,
+                     "rssi": -97.0, "snr": 4.25, "age_s": 640, "adverts": 3},
+                    {"name": "Dana's T-Deck", "key": "77e01c9a4410", "type": "companion", "hops": 2, "via_bridge": True,
+                     "age_s": 95, "adverts": 1}]}
+    else:
+        lk = lc.get("link", {})
+        flrc = mode == "link" and (lk.get("modem") == "flrc" or (lk.get("modem", "auto") == "auto" and not sx))
+        st.update({"modem": "flrc" if flrc else "lora", "freq_khz": lc.get("freq_khz") or (902322 if flrc else 902162)})
+        if flrc:
+            st.update({"flrc_kbps": lk.get("flrc_kbps", 260), "bw_khz": 444})
+        else:
+            st.update({"bw_khz": lc.get("bw_khz", 125), "sf": lc.get("sf", 9), "cr": lc.get("cr", 5)})
+        st.update({"rx_packets": 4 if on else 0, "rx_errors": 0, "tx_packets": 3 if on else 0,
+                   "pings_answered": 1 if on else 0, "last_rssi": -48.5 if on else None,
+                   "last_snr": None if flrc or not on else 11.25, "ping": {"sent": 0, "ok": 0}})
+        if on:
+            st.update({"last_rx_age_s": 6 if flrc else 12, "last_from": "halow-router-9a1c"})
+        if mode == "link" and on:
+            st["link"] = {"key": "own" if lk.get("key") else "halow", "remote_cmds": lk.get("remote_cmds", True),
+                          "beacon_s": lk.get("beacon_s", 10), "beacons_tx": 88, "beacons_rx": 170, "auth_fail": 0,
+                          "cmds_rx": 0, "cmds_tx": 1,
+                          "peers": [
+                              {"node_id": "4E9A1C", "name": "halow-router-9a1c", "role": "base", "fw": "1.3.0", "online": True,
+                               "age_s": 6, "rssi": -48.5, "halow_up": True, "wan_up": True, "wan": "ethernet",
+                               "remote_cmds": True, "uptime_s": 86400 * 3 + 7200},
+                              {"node_id": "77C4A1", "name": "barn-remote", "role": "remote", "fw": "1.3.0", "online": True,
+                               "age_s": 3, "rssi": -91.0, "halow_up": False, "wan_up": False, "wan": "none",
+                               "remote_cmds": True, "uptime_s": 5400}]}
+    s["lora"] = st
 
 
 def xiao_config():
@@ -229,6 +292,7 @@ def xiao_config():
     CFG["halow"].update({"mode": "sta", "region": "US"})
     CFG["usb"].update({"mode": "lan", "lan": lan(usb_default_third(SAMPLE_MAC["xiao"]))})   # its own subnet
     CFG["port_forwards"] = []
+    CFG["lora"]["pins"] = {"nss": 41, "rst": 42, "busy": 40, "irq": 39, "sck": 7, "mosi": 9, "miso": 8, "rxen": 38}
 
 
 def halow_sta_status(s, bcf=None):
@@ -1529,6 +1593,14 @@ class H(http.server.BaseHTTPRequestHandler):
             self._json(status())
         elif u.path == "/api/clients":
             self._json(clients())
+        elif u.path == "/api/lora/ping":   # one peer answers every ping (lora.cpp's reply format)
+            if not CFG.get("lora", {}).get("enabled"):
+                self._json({"error": "LoRa is disabled (lora.enabled)"}, 400)
+            else:
+                n = int(q.get("count", ["1"])[0])
+                self._json({"replies": [{"seq": i + 1, "from": "halow-router-9a1c", "rtt_ms": 402 + 7 * i, "rssi": -48.5,
+                                         "snr": 11.25, "peer_rssi": -47, "peer_snr": 11.5} for i in range(n)],
+                            "sent": n, "received": n, "avg_rtt_ms": 409})
         elif u.path == "/api/config":
             self._json(CFG)
         elif u.path == "/api/channels":
@@ -1562,6 +1634,21 @@ class H(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
+        if u.path in ("/api/lora/cmd", "/api/lora/advert"):   # lora.cpp's link command / MeshCore advert
+            lc = CFG.get("lora", {})
+            want = "link" if u.path == "/api/lora/cmd" else "meshcore"
+            if not lc.get("enabled") or lc.get("mode", "ping") != want:
+                return self._json({"error": f"needs lora.mode {want}"}, 409)
+            if want == "meshcore":
+                return self._json({"ok": True})
+            f = urllib.parse.parse_qs(body.decode())
+            peer, cmd = f.get("peer", [""])[0], f.get("cmd", [""])[0]
+            reply = {"status": "HaLow down, uplink down, up 5400 s, fw 1.3.0", "reboot": "rebooting",
+                     "halow": "HaLow reconnecting"}.get(cmd)
+            if not reply:
+                return self._json({"error": "command must be status, reboot or halow"}, 409)
+            return self._json({"peer": "barn-remote" if peer == "77C4A1" else "halow-router-9a1c", "node_id": peer,
+                               "command": cmd, "ok": True, "reply": reply, "rtt_ms": 38, "rssi": -91.0})
         if u.path == "/api/config":
             was = copy.deepcopy(CFG)
             try:

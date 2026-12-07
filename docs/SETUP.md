@@ -87,6 +87,76 @@ W5500 onto those. The firmware rejects such pin choices. After boot, the **Syste
 `eth: W5500 probe VERSIONR=0x04 (ok)` when the module answers. `0x00` or `0xFF` means no SPI response:
 check power, solder joints and the pin map.
 
+### LoRa module (optional)
+
+The RC32 can also carry a **Waveshare Core2021-HF-M** (Semtech LR2021, 850-930 MHz, up to 22 dBm,
+3.3 V logic and supply). It does one job at a time: a LoRa range test between two units (`ping`), an
+FLRC **backup link** that shows and manages the other units even when HaLow is down (`link`), or a
+**MeshCore repeater**, optionally bridged to other units' MeshCore radios over HaLow (`meshcore`).
+How each works is in [LORA.md](LORA.md). Only the RC32 build supports it: the XIAO has no free pins.
+
+The module has 16 castellated pads at 2.54 mm pitch. Its antennas connect to two IPEX (MHF4) sockets:
+use **ANT2, the sub-GHz one**. ANT1 is for 2.4 GHz and is not used. It shares the SPI3 bus (SCK, MOSI,
+MISO) with the Ethernet chip and has its own chip select. Its control lines go to GPIOs that are free
+on the RC32 header and on the W5500 hat. Pin numbers below are from Waveshare's Core2021-HF schematic.
+
+| Core2021 pad | Signal | RC32 | ESP32-S3 |
+|---|---|---|---|
+| 8 | 3V3 | pin 19 (3V3) | |
+| 2, 7, 15 | GND | pin 20 (GND) | |
+| 13 | SCK | pin 14 | **GPIO 41** (shared with the W5500 SCLK) |
+| 12 | MOSI | pin 15 | **GPIO 40** (shared with the W5500 MOSI) |
+| 11 | MISO | pin 17 | **GPIO 38** (shared with the W5500 MISO) |
+| 14 | NSS | pin 9 | **GPIO 5** |
+| 10 | RESET | pin 8 | **GPIO 6** |
+| 9 | BUSY | pin 7 | **GPIO 16** |
+| 3 | DIO11 (IRQ) | pin 6 | **GPIO 17** |
+| 4, 5 | DIO8, DIO7 | leave unconnected (either can be the IRQ instead: set **IRQ DIO**) | |
+| 1, 6, 16 | 2.4G_ANT, NC, LoRa_ANT | leave unconnected (antennas use the IPEX sockets) | |
+
+- With the W5500 hat fitted, solder the wires to the hat's J1 pads, which carry every RC32 pin. The hat
+  uses GPIO 38-42 and 4. GPIO 5, 6, 16 and 17 are free.
+- **Not with a W5100 module.** It never releases MISO, so nothing else can share the bus. The firmware
+  refuses LoRa when Ethernet is set to W5100, and doesn't start it when auto-detect finds a W5100. If
+  Ethernet is off, LoRa can use other free GPIOs for SCK/MOSI/MISO (**LoRa → Hardware**).
+- Power: at 22 dBm the module draws on the order of 100+ mA from 3.3 V, on top of HaLow and the W5500.
+  If the RC32's 3V3 rail sags (resets during transmit), feed the module from the hat's LDO option, or
+  keep the power at the default 14 dBm.
+- **Antennas:** never transmit without an antenna on ANT2. LoRa and HaLow share 902-928 MHz in the US,
+  CA, AU and NZ regions, so keep the two antennas at least 30-50 cm apart if you can (see
+  [LORA.md](LORA.md#coexistence-with-halow)).
+
+To turn it on, open the **LoRa** page, tick **LoRa radio**, and then **Save & Apply**. Or use the serial
+console: `config set {"lora":{"enabled":true}}`. About 3 s after boot the **System Log** shows
+`lora: LR2021 ready, 902.162 MHz SF9 ...` (or `no LR2021 answered ...` if the wiring is wrong). The
+frequency comes from the HaLow **Region**. In the 902-928 MHz regions it uses the band edge farther
+from the HaLow channel. Every unit must use the same frequency, spreading factor, bandwidth and coding
+rate. To test the link between two units, type `lora ping` on one unit's console. It sends 3 pings,
+and each reply shows the round-trip time and the RSSI/SNR at both ends:
+
+```
+lora ping 3          (example output)
+OK {"replies":[{"seq":1,"from":"halowrouter-dd60","rtt_ms":412,"rssi":-41,"snr":12.5,"peer_rssi":-40,"peer_snr":12.25},...],"sent":3,"received":3,"avg_rtt_ms":415}
+```
+
+Other jobs (**LoRa → Job**, or `config set {"lora":{"enabled":true,"mode":"link"}}`):
+
+- **Backup link** (`link`): give every unit the same job; with the default empty **Link key** the units
+  of one HaLow network trust each other (the key comes from the HaLow SSID and password). The LoRa
+  page then lists the other units with their HaLow and uplink state, and offers **status**, **reconnect
+  HaLow** and **reboot** buttons; the console has `lora cmd <name or node id> status|reboot|halow`.
+- **MeshCore repeater** (`meshcore`): uses the region's MeshCore preset (US/CA 910.525 MHz, 62.5 kHz,
+  SF7) unless you set the radio values. It shows up in the MeshCore apps under the host name, lists the
+  nodes it hears, and with **Bridge over the network** on (the default) it carries MeshCore packets to
+  the other units in `meshcore` mode over UDP 5357.
+
+**XIAO ESP32S3 with a Seeed Wio-SX1262 for XIAO** on its B2B connector: no wiring, the defaults of
+**LoRa → Hardware** match the board (NSS 41, RESET 42, BUSY 40, DIO1 39, RXEN 38, SPI 7/9/8). It shares
+the SPI bus with the Seeed HaLow module, and a running HaLow module holds the bus's MISO line, so **LoRa
+works only with HaLow off** on that combination (the status says so otherwise; details in
+[LORA.md](LORA.md#xiao-sx1262)). The SX1262 has no FLRC: for a backup link with RC32 units, set
+**Link modem** to **LoRa** on the RC32s.
+
 ## 3. Flash the firmware
 
 ### Option A: web flasher (easiest)
@@ -416,6 +486,20 @@ the original USB-Serial/JTAG port comes back, and you flash on that port as usua
 `UploadMode=cdc` waits for it automatically). The next reset, such as the one after flashing, turns USB
 networking back on. Web OTA keeps working as usual. To turn USB networking off again, set Mode back to *Disabled*, or send
 `config set {"usb":{"mode":"off"}}` on the new serial port.
+
+### LoRa
+
+Shown on every board (RC32: LR2021, XIAO: SX1262). The **LoRa radio** switch and the **Job** (applied at boot), TX power, and the
+settings of that job: frequency (0 = automatic from the HaLow region), spreading factor, bandwidth and
+coding rate for the range test (and for a backup link on LoRa); link modem (RC32), FLRC bit rate, link key, beacon interval and **Accept commands** for the
+backup link; frequency, bandwidth, SF and CR (0 = the region's MeshCore preset), node name, advert
+interval and **Bridge over the network** for MeshCore. The **Status** card shows whether the chip was
+detected, the frequency and modulation, packet counts and the last packet; **Ping other units** does
+the same as `lora ping`. In link mode a table lists the other units (role, HaLow, uplink, signal, last
+beacon, uptime) with **status**, **reconnect HaLow** and **reboot** buttons. In MeshCore mode a table
+lists the MeshCore nodes heard, and **Send advert now** floods this repeater's advert. **Hardware
+(advanced)** has the pins, the RF switch RXEN pin, the IRQ DIO (RC32), the SPI clock and (range test) the sync word. See [LoRa
+module](#lora-module-optional) and [LORA.md](LORA.md).
 
 ### WAN / Uplinks
 

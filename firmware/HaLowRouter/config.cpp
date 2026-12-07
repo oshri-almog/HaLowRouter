@@ -6,6 +6,7 @@
 #include "dhcpkeep.h"
 #include <esp_mac.h>
 #include "cJSON.h"
+#include "lora.h"
 #include "mmwlan.h"
 #include "mmregdb.h"
 #include <math.h>
@@ -54,6 +55,7 @@ const char *ethChipName(EthChip c) {
 }
 
 const char *usbModeName(UsbMode m) { return m == USB_LAN ? "lan" : "off"; }
+const char *loraModeName(LoraMode m) { return m == LORA_LINK ? "link" : m == LORA_MESHCORE ? "meshcore" : "ping"; }
 
 // ---- board / HaLow backend capabilities (validation, defaults and /api/status caps) ----
 
@@ -128,6 +130,13 @@ static bool ethModeFrom(const char *s, EthMode &out) {
 static bool usbModeFrom(const char *s, UsbMode &out) {
   if (!strcasecmp(s, "off")) out = USB_OFF;
   else if (!strcasecmp(s, "lan")) out = USB_LAN;
+  else return false;
+  return true;
+}
+static bool loraModeFrom(const char *s, LoraMode &out) {
+  if (!strcasecmp(s, "ping")) out = LORA_PING;
+  else if (!strcasecmp(s, "link")) out = LORA_LINK;
+  else if (!strcasecmp(s, "meshcore")) out = LORA_MESHCORE;
   else return false;
   return true;
 }
@@ -420,6 +429,38 @@ void configDefaults(RouterConfig &c) {
   c.usb.offerGateway = true;
   lanDefaults(c.usb.lan, configUsbDefaultThird());
 
+  // LoRa (Core2021-HF-M on the SPI3 bus beside the W5500 hat): off. Pins: see docs/SETUP.md
+  c.lora.enabled = false;
+  c.lora.mode = LORA_PING;
+  c.lora.freqKhz = 0;
+  c.lora.txDbm = 14;
+  c.lora.sf = 9;
+  c.lora.bwKhz = 125;
+  c.lora.cr = 5;
+  c.lora.syncWord = 0x12;
+  c.lora.spiMhz = 8;
+  c.lora.irqDio = 11;
+  c.lora.pinNss = 5;
+  c.lora.pinRst = 6;
+  c.lora.pinBusy = 16;
+  c.lora.pinIrq = 17;
+  c.lora.pinSck = 41;
+  c.lora.pinMosi = 40;
+  c.lora.pinMiso = 38;
+  c.lora.pinRxen = -1;
+  c.lora.linkModem = LINK_MODEM_AUTO;
+  c.lora.flrcKbps = 260;
+  c.lora.linkKey[0] = 0;
+  c.lora.beaconS = 10;
+  c.lora.linkCmds = true;
+  c.lora.mcFreqKhz = 0;
+  c.lora.mcBwHz = 0;
+  c.lora.mcSf = 0;
+  c.lora.mcCr = 0;
+  c.lora.mcBridge = true;
+  c.lora.mcAdvertH = 12;
+  c.lora.mcName[0] = 0;
+
   c.pfCount = 0;
 
 #if HLR_HALOW_MORSE
@@ -435,6 +476,16 @@ void configDefaults(RouterConfig &c) {
   c.eth.mode = ETH_OFF;
   c.eth.pinCs = c.eth.pinSck = c.eth.pinMosi = c.eth.pinMiso = c.eth.pinRst = c.eth.pinInt = -1;
   c.wifi.mode = WIFI_OFF_M;
+  // Seeed Wio-SX1262 for XIAO on the B2B connector; its SPI is the HaLow module's bus (D8/D9/D10)
+  c.lora.pinNss = 41;
+  c.lora.pinRst = 42;
+  c.lora.pinBusy = 40;
+  c.lora.pinIrq = 39;   // DIO1
+  c.lora.pinSck = 7;
+  c.lora.pinMosi = 9;
+  c.lora.pinMiso = 8;
+  c.lora.pinRxen = 38;
+  c.lora.spiMhz = 8;
   c.halow.mode = HALOW_STA;   // client of a HaLowRouter base with its default SSID / password
 #if HLR_XIAO_STAGING
   // first flash only: keep USB-Serial/JTAG (console + esptool) until HaLow is proven;
@@ -577,6 +628,41 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddStringToObject(usb, "mode", usbModeName(c.usb.mode));
   cJSON_AddBoolToObject(usb, "offer_gateway", c.usb.offerGateway);
   cJSON_AddItemToObject(usb, "lan", lanToJson(c.usb.lan));
+
+  cJSON *lo = cJSON_AddObjectToObject(root, "lora");
+  cJSON_AddBoolToObject(lo, "enabled", c.lora.enabled);
+  cJSON_AddStringToObject(lo, "mode", loraModeName(c.lora.mode));
+  cJSON_AddNumberToObject(lo, "freq_khz", c.lora.freqKhz);
+  cJSON_AddNumberToObject(lo, "tx_dbm", c.lora.txDbm);
+  cJSON_AddNumberToObject(lo, "sf", c.lora.sf);
+  cJSON_AddNumberToObject(lo, "bw_khz", c.lora.bwKhz);
+  cJSON_AddNumberToObject(lo, "cr", c.lora.cr);
+  cJSON_AddNumberToObject(lo, "sync_word", c.lora.syncWord);
+  cJSON_AddNumberToObject(lo, "spi_mhz", c.lora.spiMhz);
+  cJSON_AddNumberToObject(lo, "irq_dio", c.lora.irqDio);
+  cJSON *lp = cJSON_AddObjectToObject(lo, "pins");
+  cJSON_AddNumberToObject(lp, "nss", c.lora.pinNss);
+  cJSON_AddNumberToObject(lp, "rst", c.lora.pinRst);
+  cJSON_AddNumberToObject(lp, "busy", c.lora.pinBusy);
+  cJSON_AddNumberToObject(lp, "irq", c.lora.pinIrq);
+  cJSON_AddNumberToObject(lp, "sck", c.lora.pinSck);
+  cJSON_AddNumberToObject(lp, "mosi", c.lora.pinMosi);
+  cJSON_AddNumberToObject(lp, "miso", c.lora.pinMiso);
+  cJSON_AddNumberToObject(lp, "rxen", c.lora.pinRxen);
+  cJSON *ll = cJSON_AddObjectToObject(lo, "link");
+  cJSON_AddStringToObject(ll, "modem", c.lora.linkModem == LINK_MODEM_FLRC ? "flrc" : c.lora.linkModem == LINK_MODEM_LORA ? "lora" : "auto");
+  cJSON_AddNumberToObject(ll, "flrc_kbps", c.lora.flrcKbps);
+  cJSON_AddStringToObject(ll, "key", c.lora.linkKey);
+  cJSON_AddNumberToObject(ll, "beacon_s", c.lora.beaconS);
+  cJSON_AddBoolToObject(ll, "remote_cmds", c.lora.linkCmds);
+  cJSON *lm = cJSON_AddObjectToObject(lo, "meshcore");
+  cJSON_AddNumberToObject(lm, "freq_khz", c.lora.mcFreqKhz);
+  cJSON_AddNumberToObject(lm, "bw_khz", c.lora.mcBwHz / 1000.0);
+  cJSON_AddNumberToObject(lm, "sf", c.lora.mcSf);
+  cJSON_AddNumberToObject(lm, "cr", c.lora.mcCr);
+  cJSON_AddBoolToObject(lm, "bridge", c.lora.mcBridge);
+  cJSON_AddNumberToObject(lm, "advert_h", c.lora.mcAdvertH);
+  cJSON_AddStringToObject(lm, "name", c.lora.mcName);
 
   cJSON *pf = cJSON_AddArrayToObject(root, "port_forwards");
   for (int i = 0; i < c.pfCount; i++) {
@@ -951,6 +1037,7 @@ static bool validate(const RouterConfig &c, String &err) {
         if (pins[i] >= 0 && pins[i] == pins[j]) { err = String("Ethernet ") + pn[i] + " and " + pn[j] + " use the same GPIO"; return false; }
     }
   }
+  if (!loraValidate(c, err)) return false;
   for (int i = 0; i < c.pfCount; i++) {
     const PortForward &p = c.pf[i];
     if (!p.extPort || !p.dstPort) { err = "port forward: ports must be 1-65535"; return false; }
@@ -1211,6 +1298,54 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     if (ok) getBool(o, "offer_gateway", c->usb.offerGateway);
     ok = ok && lanFromJson(cJSON_GetObjectItem(o, "lan"), c->usb.lan, err);
   }
+  if (ok && (o = cJSON_GetObjectItem(root, "lora"))) {
+    if (!cJSON_IsObject(o)) { err = "lora must be an object"; ok = false; }
+    if (ok) getBool(o, "enabled", c->lora.enabled);
+    if (ok && cJSON_GetObjectItem(o, "mode") && !jstr(o, "mode")) { err = "lora.mode must be a string"; ok = false; }
+    if (ok && (s = jstr(o, "mode")) && !loraModeFrom(s, c->lora.mode)) { err = String("lora.mode: unknown value '") + s + "' (ping, link or meshcore)"; ok = false; }
+    ok = ok && getNum(o, "freq_khz", c->lora.freqKhz, 0, 960000, err) && getNum(o, "tx_dbm", c->lora.txDbm, -9, 22, err) &&
+         getNum(o, "sf", c->lora.sf, 5, 12, err) && getNum(o, "bw_khz", c->lora.bwKhz, 125, 500, err) &&
+         getNum(o, "cr", c->lora.cr, 5, 8, err) && getNum(o, "sync_word", c->lora.syncWord, 0, 255, err) &&
+         getNum(o, "spi_mhz", c->lora.spiMhz, 1, 16, err) && getNum(o, "irq_dio", c->lora.irqDio, 5, 11, err);
+    if (ok && c->lora.freqKhz && c->lora.freqKhz < 150000) { err = "lora.freq_khz must be 0 (auto) or a frequency in kHz"; ok = false; }
+    cJSON *p = cJSON_GetObjectItem(o, "pins");
+    if (ok && cJSON_IsObject(p)) {
+      ok = getNum(p, "nss", c->lora.pinNss, -1, 48, err) && getNum(p, "rst", c->lora.pinRst, -1, 48, err) &&
+           getNum(p, "busy", c->lora.pinBusy, -1, 48, err) && getNum(p, "irq", c->lora.pinIrq, -1, 48, err) &&
+           getNum(p, "sck", c->lora.pinSck, -1, 48, err) && getNum(p, "mosi", c->lora.pinMosi, -1, 48, err) &&
+           getNum(p, "miso", c->lora.pinMiso, -1, 48, err) && getNum(p, "rxen", c->lora.pinRxen, -1, 48, err);
+    }
+    cJSON *l = cJSON_GetObjectItem(o, "link");
+    if (ok && l && !cJSON_IsObject(l)) { err = "lora.link must be an object"; ok = false; }
+    if (ok && l) {
+      ok = getNum(l, "flrc_kbps", c->lora.flrcKbps, 260, 2600, err) && getNum(l, "beacon_s", c->lora.beaconS, 5, 600, err);
+      getStr(l, "key", c->lora.linkKey, sizeof(c->lora.linkKey));
+      if (ok && cJSON_GetObjectItem(l, "modem")) {
+        const char *mv = jstr(l, "modem");
+        if (mv && !strcmp(mv, "auto")) c->lora.linkModem = LINK_MODEM_AUTO;
+        else if (mv && !strcmp(mv, "flrc")) c->lora.linkModem = LINK_MODEM_FLRC;
+        else if (mv && !strcmp(mv, "lora")) c->lora.linkModem = LINK_MODEM_LORA;
+        else { err = "lora.link.modem must be auto, flrc or lora"; ok = false; }
+      }
+      getBool(l, "remote_cmds", c->lora.linkCmds);
+    }
+    cJSON *m = cJSON_GetObjectItem(o, "meshcore");
+    if (ok && m && !cJSON_IsObject(m)) { err = "lora.meshcore must be an object"; ok = false; }
+    if (ok && m) {
+      ok = getNum(m, "freq_khz", c->lora.mcFreqKhz, 0, 960000, err) && getNum(m, "sf", c->lora.mcSf, 0, 12, err) &&
+           getNum(m, "cr", c->lora.mcCr, 0, 8, err) && getNum(m, "advert_h", c->lora.mcAdvertH, 0, 168, err);
+      cJSON *bw = cJSON_GetObjectItemCaseSensitive(m, "bw_khz");
+      if (ok && bw) {
+        double v = cJSON_IsNumber(bw) ? bw->valuedouble : -1;
+        if (v != 0 && v != 62.5 && v != 125 && v != 250 && v != 500) { err = "lora.meshcore.bw_khz must be 0 (preset), 62.5, 125, 250 or 500"; ok = false; }
+        else c->lora.mcBwHz = (uint32_t)(v * 1000);
+      }
+      if (ok && c->lora.mcFreqKhz && c->lora.mcFreqKhz < 150000) { err = "lora.meshcore.freq_khz must be 0 (preset) or a frequency in kHz"; ok = false; }
+      if (ok && ((c->lora.mcSf && c->lora.mcSf < 5) || (c->lora.mcCr && c->lora.mcCr < 5))) { err = "lora.meshcore: sf must be 0 (preset) or 5-12, cr 0 (preset) or 5-8"; ok = false; }
+      getBool(m, "bridge", c->lora.mcBridge);
+      getStr(m, "name", c->lora.mcName, sizeof(c->lora.mcName));
+    }
+  }
   if (ok && (o = cJSON_GetObjectItem(root, "port_forwards")) && cJSON_IsArray(o)) {
     int n = cJSON_GetArraySize(o);
     if (n > MAX_PORT_FORWARDS) { err = "too many port forwards (max " + String(MAX_PORT_FORWARDS) + ")"; ok = false; }
@@ -1398,7 +1533,8 @@ static void addFix(String &fixed, const char *what) {
 //      on one-uplink firmware; turn the DNS proxy on when there are several uplinks or
 //      BASEs; raise a WAN watchdog that is too short for a move between BASEs; give a numbered
 //      mesh gateway its address, pool and the DNS proxy and disable a UDP 5357 forward on it;
-//      turn gateway selection off on a mesh point that cannot follow,
+//      turn gateway selection off on a mesh point that cannot follow; turn LoRa off when its
+//      settings no longer validate,
 //   1) drop the port-forward rules,
 //   2) turn off Ethernet (pins / LAN settings),
 //   3) reset each LAN segment's addressing to its default (a numbered mesh gateway's HaLow LAN
@@ -1491,6 +1627,15 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
             addFix(fixed, fwd ? "gateway selection turned off on this mesh point (UDP 5357 is port-forwarded)"
                               : "gateway selection turned off on this mesh point (it needs the DNS proxy)");
           }
+        }
+      }
+      // LoRa: a stored setting that does not validate (another HaLow region, Ethernet pins moved,
+      // a board without LoRa) turns LoRa off instead of costing other settings in steps 1-4
+      {
+        String el;
+        if (t->lora.enabled && !loraValidate(*t, el)) {
+          jsonSet(jsonSection(root, "lora"), "enabled", cJSON_CreateFalse());
+          addFix(fixed, ("LoRa turned off (" + el + ")").c_str());
         }
       }
       delete t;
