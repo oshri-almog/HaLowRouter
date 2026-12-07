@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: configuration model.
  *
- * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.3.0) to browser JavaScript, so the
+ * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.4.0) to browser JavaScript, so the
  * static demo accepts and rejects settings exactly like a real unit: factory defaults
  * (configDefaults), GET /api/config (configToJson), POST /api/config (configParse + validate, with
  * the same error messages) and the boot-time repair that sets sys.config_warning (configLoad /
@@ -354,7 +354,7 @@
     var c = {
       sys: { hostname: ('halow-router-' + suffix).toLowerCase(), admin_user: 'admin', admin_pass: 'admin',
              ntp: 'pool.ntp.org', tz: 'UTC0', remote_admin: false, dns_proxy: true, dns1: '0.0.0.0', dns2: '0.0.0.0',
-             wan_watchdog_min: 0, mdns: true, share_clients: true },
+             wan_watchdog_min: 0, mdns: true, share_clients: true, auto_update: false, update_hour: 4 },
       wan: wanDefaults(),
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20 },
@@ -466,7 +466,8 @@
     return {
       sys: { hostname: s.hostname, admin_user: s.admin_user, admin_pass: includeSecrets ? s.admin_pass : '', ntp: s.ntp,
              tz: s.tz, remote_admin: !!s.remote_admin, dns_proxy: !!s.dns_proxy, dns1: ipNorm(s.dns1), dns2: ipNorm(s.dns2),
-             wan_watchdog_min: s.wan_watchdog_min, mdns: !!s.mdns, share_clients: !!s.share_clients },
+             wan_watchdog_min: s.wan_watchdog_min, mdns: !!s.mdns, share_clients: !!s.share_clients,
+             auto_update: !!s.auto_update, update_hour: s.update_hour },
       wan: wanToJson(c),
       eth: { mode: e.mode, chip: e.chip, lan: lanToJson(e.lan),
              pins: { cs: e.pins.cs, sck: e.pins.sck, mosi: e.pins.mosi, miso: e.pins.miso, rst: e.pins.rst, 'int': e.pins['int'] },
@@ -856,8 +857,10 @@
       getBool(o, 'dns_proxy', c.sys, 'dns_proxy');
       getBool(o, 'mdns', c.sys, 'mdns');
       getBool(o, 'share_clients', c.sys, 'share_clients');
+      getBool(o, 'auto_update', c.sys, 'auto_update');
       ok = getIp(o, 'dns1', c.sys, 'dns1') && getIp(o, 'dns2', c.sys, 'dns2') &&
-           getNum(o, 'wan_watchdog_min', c.sys, 'wan_watchdog_min', 0, 1440);
+           getNum(o, 'wan_watchdog_min', c.sys, 'wan_watchdog_min', 0, 1440) &&
+           getNum(o, 'update_hour', c.sys, 'update_hour', 0, 23);
     }
     // the uplink part of the "wan" object (uplinksFromJson)
     function uplinksFromJson(o, u) {

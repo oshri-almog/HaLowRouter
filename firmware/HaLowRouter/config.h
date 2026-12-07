@@ -5,7 +5,7 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.3.0"
+#define FW_VERSION "1.4.0"
 
 #define MAX_PORT_FORWARDS 16
 #define HLR_BASES 4                        // BASEs a HaLow client can list (halow.bases)
@@ -174,6 +174,8 @@ struct SysCfg {
   uint16_t wanWatchdogMin; // reboot if WAN has no IP for N minutes (0 = off)
   bool mdns;
   bool shareClients;    // exchange client lists with the other units (UDP 5356)
+  bool autoUpdate;      // install new stable releases from GitHub by itself (fwupdate.cpp)
+  uint8_t updateHour;   // ... at a random minute of this local hour (0-23)
 };
 
 struct RouterConfig {

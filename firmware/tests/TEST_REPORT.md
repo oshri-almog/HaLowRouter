@@ -280,6 +280,25 @@ re-peer fixes touched only the mesh gateway code, which tier A re-ran):
 - The `relay` group (HaLow station relay, *Isolate stations*).
 - The release images themselves were built after these runs from the same source (`build.ps1 -Clean`).
 
+## v1.4.0 runs (2026-12-06)
+
+Online firmware update, on BASE (RC32, Heltec backend) over its Wi-Fi client uplink. To make a published
+release look newer, BASE first got a test image of the same code reporting version 1.1.99 (web upload).
+
+| Step | Result |
+|---|---|
+| Check (`POST /api/fwup/check`) | Found v1.3.0 (`HaLowRouter-v1.3.0.bin`) in 2 s over TLS |
+| Install (`POST /api/fwup/install?version=1.3.0`) | 2,276,464 bytes downloaded in 6 s, board tag and image checks passed, flash write 20 s, restart cause `ota`, back on 1.3.0 |
+| Settings after the install | All 114 keys of the exported config (secrets included) equal to the backup taken before |
+| Automatic update (test image again, `sys.auto_update` on, `sys.update_hour` = the current hour) | Settings applied without a restart; the check ran 2 min after boot, installed v1.3.0 and restarted; settings again unchanged |
+| Every unit flashed with the online-update build (BASE, REMOTE, three XIAOs incl. Elecrow) | Each back on HaLow with its settings (only the two new keys added at their defaults); `update` reports the right board (rc32, xiao, xiaoe) |
+
+- **Not tested on hardware:** the message without internet (mock server only), the rule that skips
+  a version that did not start after an automatic update (the image the unit landed on, 1.3.0, does not
+  have it), an online install on a XIAO (the release before 1.4.0 has no XIAO with the feature).
+- Without hardware: `check_validate_parity.js` 131/131 and migration 8/8, `flasher_test.js` 57/57, the
+  UI against `mock_server.py` (check, progress, restart, the automatic-update switch).
+
 ## Files
 
 - `tests/hil.py`: the hardware test suite (18 groups). `tests/stall.py`: AP-reboot recovery test.

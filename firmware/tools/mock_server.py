@@ -76,7 +76,7 @@ MULTIBASE = False   # --multibase
 BIGNET = False   # --bignet
 MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
-FW = "1.3.0"
+FW = "1.4.0"
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {
@@ -129,7 +129,7 @@ WAN_ADDR = {"dhcp": True, "ip": "192.168.1.2", "mask": "255.255.255.0", "gw": "1
 CFG = {
     "sys": {"hostname": "halow-router-ddc4", "admin_user": "admin", "admin_pass": "", "ntp": "pool.ntp.org",
             "tz": "UTC0", "remote_admin": False, "dns_proxy": True, "dns1": "0.0.0.0", "dns2": "0.0.0.0",
-            "wan_watchdog_min": 0, "mdns": True, "share_clients": True},
+            "wan_watchdog_min": 0, "mdns": True, "share_clients": True, "auto_update": False, "update_hour": 4},
     # the legacy keys mirror the primary uplink's block in "ifs"
     "wan": {**WAN_ADDR, "order": list(UL_ORDER), "ifs": {k: dict(WAN_ADDR) for k in ("eth", "wifi", "halow")},
             "inet_probe": "auto", "probe": ["1.1.1.1", "8.8.8.8"], "probe_s": 5, "fail_n": 3, "ok_n": 3,
@@ -1502,6 +1502,76 @@ def mesh_rules(c):
     return ""
 
 
+# Online update (fwupdate.cpp): a check takes 1.5 s; an install downloads for 8 s, writes for 2 s,
+# then "restarts" into the new version. --fwup newer|current|offline picks what GitHub answers.
+FWUP = {"mode": "newer", "state": "idle", "t": 0.0, "latest": "", "checked": None, "ver": "", "err": "",
+        "auto": "", "total": 2_183_424, "board": "rc32"}
+FWUP_ASSET = {"rc32": "HaLowRouter-v{}.bin", "xiao": "HaLowRouter-xiao-v{}.bin", "xiaoe": "HaLowRouter-xiao-elecrow-v{}.bin"}
+
+
+def ver_tuple(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def fwup_status():
+    global FW, START
+    f, now = FWUP, time.time()
+    if f["state"] == "checking" and now - f["t"] > 1.5:
+        if f["mode"] == "offline":
+            f.update(state="error", err="cannot connect to GitHub (no internet on the uplink, DNS or TLS failure)")
+        else:
+            a, b, c = ver_tuple(FW)
+            f.update(state="idle", latest=f"{a}.{b}.{c + 1}" if f["mode"] == "newer" else FW, checked=now, err="")
+    if f["state"] == "downloading" and now - f["t"] > 8:
+        f.update(state="flashing", t=now)
+    if f["state"] == "flashing" and now - f["t"] > 2:
+        f.update(state="rebooting", t=now)
+    elif f["state"] == "rebooting" and now - f["t"] > 3:
+        FW, START = f["ver"], now   # back up on the new firmware
+        f.update(state="idle")
+    done = 0
+    if f["state"] == "downloading":
+        done = min(f["total"], int(f["total"] * (now - f["t"]) / 8))
+    elif f["state"] in ("flashing", "rebooting"):
+        done = f["total"]
+    newer = bool(f["latest"]) and ver_tuple(f["latest"]) > ver_tuple(FW)
+    return {"installed": FW, "board": f["board"], "state": f["state"], "latest": f["latest"], "newer": newer,
+            "asset": FWUP_ASSET[f["board"]].format(f["latest"]) if f["latest"] else "",
+            "checked_s": None if f["checked"] is None else int(now - f["checked"]),
+            "error": f["err"] if f["state"] == "error" else "",
+            "installing": f["ver"] if f["state"] in ("downloading", "flashing", "rebooting") else "",
+            "done": done, "total": f["total"] if done else 0,
+            "auto": {"on": CFG["sys"]["auto_update"], "hour": CFG["sys"]["update_hour"], "clock": True,
+                     "last": f["auto"], "skip": ""}}
+
+
+def fwup_busy():
+    return fwup_status()["state"] in ("checking", "downloading", "flashing", "rebooting")
+
+
+def fwup_check():
+    if fwup_busy():
+        return 409, {"ok": False, "error": "an update check or install is already running"}
+    FWUP.update(state="checking", t=time.time())
+    return 200, fwup_status()
+
+
+def fwup_install(ver):
+    s = fwup_status()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", ver or ""):
+        return 400, {"ok": False, "error": "version must look like 1.3.1"}
+    if not s["latest"]:
+        return 409, {"ok": False, "error": "check for updates first"}
+    if ver != s["latest"]:
+        return 409, {"ok": False, "error": f"v{ver} is not the newest stable release ({s['latest']})"}
+    if ver_tuple(ver) <= ver_tuple(FW):
+        return 409, {"ok": False, "error": f"v{ver} is not newer than this firmware ({FW})"}
+    if fwup_busy():
+        return 409, {"ok": False, "error": "an update check or install is already running"}
+    FWUP.update(state="downloading", t=time.time(), ver=ver)
+    return 200, fwup_status()
+
+
 def apply_config(body):
     """POST /api/config: the body merged onto the running config, the firmware's legacy-key
     precedence (configParse), its uplink-count rules, the BASE list's rules and the mesh gateway rules.
@@ -1561,6 +1631,13 @@ def apply_config(body):
     if len(ul) > 1 and not new["sys"]["dns_proxy"]:
         return ("Several uplinks need the DNS proxy (sys.dns_proxy): LAN devices must ask the router, because the "
                 "upstream DNS changes with the active uplink")
+    sb = body.get("sys") if isinstance(body.get("sys"), dict) else {}
+    if "update_hour" in sb:
+        if not whole(sb["update_hour"], 0, 23):
+            return "update_hour must be a whole number between 0 and 23"
+        new["sys"]["update_hour"] = int(sb["update_hour"])
+    if not isinstance(sb.get("auto_update", False), bool):
+        new["sys"]["auto_update"] = CFG["sys"]["auto_update"]   # getBool: only a JSON boolean changes it
     err = bases_rules(new) or mesh_rules(new)
     if err:
         return err
@@ -1603,6 +1680,8 @@ class H(http.server.BaseHTTPRequestHandler):
                             "sent": n, "received": n, "avg_rtt_ms": 409})
         elif u.path == "/api/config":
             self._json(CFG)
+        elif u.path == "/api/fwup":
+            self._json(fwup_status())
         elif u.path == "/api/channels":
             self._json({"channels": channels(q.get("region", ["US"])[0])})
         elif u.path == "/api/scan/halow" and q.get("async", [""])[0] == "1":
@@ -1657,15 +1736,24 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": f"bad JSON: {e}"}, 400)
             if err:
                 return self._json({"ok": False, "error": err}, 400)
-            # only halow.ap_isolate changed: applied at once, no restart (configSaveJson)
-            if was["halow"]["ap_isolate"] != CFG["halow"]["ap_isolate"]:
-                was["halow"]["ap_isolate"] = CFG["halow"]["ap_isolate"]
+            # only live settings changed (halow.ap_isolate, sys.auto_update, sys.update_hour): applied at
+            # once, no restart (configSaveJson)
+            live = [("halow", "ap_isolate"), ("sys", "auto_update"), ("sys", "update_hour")]
+            if any(was[s][k] != CFG[s][k] for s, k in live):
+                for s, k in live:
+                    was[s][k] = CFG[s][k]
                 if was == CFG:
                     return self._json({"ok": True, "msg": "saved and applied", "reboot": False})
             MW["pin"] = ""   # a unit restarts to apply
             MG.update(pin=0, sel=0, switches=0, last=None)
             mb_reset()
             self._json({"ok": True, "msg": "saved", "reboot": False})
+        elif u.path == "/api/fwup/check":
+            code, reply = fwup_check()
+            self._json(reply, code)
+        elif u.path == "/api/fwup/install":
+            code, reply = fwup_install(q.get("version", [""])[0])
+            self._json(reply, code)
         elif u.path == "/api/uplink/use":
             code, reply = use_uplink(q.get("iface", [""])[0])
             self._json(reply, code)
@@ -1705,6 +1793,8 @@ if __name__ == "__main__":
     ap.add_argument("--board", choices=sorted(CAPS), default="rc32")
     ap.add_argument("--backend", choices=["heltec", "morse"], default="heltec",
                     help="HaLow backend of an rc32 (the XIAO always runs morse)")
+    ap.add_argument("--fwup", choices=["newer", "current", "offline"], default="newer",
+                    help="what the online update check finds: a newer release, this version, or no internet")
     ap.add_argument("--multiwan", action="store_true", help="remote unit with a Wi-Fi backup uplink (rc32, heltec)")
     ap.add_argument("--no-eth", action="store_true", help="the Ethernet chip does not answer")
     ap.add_argument("--multibase", action="store_true", help="remote unit (HaLow client) with two BASEs (any board)")
@@ -1713,6 +1803,7 @@ if __name__ == "__main__":
     ap.add_argument("--mesh-conflict", action="store_true", help="with --mesh: gateway 3 announces number 1")
     a = ap.parse_args()
     BOARD = a.board
+    FWUP.update(mode=a.fwup, board=BOARD)
     BACKEND = "morse" if BOARD == "xiao" else a.backend
     MULTIWAN, NO_ETH, MULTIBASE, BIGNET = a.multiwan, a.no_eth, a.multibase, a.bignet
     MESH, MESH_CONFLICT = a.mesh, a.mesh_conflict

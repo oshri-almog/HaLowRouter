@@ -184,17 +184,17 @@ image use Option B.
 Download `HaLowRouter-vX.Y.Z-merged.bin` from the
 [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) and write it at `0x0`. On a
 XIAO use `HaLowRouter-xiao-vX.Y.Z-merged.bin` (Seeed HaLow module) or
-`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.3.0:
+`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.4.0:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.3.0-merged.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.4.0-merged.bin
 ```
 
 The merged image also covers the settings partition, so it resets the configuration. To update and keep
 your settings, flash the separate parts from the release instead:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.3.0.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.4.0.bin
 ```
 
 ### Option C: build from source
@@ -347,8 +347,8 @@ and give the PC (or Raspberry Pi, or phone) it is plugged into a network connect
   after 3 resets in a row during the HaLow start it keeps HaLow off for one boot, so it stays
   reachable either way.
 - **Elecrow module:** a XIAO with the Elecrow *Wireless Module for Wi-Fi HaLow V1.0* needs the Elecrow
-  image instead: `HaLowRouter-xiao-elecrow-v1.3.0-merged.bin` (esptool, at `0x0`), or the XIAO +
-  Elecrow choice in the web flasher, or `firmwareuild.ps1 -Board xiao -XiaoModule elecrow`. The
+  image instead: `HaLowRouter-xiao-elecrow-v1.4.0-merged.bin` (esptool, at `0x0`), or the XIAO +
+  Elecrow choice in the web flasher, or `firmware\build.ps1 -Board xiao -XiaoModule elecrow`. The
   Seeed and Elecrow images do not run on each other's module, and the web upload refuses the other
   one's image. Tested on one unit: HaLow client of an RC32 base station and the USB network on
   Windows 11; web OTA was not tested on it.
@@ -561,11 +561,18 @@ example `CET-1CEST,M3.5.0,M10.5.0/3`), and the admin username and password.
 
 ![Backup and firmware](screenshots/11-backup-firmware.png)
 
-**Download backup** / **Restore backup** (the configuration as JSON), **Firmware upgrade** (upload
-`HaLowRouter-vX.Y.Z.bin` from a release, or `HaLowRouter-xiao-vX.Y.Z.bin` on a XIAO; the build calls
-them `build\HaLowRouter.ino.bin` and `build\xiao\HaLowRouter-xiao.bin`. From v1.2.0 on the upload
-refuses an image for another board),
+**Download backup** / **Restore backup** (the configuration as JSON), **Firmware upgrade**,
 **Reboot** and **Factory reset**.
+
+**Firmware upgrade** shows the installed version and the newest stable release on GitHub (it checks
+when you open the page, or with **Check for updates**; the unit needs internet on its uplink). When a
+newer one is out, **Install X.Y.Z** downloads the image for this board, writes it and restarts. Settings
+are kept. **Install stable releases automatically** (off by default) does the same once a day, at a
+random minute in the chosen **Update time** hour (the unit's local time, so set the time zone on the
+System page); pre-releases are never installed automatically. Under **Upload a file** you can still
+upload `HaLowRouter-vX.Y.Z.bin` from a release, or `HaLowRouter-xiao-vX.Y.Z.bin` on a XIAO (the build
+calls them `build\HaLowRouter.ino.bin` and `build\xiao\HaLowRouter-xiao.bin`). From v1.2.0 on the upload
+refuses an image for another board.
 
 ### Diagnostics
 
@@ -582,6 +589,11 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
 
 ## 7. Updating, backup and recovery
 
+- **Online update (v1.4.0 and later):** **Backup & Firmware → Firmware upgrade → Install** fetches the
+  newest stable release for this board from GitHub and installs it; settings are kept. Turn on
+  **Install stable releases automatically** to have it done every night in the hour you pick. A remote
+  gets the image through its BASE, so the BASE needs internet; with automatic updates on several units,
+  each picks a random minute, and a remote whose BASE is restarting tries again 15 minutes later.
 - **Firmware update over the network:** download `HaLowRouter-vX.Y.Z.bin` from the
   [releases page](https://github.com/oshri-almog/HaLowRouter/releases) and upload it under **Backup &
   Firmware → Firmware upgrade**. Settings are kept. This also works across the HaLow link, for example

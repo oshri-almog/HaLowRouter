@@ -354,6 +354,8 @@ void configDefaults(RouterConfig &c) {
   c.sys.wanWatchdogMin = 0;
   c.sys.mdns = true;
   c.sys.shareClients = true;
+  c.sys.autoUpdate = false;
+  c.sys.updateHour = 4;
 
   // WAN: the legacy mirror of the primary uplink, and the template of every uplink below
   c.wan.dhcp = true;
@@ -544,6 +546,8 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddNumberToObject(sys, "wan_watchdog_min", c.sys.wanWatchdogMin);
   cJSON_AddBoolToObject(sys, "mdns", c.sys.mdns);
   cJSON_AddBoolToObject(sys, "share_clients", c.sys.shareClients);
+  cJSON_AddBoolToObject(sys, "auto_update", c.sys.autoUpdate);
+  cJSON_AddNumberToObject(sys, "update_hour", c.sys.updateHour);
 
   // The legacy keys keep addressing the primary uplink, for older tools and firmware.
   cJSON *wan = cJSON_AddObjectToObject(root, "wan");
@@ -1202,8 +1206,10 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     getBool(o, "dns_proxy", c->sys.dnsProxy);
     getBool(o, "mdns", c->sys.mdns);
     getBool(o, "share_clients", c->sys.shareClients);
+    getBool(o, "auto_update", c->sys.autoUpdate);
     ok = getIp(o, "dns1", c->sys.dns1, err) && getIp(o, "dns2", c->sys.dns2, err) &&
-         getNum(o, "wan_watchdog_min", c->sys.wanWatchdogMin, 0, 1440, err);
+         getNum(o, "wan_watchdog_min", c->sys.wanWatchdogMin, 0, 1440, err) &&
+         getNum(o, "update_hour", c->sys.updateHour, 0, 23, err);
   }
   if (ok && (o = cJSON_GetObjectItem(root, "wan"))) {
     for (const char *k : {"dhcp", "ip", "mask", "gw", "dns1", "dns2"})
@@ -1852,17 +1858,30 @@ bool configSaveJson(const char *json, String &err, bool *live) {
   RouterConfig *n = new RouterConfig();
   bool ok = configParse(json, cfg, *n, err, true);
   if (ok && !saveConfig(*n)) { err = "saving to flash failed"; ok = false; }
-  if (ok && live && n->halow.apIsolate != cfg.halow.apIsolate) {
-    // Only halow.ap_isolate changed (the station relay reads it on every loop pass): the
-    // running config takes it now. A bool is written in one store, so readers see the old or
-    // the new value. Anything else changed too, or nothing at all: applied at the reboot, as
-    // always.
+  bool liveChange = n->halow.apIsolate != cfg.halow.apIsolate || n->sys.autoUpdate != cfg.sys.autoUpdate ||
+                    n->sys.updateHour != cfg.sys.updateHour;
+  if (ok && live && liveChange) {
+    // Only live settings changed: halow.ap_isolate (the station relay reads it on every loop
+    // pass), sys.auto_update and sys.update_hour (the update scheduler reads them on every
+    // pass). The running config takes them now. Each is written in one store, so readers see
+    // the old or the new value. Anything else changed too, or nothing at all: applied at the
+    // reboot, as always.
     RouterConfig *t = new RouterConfig(cfg);
     t->halow.apIsolate = n->halow.apIsolate;
+    t->sys.autoUpdate = n->sys.autoUpdate;
+    t->sys.updateHour = n->sys.updateHour;
     if (configToJson(*t, true) == configToJson(*n, true)) {
       *live = true;
-      cfg.halow.apIsolate = n->halow.apIsolate;
-      logf("config: halow.ap_isolate=%s applied without a restart", cfg.halow.apIsolate ? "true" : "false");
+      if (cfg.halow.apIsolate != n->halow.apIsolate) {
+        cfg.halow.apIsolate = n->halow.apIsolate;
+        logf("config: halow.ap_isolate=%s applied without a restart", cfg.halow.apIsolate ? "true" : "false");
+      }
+      if (cfg.sys.autoUpdate != n->sys.autoUpdate || cfg.sys.updateHour != n->sys.updateHour) {
+        cfg.sys.autoUpdate = n->sys.autoUpdate;
+        cfg.sys.updateHour = n->sys.updateHour;
+        logf("config: sys.auto_update=%s, sys.update_hour=%u applied without a restart",
+             cfg.sys.autoUpdate ? "true" : "false", (unsigned)cfg.sys.updateHour);
+      }
     }
     delete t;
   }

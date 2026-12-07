@@ -47,10 +47,11 @@ def app_info(path):
         raise SystemExit(f"{path}: expected one HLRBOARD tag, found {sorted(tags)}")
     board, backend = (t.decode() for t in tags.pop())
     # The app descriptor carries the ESP-IDF version, not ours: FW_VERSION from config.h, which
-    # must appear in the image as a string of its own (the image was built from this tree).
+    # must end a string in the image, not right after a digit or a dot (the image was built from
+    # this tree). The linker may keep it only as the tail of a longer string ("HaLowRouter/1.4.0").
     m = re.search(r'#define\s+FW_VERSION\s+"([^"]+)"', open(os.path.join(FW, "HaLowRouter", "config.h")).read())
     ver = m.group(1) if m else ""
-    if ver and (b"\0" + ver.encode() + b"\0") not in b:
+    if ver and not re.search(rb"(?<![0-9.])" + re.escape(ver.encode()) + rb"\0", b):
         raise SystemExit(f"{path}: FW_VERSION {ver} (config.h) not found in the image: rebuild it from this tree")
     return board, backend, ver
 

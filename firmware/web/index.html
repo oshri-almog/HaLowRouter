@@ -433,7 +433,14 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  </div>
  <div class="card">
   <h3>Firmware upgrade</h3>
-  <p class="mut">Upload a <code>HaLowRouter.ino.bin</code> built for HT-RC3268. Settings are kept.</p>
+  <div class="row"><label>Installed</label><span id="fwInst">—</span></div>
+  <div class="row"><label>Latest stable release</label><span id="fwLatest" class="mut">not checked yet</span></div>
+  <div class="bar"><button class="btn" id="fwCheckB" onclick="fwCheck()">Check for updates</button><button class="btn pri hide" id="fwInstB" onclick="fwInstall()">Install</button><span id="fwOnProg"></span></div>
+  <p class="mut">Checks the releases on GitHub (needs internet on the uplink) and installs the image for this board. Settings are kept.</p>
+  <div class="row"><label>Install stable releases automatically</label><input type="checkbox" id="fwAuto" onchange="fwAutoSave()"><div class="help">Once a day, at a random minute in the hour below, the router looks for a newer stable release (no pre-releases), installs it and restarts. Uses this unit's clock (NTP) and time zone.</div></div>
+  <div class="row"><label>Update time</label><select id="fwHour" onchange="fwAutoSave()"><option value="0">00:00 – 00:59</option><option value="1">01:00 – 01:59</option><option value="2">02:00 – 02:59</option><option value="3">03:00 – 03:59</option><option value="4">04:00 – 04:59</option><option value="5">05:00 – 05:59</option><option value="6">06:00 – 06:59</option><option value="7">07:00 – 07:59</option><option value="8">08:00 – 08:59</option><option value="9">09:00 – 09:59</option><option value="10">10:00 – 10:59</option><option value="11">11:00 – 11:59</option><option value="12">12:00 – 12:59</option><option value="13">13:00 – 13:59</option><option value="14">14:00 – 14:59</option><option value="15">15:00 – 15:59</option><option value="16">16:00 – 16:59</option><option value="17">17:00 – 17:59</option><option value="18">18:00 – 18:59</option><option value="19">19:00 – 19:59</option><option value="20">20:00 – 20:59</option><option value="21">21:00 – 21:59</option><option value="22">22:00 – 22:59</option><option value="23">23:00 – 23:59</option></select><div class="help" id="fwAutoNote"></div></div>
+  <h3>Upload a file</h3>
+  <p class="mut">Upload a <code>HaLowRouter.ino.bin</code> built for this board. Settings are kept.</p>
   <p class="warn" data-show="#multi">Before installing firmware older than 1.3.0, remove the backup uplinks: older firmware resets most settings when it finds several uplinks.</p>
   <div class="bar"><input type="file" id="fwFile" accept=".bin"><button class="btn pri" onclick="flash()">Flash</button><span id="fwProg"></span></div>
  </div>
@@ -505,7 +512,7 @@ function ipOk(s){return /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d
 
 // ---------- navigation ----------
 function go(p){page=p;$$('nav a').forEach(a=>a.classList.toggle('on',a.dataset.p===p));$$('main>section').forEach(s=>s.classList.toggle('hide',s.id!=='p-'+p));$('#nav').classList.remove('open');
- if(['status','clients','usb','wan','lora'].includes(p))refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();location.hash=p}
+ if(['status','clients','usb','wan','lora'].includes(p))refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();if(p==='maint')fwPoll(true);location.hash=p}
 $$('nav a').forEach(a=>a.onclick=()=>go(a.dataset.p));
 
 // ---------- config binding ----------
@@ -845,6 +852,22 @@ async function doPing(){const r=$('#pingRes');r.textContent='pinging...';try{con
 async function loadLog(){const b=$('#logBox');b.textContent=await api('/api/log');b.scrollTop=b.scrollHeight}
 async function act(u,q){if(!confirm(q))return;try{await post(u);toast('Done, restarting...');waitReboot()}catch(e){toast(e.message,true)}}
 async function restoreCfg(inp){const f=inp.files[0];if(!f)return;try{const t=await f.text();JSON.parse(t);if(!confirm('Restore this configuration? The router reboots to apply it if needed.'))return;const r=await post('/api/config',t);if(r.reboot){toast('Restored, rebooting...');waitReboot()}else{toast('Restored and applied.');loadCfg();refresh()}}catch(e){toast(e.message,true)}inp.value=''}
+// online update (GET /api/fwup): poll while a check or install runs
+let FW=null,fwPollT=0;
+function fwShow(f){FW=f;$('#fwInst').textContent=f.installed+' ('+f.board.toUpperCase()+')';const st=f.state,busy=['checking','downloading','flashing','rebooting'].includes(st);
+ $('#fwLatest').innerHTML=st==='checking'?'checking...':f.latest?esc(f.latest)+(f.newer?' <span class="warn">update available</span>':' <span class="up">up to date</span>')+' <span class="mut">(checked '+ago(f.checked_s)+')</span>':'not checked yet';
+ const b=$('#fwInstB');b.classList.toggle('hide',!f.newer||busy);b.textContent='Install '+f.latest;$('#fwCheckB').disabled=busy;
+ $('#fwOnProg').innerHTML=st==='downloading'?'Downloading '+esc(f.installing)+(f.total?' '+Math.round(f.done*100/f.total)+'% ('+bytes(f.done)+' of '+bytes(f.total)+')':f.done?' '+bytes(f.done):'...'):
+  st==='flashing'?'Writing flash...':st==='rebooting'?'Installed, restarting...':st==='error'?'<span class="down">'+esc(f.error)+'</span>':'';
+ const a=f.auto;$('#fwAuto').checked=a.on;$('#fwHour').value=a.hour;
+ $('#fwAutoNote').textContent=(a.on&&!a.clock?'Waiting for the clock (NTP) to be set. ':'')+(a.last?'Last automatic update: '+a.last+'. ':'')+(a.skip?'Version '+a.skip+' is not installed automatically: it did not start after an earlier automatic update.':'');
+ clearTimeout(fwPollT);if(st==='rebooting'){fwPollT=0;toast('Firmware '+f.installing+' installed, restarting...');waitReboot()}else if(busy&&page==='maint')fwPollT=setTimeout(fwPoll,1000)}
+async function fwPoll(first){try{const f=await api('/api/fwup');fwShow(f);if(first&&f.state==='idle'&&(f.checked_s==null||f.checked_s>3600))fwCheck(true)}catch(e){}}
+async function fwCheck(quiet){try{fwShow(await post('/api/fwup/check'))}catch(e){if(!quiet)toast(e.message,true)}}
+async function fwInstall(){if(!FW||!confirm('Download and install HaLowRouter '+FW.latest+' for '+FW.board.toUpperCase()+'? Settings are kept; the router restarts when it is written.'))return;
+ try{fwShow(await post('/api/fwup/install?version='+encodeURIComponent(FW.latest)))}catch(e){toast(e.message,true)}}
+async function fwAutoSave(){const on=$('#fwAuto').checked,h=+$('#fwHour').value;
+ try{const r=await post('/api/config',JSON.stringify({sys:{auto_update:on,update_hour:h}}));C.sys.auto_update=on;C.sys.update_hour=h;if(r.reboot){toast('Saved, rebooting...');waitReboot()}else toast(on?'Automatic updates on.':'Automatic updates off.');fwPoll()}catch(e){toast(e.message,true);fwPoll()}}
 function flash(){const f=$('#fwFile').files[0];if(!f)return toast('Choose a .bin file first',true);if(!confirm('Flash '+f.name+' ('+bytes(f.size)+')?'))return;
  const fd=new FormData();fd.append('firmware',f,f.name);const x=new XMLHttpRequest();x.open('POST','/api/ota?size='+f.size);x.setRequestHeader('X-Requested-With','fetch');
  x.upload.onprogress=e=>$('#fwProg').textContent=Math.round(e.loaded*100/e.total)+'%';
