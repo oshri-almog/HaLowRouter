@@ -313,6 +313,7 @@ results.jsonl).
 | RC32 + XIAO (SX1262), XIAO HaLow off: ping, LoRa link beacons and all three commands, wrong key, MeshCore adverts and forwarding | All passed; ping 3/3 both ways, about 600 ms |
 | XIAO with HaLow running | SX1262 not readable: the running HaLow module drives MISO (GPIO8) while deselected (`lora diag`: MISO idle high, version FF; with the MM6108 held in reset the SX1262 answers). The status says so |
 | LR2021 start after warm reboots | Before the fix 2 of about 50 boots failed with RadioLib -707; with the setup retry 110 of 110 came up ready |
+| Release images (after publishing) | XIAO 44f8 on v1.4.0 found v1.5.0 with the online update, downloaded it (2,543,824 bytes in 15 s), restarted on 1.5.0 and rejoined HaLow. XIAO d2d8 reinstalled v1.5.0 online (`update install 1.5.0 force`): all 146 config keys unchanged. Two RC32s and d2d8 flashed with the release images over v1.4.0: settings kept, LoRa ping 5/5 both ways |
 | Config validation against the web demo | 29 LoRa cases sent to an RC32 (`config check`) give the same answers in docs/demo/hlr-config.js |
 
 - **Not tested:** range, a W5500 sharing the SPI bus with LoRa (neither RC32 has one; with Ethernet on and no
