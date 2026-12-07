@@ -18,6 +18,9 @@
  *   HLR.meshUse(cfg, board, rt, gw)        POST /api/mesh/use  meshgwUse()          webui.cpp, meshgw.cpp
  *   HLR.bootLog(cfg, board, reason, opts)  boot lines of /api/log (logf formats of setup() and netBegin());
  *                                    opts.usbPaused as rt.usbPaused
+ *   HLR.loraModel(cfg, board)        the LoRa radio's state (ready / off / the XIAO's MISO error) and settings;
+ *                                    status.lora (loraStatusJson, lora.cpp) and caps.lora / lora_chip come with HLR.status;
+ *                                    rt.lora = what demo.js's pings, commands and adverts added since boot
  *
  *   board: "rc32" (Heltec HaLow backend, every feature, up to 3 uplinks) or "xiao" (Morse backend:
  *          HaLow off/sta, regions US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet, one uplink)
@@ -889,8 +892,102 @@
   function caps(B) {
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
              eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 3, halow_bases: 4, halow_scan_async: true,
-             mesh_gw_max: B.morse ? 0 : 4 };
+             mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name) };
   }
+
+  // ------------------------------------------------------------------ LoRa (lora.cpp loraStatusJson)
+
+  // The LoRa settings of a demo config (the board's factory defaults under the stored ones), the
+  // radio settings they give (loraRf with the HaLow channel's centre) and the radio's state: on the
+  // XIAO a running HaLow module holds the shared MISO line, so the SX1262 cannot be read.
+  var SX_MISO_ERR = "SX1262 not readable: the running HaLow module holds the shared MISO line (GPIO8), so on this board " +
+                    "LoRa works only with HaLow off (or with a resistor in the HaLow module's MISO, see docs/LORA.md)";
+  function loraModel(cfg, B, c) {
+    var l = merge(HLR.defaults(B.name).lora, (cfg && cfg.lora) || {});
+    var cc = clone(c); cc.lora = l;
+    var rc = regChannel(c.halow.region, c.halow.channel, c.halow.bw);
+    var chan = rc ? { centre: rc[2], width: rc[1] * 1000 } : null;
+    var rf = HLR.loraRf(cc, B.name, chan);
+    var mac = B.mac.sta.split(':');
+    var L = { l: l, rf: rf, chip: HLR.loraChip(B.name), node: (mac[3] + mac[4] + mac[5]).toUpperCase(), state: 'off', err: '', overlap: false };
+    if (!l.enabled) return L;
+    if (B.name === 'xiao' && c.halow.mode !== 'off') { L.state = 'error'; L.err = SX_MISO_ERR; }
+    else L.state = 'ready';
+    L.overlap = c.halow.mode !== 'off' && !!chan && Math.abs(rf.freqKhz - chan.centre) < chan.width / 2 + rf.bwHz / 2000;
+    return L;
+  }
+  function khz(hz) { return hz % 1000 ? (hz / 1000).toFixed(1) : String(hz / 1000); }
+  function loraPeers(B, M) {   // the units whose beacons this one hears (a BASE and a REMOTE of the demo world)
+    var up = M.up, t = M.t;
+    var base = B.name === 'xiao'
+      ? { node_id: '9DDD60', name: 'halow-router-dd60', role: 'base', fw: FW, online: true, age_s: 4 + t % 10, rssi: -52.5,
+          halow_up: true, wan_up: true, wan: 'ethernet', remote_cmds: true, uptime_s: 86400 * 3 + 7200 + up }
+      : { node_id: '4E9A1C', name: 'halow-router-9a1c', role: 'base', fw: FW, online: true, age_s: 6 + t % 10, rssi: -48.5,
+          halow_up: true, wan_up: true, wan: 'ethernet', remote_cmds: true, uptime_s: 86400 * 3 + 7200 + up };
+    var remote = { node_id: '77C4A1', name: 'barn-remote', role: 'remote', fw: FW, online: true, age_s: 3 + (t + 5) % 10, rssi: -91,
+                   halow_up: false, wan_up: false, wan: 'none', remote_cmds: true, uptime_s: 5400 + up };
+    return [base, remote];
+  }
+  function loraStatus(cfg, B, c, M, rt) {
+    var L = loraModel(cfg, B, c), l = L.l, rf = L.rf, on = L.state === 'ready', t = M.t, up = M.up;
+    var o = { enabled: !!l.enabled, mode: rf.mode, state: L.state };
+    if (L.err) o.error = L.err;
+    o.detected = on;
+    o.chip = L.chip;
+    o.node_id = L.node;
+    o.region = c.halow.region;
+    o.modem = rf.flrc ? 'flrc' : 'lora';
+    o.freq_khz = rf.freqKhz;
+    o.bw_khz = rf.bwHz / 1000;
+    if (rf.flrc) o.flrc_kbps = rf.flrcKbps;
+    else { o.sf = rf.sf; o.cr = rf.cr; }
+    if (rf.preset) o.preset = rf.preset;
+    o.tx_dbm = rf.dbm;
+    o.halow_overlap = L.overlap;
+    var lp = (rt && rt.lora) || {};   // what the demo's pings and commands added since page load
+    if (rf.mode === 'meshcore') {
+      if (!on) return o;
+      var mc = l.meshcore, k = Math.floor(up / 60);
+      o.meshcore = {
+        name: mc.name || c.sys.hostname, public_key: '5c1f0a9e' + B.mac.sta.replace(/:/g, '').toLowerCase() + '00'.repeat(22),
+        rx_packets: 41 + k, rx_errors: 1, tx_packets: 17 + Math.floor(k / 2), tx_errors: 0, forwarded: 15 + Math.floor(k / 2),
+        flood_rx: 30 + k, direct_rx: 11, flood_tx: 14 + Math.floor(k / 2), direct_tx: 3, adverts_sent: 2 + (lp.adverts || 0),
+        air_time_s: 9 + Math.floor(k / 6), duty_cycle_pct: 50, free_packets: 16, stack_free_b: 3120,
+        next_advert_s: Math.max(1, mc.advert_h * 3600 - up),
+        bridge: { enabled: !!mc.bridge, port: 5357, tx: mc.bridge ? 12 + Math.floor(k / 3) : 0, rx: mc.bridge ? 9 + Math.floor(k / 3) : 0,
+                  dup: mc.bridge ? 3 : 0, drop: 0,
+                  peers: mc.bridge && c.halow.mode !== 'off' ? [{ ip: B.name === 'xiao' ? '192.168.150.1' : '192.168.150.100', age_s: 8 + t % 20, rx: 9 + Math.floor(k / 3) }] : [] },
+        neighbours: [
+          { name: 'Hilltop RPT', key: 'a1b2c3d4e5f6', type: 'repeater', hops: 0, via_bridge: false, rssi: -97, snr: 4.25, age_s: 640 + t, adverts: 3 },
+          { name: 'Field T-Deck', key: '77e01c9a4410', type: 'companion', hops: 2, via_bridge: !!mc.bridge, age_s: 95 + t, adverts: 1 }]
+      };
+      if (o.meshcore.neighbours[1].via_bridge === false) o.meshcore.neighbours[1].rssi = -112, o.meshcore.neighbours[1].snr = -6.5;
+      return o;
+    }
+    var link = rf.mode === 'link', n = on ? Math.floor(up / (link ? l.link.beacon_s : 60)) : 0;
+    o.rx_packets = on ? (link ? 2 * n : 4) + (lp.rx || 0) : 0;
+    o.rx_errors = 0;
+    o.tx_packets = on ? (link ? n : 3) + (lp.tx || 0) : 0;
+    o.pings_answered = on && !link ? 1 : 0;
+    if (on) {
+      o.last_rssi = -48.5;
+      o.last_snr = rf.flrc ? null : 11.25;
+      o.last_rx_age_s = link ? (6 + t) % l.link.beacon_s : 12 + t;
+      o.last_from = B.name === 'xiao' ? 'halow-router-dd60' : 'halow-router-9a1c';
+    } else { o.last_rssi = null; o.last_snr = null; }
+    o.ping = { sent: lp.pingSent || 0, ok: lp.pingOk || 0 };
+    if (lp.pingOk) {
+      o.ping.last_rtt_ms = lp.lastRtt; o.ping.peer_rssi = -47; o.ping.peer_snr = rf.flrc ? 0 : 11.5; o.ping.peer = o.last_from;
+    }
+    if (!link) return o;
+    o.link = { key: l.link.key ? 'own' : 'halow', remote_cmds: !!l.link.remote_cmds, beacon_s: l.link.beacon_s,
+               beacons_tx: n, beacons_rx: 2 * n, auth_fail: 0, cmds_rx: 0, cmds_tx: lp.cmds || 0, peers: on ? loraPeers(B, M) : [] };
+    return o;
+  }
+  HLR.loraModel = function (cfg, board) {
+    var B = BOARDS[boardOf(board)], c = canon(cfg, B);
+    return loraModel(cfg, B, c);
+  };
 
   function memObj(M, heap) {
     var t = M.t, h = M.halow;
@@ -1197,6 +1294,7 @@
       if (d.host) x.host = d.host;
       return x;
     });
+    out.lora = loraStatus(cfg, B, c, M, rtx);
     return out;
   };
 
@@ -1609,6 +1707,27 @@
       if (!w.ap || wan.dns[0] !== before) log('dns: LAN clients now get ' + wan.dns[0]);
     }
     if (c.sys.mdns !== false) log('mdns: http://' + c.sys.hostname + '.local/');
+    // LoRa starts 3 s after the boot (loraBegin), once the network is up
+    var LM = loraModel(cfg, B, c), lf = LM.rf, lmhz = (lf.freqKhz / 1000).toFixed(3);
+    if (LM.state === 'error') {
+      log('lora: version read gave FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF (BUSY GPIO40 low, MISO idle HIGH with pull-down)');
+      log('lora: ' + LM.err);
+    } else if (LM.state === 'ready') {
+      if (LM.overlap)
+        log('lora: warning: ' + lmhz + ' MHz is inside the HaLow channel: both radios will suffer');
+      if (lf.mode === 'meshcore')
+        log('lora: ' + LM.chip + ' ready, MeshCore repeater on ' + lmhz + ' MHz SF' + lf.sf + ' BW' + khz(lf.bwHz) + ' CR4/' + lf.cr + ' ' +
+            lf.dbm + ' dBm' + (lf.preset ? ', preset ' + lf.preset : ''));
+      else if (lf.mode === 'link' && lf.flrc)
+        log('lora: ' + LM.chip + ' ready, FLRC link on ' + lmhz + ' MHz ' + lf.flrcKbps + ' kbps ' + lf.dbm + ' dBm, node ' + LM.node + ', ' +
+            (LM.l.link.key ? 'own' : 'HaLow-derived') + ' key');
+      else if (lf.mode === 'link')
+        log('lora: ' + LM.chip + ' ready, LoRa link on ' + lmhz + ' MHz SF' + lf.sf + ' BW' + Math.floor(lf.bwHz / 1000) + ' CR4/' + lf.cr + ' ' +
+            lf.dbm + ' dBm, node ' + LM.node + ', ' + (LM.l.link.key ? 'own' : 'HaLow-derived') + ' key');
+      else
+        log('lora: ' + LM.chip + ' ready, ' + lmhz + ' MHz SF' + lf.sf + ' BW' + Math.floor(lf.bwHz / 1000) + ' CR4/' + lf.cr + ' ' + lf.dbm +
+            ' dBm, node ' + LM.node);
+    }
     return L;
   };
 

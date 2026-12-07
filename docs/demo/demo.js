@@ -10,6 +10,9 @@
 // Saving settings, Reboot, Factory reset and a firmware upload "reboot" the
 // simulated router: it stops answering for a few seconds, like a real unit.
 //
+// LoRa: GET /api/lora/ping, POST /api/lora/cmd and /api/lora/advert answer from a simulated peer
+// (the link's peers in the status), with round trips like the bench units (SF9 ~640 ms, FLRC ~20 ms).
+//
 // Provisioning mode (?provision=1&board=rc32|xiao, used by the web flasher's settings editor in
 // an iframe): starts from the factory defaults, saves without a simulated reboot, keeps its own
 // settings per board, tells the parent page about every save (postMessage {type:'hlr-config'}),
@@ -91,6 +94,7 @@
     st.nextRestart = cause ? { cause: cause, uptimeS: Math.floor((at - st.bootAt) / 1000) } : null;
     st.downUntil = at + DOWN_MS;
     st.pendingBoot = true;
+    st.lora = {};   // the radio's counters start again
     persist();
   }
   function checkBoot() {
@@ -141,7 +145,57 @@
              switches: st.switches || 0, lastSwitch: st.lastSwitch || null, lastRestart: st.lastRestart || null,
              basePin: st.basePin || '', baseManual: !!st.baseManual, baseMoveAt: st.baseMoveAt == null ? null : st.baseMoveAt,
              baseBl: st.baseBl || {}, baseMoves: st.baseMoves || 0, lastBaseMove: st.lastBaseMove || null,
-             meshPin: st.meshPin || 0, meshSwitches: st.meshSwitches || 0, meshLast: st.meshLast || null };
+             meshPin: st.meshPin || 0, meshSwitches: st.meshSwitches || 0, meshLast: st.meshLast || null,
+             lora: st.lora || {} };
+  }
+
+  // ---------------------------------------------------------------- LoRa (lora.cpp, webui.cpp)
+  // One peer answers every ping; the link's peers (from the simulated status) answer commands.
+  // Round trips follow the modem: about 640 ms for SF9 / 125 kHz, about 20 ms over FLRC.
+  function loraNow() { return HLR.status(st.cfg, st.board, rt()).lora; }
+  function loraUsable(L) {   // radioUsable()
+    if (L.state === 'ready' && L.mode !== 'meshcore') return '';
+    if (L.state === 'ready') return 'the radio runs MeshCore (lora.mode meshcore): ping and link commands need mode ping or link';
+    return L.state === 'off' ? 'LoRa is disabled (lora.enabled)' : L.error || 'LoRa is still starting';
+  }
+  function loraRtt(L) {
+    if (L.modem === 'flrc') return 18;
+    var sym = Math.pow(2, L.sf) / L.bw_khz;   // ms per symbol; a ping and its pong are about 75 symbols each (bench: 640 ms at SF9)
+    return Math.round(2 * 75 * sym * (L.cr + 3) / 8 + 30);
+  }
+  function loraPing(n) {
+    var L = loraNow(), e = loraUsable(L);
+    if (e) return { err: e };
+    var lo = st.lora || (st.lora = {}), rtt = loraRtt(L), peer = L.last_from || 'halow-router-9a1c', replies = [], sum = 0;
+    for (var i = 0; i < n; i++) {
+      var x = rtt + ((i * 7) % 13) - 6;
+      sum += x;
+      replies.push({ seq: (lo.seq = (lo.seq || 0) + 1), from: peer, rtt_ms: x, rssi: -48.5, snr: L.modem === 'flrc' ? 0 : 11.25,
+                     peer_rssi: -47, peer_snr: L.modem === 'flrc' ? 0 : 11.5 });
+    }
+    lo.pingSent = (lo.pingSent || 0) + n; lo.pingOk = (lo.pingOk || 0) + n; lo.lastRtt = replies[n - 1].rtt_ms;
+    lo.tx = (lo.tx || 0) + n; lo.rx = (lo.rx || 0) + n;
+    persist();
+    return { ms: n * rtt, body: { replies: replies, sent: n, received: n, avg_rtt_ms: Math.round(sum / n) } };
+  }
+  function loraCmd(peerIn, cmd) {   // loraLinkCmd()
+    var L = loraNow(), e = loraUsable(L);
+    if (e) return { err: e };
+    if (L.mode !== 'link') return { err: 'link commands need lora.mode link' };
+    if (['status', 'reboot', 'halow'].indexOf(cmd) < 0) return { err: 'command must be status, reboot or halow' };
+    var pe = (L.link.peers || []).filter(function (x) { return x.node_id === String(peerIn).toUpperCase() || x.name === peerIn; })[0];
+    if (!pe) return { err: "no link peer '" + peerIn + "' (node id or name of a unit whose beacons we heard)" };
+    var ok = true, text;
+    if (cmd === 'status')
+      text = 'HaLow ' + (pe.halow_up ? 'up' : 'down') + ', uplink ' + (pe.wan_up ? pe.wan : 'down') + ', up ' + pe.uptime_s + ' s, fw ' + pe.fw;
+    else if (!pe.remote_cmds) { ok = false; text = 'remote commands are off on this unit (lora.link.remote_cmds)'; }
+    else if (cmd === 'reboot') text = 'rebooting';
+    else if (pe.role === 'remote') text = 'HaLow reconnecting';
+    else { ok = false; text = 'not a HaLow client'; }
+    var lo = st.lora || (st.lora = {}), rtt = L.modem === 'flrc' ? 17 + (lo.cmds || 0) % 5 : loraRtt(L) * 2 + 80;
+    lo.cmds = (lo.cmds || 0) + 1; lo.tx = (lo.tx || 0) + 2; lo.rx = (lo.rx || 0) + 2;
+    persist();
+    return { ms: rtt + 300, body: { peer: pe.name, node_id: pe.node_id, command: cmd, ok: ok, reply: text, rtt_ms: rtt, rssi: pe.rssi } };
   }
 
   // ---------------------------------------------------------------- online update (fwupdate.cpp)
@@ -222,6 +276,12 @@
           return res && res.ok === false ? err(res.error, res.status || 400) : json(res);
         });
         case '/api/log': return r({ status: 200, type: 'text/plain', body: st.log.join('\n') + '\n' });
+        case '/api/lora/ping': {   // count 1-5; blocks like /api/ping
+          var cn = q.has('count') ? parseInt(q.get('count'), 10) || 0 : 1;
+          if (cn < 1 || cn > 5) return r(err('count must be 1-5'));
+          var lp = loraPing(cn);
+          return lp.err ? wait(300).then(function () { return err(lp.err); }) : wait(lp.ms).then(function () { return json(lp.body); });
+        }
         case '/api/fwup':
           if (PROV) return r(err('not available before flashing', 409));
           return r(json(fwupStatus()));
@@ -258,6 +318,19 @@
           log('web: configuration saved' + (apply ? ', rebooting to apply' : ' (applies at next reboot)'));
           if (apply) reboot('software', '', 'config'); else persist();
           return r(ok(apply ? 'saved' : 'saved, applies at next reboot', apply));
+        }
+        case '/api/lora/cmd': {   // the backup link: a command on another unit
+          var f = new URLSearchParams(typeof body === 'string' ? body : '');
+          var lc = loraCmd(f.get('peer') || q.get('peer') || '', f.get('cmd') || q.get('cmd') || '');
+          if (lc.err) return wait(400).then(function () { return err(lc.err, 409); });
+          if (lc.body.command === 'reboot' || lc.body.command === 'halow') log('lora link: ' + lc.body.command + ' sent to ' + lc.body.peer);
+          return wait(lc.ms).then(function () { return json(lc.body); });
+        }
+        case '/api/lora/advert': {   // MeshCore: send our advert now
+          var la = loraNow();
+          if (la.mode !== 'meshcore' || la.state !== 'ready') return r(err('MeshCore is not running (lora.mode meshcore, and the radio ready)', 409));
+          st.lora = st.lora || {}; st.lora.adverts = (st.lora.adverts || 0) + 1; persist();
+          return r(json({ ok: true }));
         }
         case '/api/log/clear': st.log = []; persist(); return r(ok());
         case '/api/reboot':
@@ -365,7 +438,8 @@
     if (!isApi(url)) return realFetch ? realFetch(input, init) : Promise.reject(new TypeError('fetch unavailable'));
     init = init || {};
     var method = (init.method || 'GET').toUpperCase();
-    var body = typeof init.body === 'string' ? init.body : '';
+    var body = typeof init.body === 'string' ? init.body
+             : typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams ? init.body.toString() : '';
     return handle(method, url, body).then(function (x) {
       return new Response(x.body, { status: x.status, headers: { 'Content-Type': x.type, 'Cache-Control': 'no-store' } });
     });

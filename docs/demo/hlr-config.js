@@ -25,6 +25,11 @@
  *   usbDefaultThird(mac)         N of a unit's default USB LAN 192.168.N.0/24 (configUsbThirdForMac)
  *   sampleMac(board)             the demo unit's factory MAC (ESP_MAC_WIFI_STA)
  *   baseWdMinMinutes(cfg)        the shortest WAN watchdog other than off with BASEs listed (configBaseWdMinMinutes)
+ *   loraChip(board)              'LR2021' (rc32) or 'SX1262' (xiao)
+ *   loraRf(cfg, board, chan)     the radio settings lora.mode uses (lora.cpp loraRf); chan = HaLow channel
+ *                                {centre, width} in kHz for the 902-928 MHz band-edge choice, or null
+ *   loraRegion(code), loraMaxDbm(region, freqKhz, bwHz)  the LoRa frequency plan (lora.cpp kRegions)
+ * LoRa validation (loraValidate) and its repair step are ported from lora.cpp: KEEP IN SYNC too.
  * board is 'rc32' (all features) or 'xiao' (HaLow off/sta, US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet,
  * USB LAN). backend is the HaLow backend: 'heltec' (default; up to 3 uplinks) or 'morse' (HaLow off/sta,
  * one uplink); the XIAO always runs 'morse'.
@@ -68,6 +73,143 @@
   function regionAllowed(board, r) { return board !== 'xiao' || XIAO_REGIONS.indexOf(r) >= 0; }
   function boardHasWifi(board) { return board !== 'xiao'; }
   function boardHasEth(board) { return board !== 'xiao'; }
+
+  // ---- LoRa (lora.cpp: kRegions, kMcPresets, flrcBwKhz, loraRf, loraValidate) ----
+  // The RC32 carries an LR2021 (LoRa + FLRC), the XIAO an SX1262 (LoRa only).
+  function loraChip(board) { return board === 'xiao' ? 'SX1262' : 'LR2021'; }
+  // code: [loKhz, hiKhz, defKhz, maxDbm, hpLoKhz, hpHiKhz, hpMaxDbm]
+  var LORA_REGIONS = {
+    US: [902000, 928000, 925000, 22, 0, 0, 0], CA: [902000, 928000, 925000, 22, 0, 0, 0],
+    AU: [915000, 928000, 925000, 22, 0, 0, 0], NZ: [915000, 928000, 925000, 22, 0, 0, 0],
+    EU: [863000, 870000, 869525, 14, 869400, 869650, 22], GB: [863000, 870000, 869525, 14, 869400, 869650, 22],
+    IN: [865000, 867000, 866000, 22, 0, 0, 0], JP: [920600, 923400, 922000, 13, 0, 0, 0], KR: [920900, 923300, 922100, 14, 0, 0, 0]
+  };
+  // MeshCore radio presets: [freqKhz, bwHz, sf, cr, name]
+  var MC_PRESETS = {
+    US: [910525, 62500, 7, 5, 'MeshCore USA/Canada'], CA: [910525, 62500, 7, 5, 'MeshCore USA/Canada'],
+    EU: [869618, 62500, 8, 8, 'MeshCore EU/UK (narrow)'], GB: [869618, 62500, 8, 8, 'MeshCore EU/UK (narrow)'],
+    AU: [915800, 250000, 10, 5, 'MeshCore Australia'], NZ: [917375, 250000, 11, 5, 'MeshCore New Zealand'],
+    IN: [866000, 250000, 10, 5, 'IN (no MeshCore preset)'], JP: [922000, 125000, 10, 5, 'JP (no MeshCore preset)'],
+    KR: [922100, 125000, 10, 5, 'KR (no MeshCore preset)']
+  };
+  function loraRegion(code) {
+    var r = Object.prototype.hasOwnProperty.call(LORA_REGIONS, code) ? LORA_REGIONS[code] : null;
+    return r && { lo: r[0], hi: r[1], def: r[2], max: r[3], hpLo: r[4], hpHi: r[5], hpMax: r[6] };
+  }
+  function flrcBwKhz(kbps) {
+    return { 260: 444, 325: 444, 520: 769, 650: 888, 1040: 1333, 1300: 1333, 2080: 2222, 2600: 2666 }[kbps] || 0;
+  }
+  function loraMaxDbm(r, f, bwHz) {   // the higher limit of a sub-band only when the whole signal is inside it
+    var half = Math.floor((Math.floor(bwHz / 2) + 999) / 1000);
+    return r.hpLo && f >= r.hpLo + half && f + half <= r.hpHi ? r.hpMax : r.max;
+  }
+  function khzStr(hz) { return hz % 1000 ? (hz / 1000).toFixed(1) : String(hz / 1000); }
+  // The radio settings the current lora.mode uses. chan: {centre, width} (kHz) of the HaLow channel,
+  // or null (not known here: the 902-928 MHz automatic frequency then falls back to the default,
+  // which validates the same way as either band edge).
+  function loraRf(c, board, chan) {
+    var l = c.lora, r = loraRegion(c.halow.region);
+    var rf = { mode: l.mode, flrc: false, freqKhz: 0, bwHz: 0, sf: 0, cr: 0, flrcKbps: 0, dbm: l.tx_dbm, syncWord: l.sync_word, preset: '' };
+    if (l.mode === 'meshcore') {
+      var p = Object.prototype.hasOwnProperty.call(MC_PRESETS, c.halow.region) ? MC_PRESETS[c.halow.region] : null;
+      var m = l.meshcore, mbw = Math.round(m.bw_khz * 1000);
+      rf.syncWord = 0x12;
+      rf.freqKhz = m.freq_khz ? m.freq_khz : p ? p[0] : 0;
+      rf.bwHz = mbw ? mbw : p ? p[1] : 125000;
+      rf.sf = m.sf ? m.sf : p ? p[2] : 10;
+      rf.cr = m.cr ? m.cr : p ? p[3] : 5;
+      if (p && !(m.freq_khz && mbw && m.sf && m.cr)) rf.preset = p[4];
+      rf.ok = !!(rf.freqKhz && r);
+      return rf;
+    }
+    if (l.mode === 'link' && (l.link.modem === 'flrc' || (l.link.modem === 'auto' && board !== 'xiao'))) {
+      rf.flrc = true;
+      rf.flrcKbps = l.link.flrc_kbps;
+      rf.bwHz = flrcBwKhz(l.link.flrc_kbps) * 1000;
+    } else {
+      rf.bwHz = l.bw_khz * 1000;
+      rf.sf = l.sf;
+      rf.cr = l.cr;
+    }
+    rf.ok = !!r;
+    if (l.freq_khz) { rf.freqKhz = l.freq_khz; return rf; }
+    if (!r) { rf.ok = false; return rf; }
+    if (r.hi === 928000 && chan) {
+      var half = Math.floor(rf.bwHz / 2000) + 100, lo = r.lo + half, hi = r.hi - half;
+      rf.freqKhz = chan.centre - lo > hi - chan.centre ? lo : hi;
+    } else {
+      rf.freqKhz = l.mode === 'link' ? (r.hpLo ? 868300 : r.def) : r.def;
+    }
+    return rf;
+  }
+  // GPIOs LoRa may not use: RC32 the Ethernet set; XIAO the Seeed HaLow module's control pins
+  // (RESET_N 1, WAKE 2, IRQ 3, CS 4, BUSY 5), BOOT 0, USB 19/20, flash/PSRAM 26-37
+  var LORA_RESERVED = {
+    rc32: [[0, 1, 3, 8, 9, 10, 11, 12, 13, 14, 19, 20, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+           'HaLow 1,3,8-14, BOOT 0, USB 19/20, flash/PSRAM 26-37'],
+    xiao: [[0, 1, 4, 3, 2, 5, 19, 20, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37],
+           'HaLow module control pins, BOOT 0, USB 19/20, flash/PSRAM 26-37']
+  };
+  var XIAO_SPI = { sck: 7, mosi: 9, miso: 8 };   // the HaLow module's bus (CONFIG_MM_SPI_*)
+  function loraValidate(c, board) {
+    var l = c.lora, e = c.eth, i, j;
+    if (!l.enabled) return '';
+    var r = loraRegion(c.halow.region);
+    if (!r) return 'LoRa has no frequency plan for HaLow region ' + c.halow.region;
+    var rf = loraRf(c, board, null);
+    if (l.mode !== 'meshcore' && !rf.flrc && l.bw_khz !== 125 && l.bw_khz !== 250 && l.bw_khz !== 500) return 'LoRa bandwidth must be 125, 250 or 500 kHz';
+    if (l.mode === 'link') {
+      if (board === 'xiao' && l.link.modem === 'flrc') return 'the SX1262 has no FLRC modem: lora.link.modem must be lora (or auto)';
+      if (rf.flrc && !flrcBwKhz(l.link.flrc_kbps)) return 'lora.link.flrc_kbps must be 260, 325, 520, 650, 1040, 1300, 2080 or 2600';
+      var kl = u8len(l.link.key);
+      if (kl && kl < 8) return 'lora.link.key must be at least 8 characters (or empty: derived from the HaLow SSID and password)';
+      if (!kl && !c.halow.pass) return 'the LoRa link needs a key (lora.link.key) when the HaLow network is open';
+    }
+    var what = rf.flrc ? 'FLRC' : 'LoRa', f = rf.freqKhz, half = Math.floor((Math.floor(rf.bwHz / 2) + 999) / 1000);
+    if (f < r.lo + half || f > r.hi - half)
+      return what + ' frequency ' + f + ' kHz is outside region ' + c.halow.region + ' (' + (r.lo + half) + '-' + (r.hi - half) +
+             ' kHz at ' + khzStr(rf.bwHz) + ' kHz bandwidth)';
+    var mx = loraMaxDbm(r, f, rf.bwHz);
+    if (l.tx_dbm > mx) return 'LoRa TX power ' + l.tx_dbm + ' dBm is above the ' + mx + ' dBm limit for region ' + c.halow.region + ' at ' + f + ' kHz';
+    var p = l.pins, res = LORA_RESERVED[board === 'xiao' ? 'xiao' : 'rc32'];
+    if (board === 'xiao') {
+      if (p.sck !== XIAO_SPI.sck || p.mosi !== XIAO_SPI.mosi || p.miso !== XIAO_SPI.miso)
+        return "LoRa shares the HaLow module's SPI bus: its SCK/MOSI/MISO must be 7/9/8";
+    } else if (l.irq_dio !== 7 && l.irq_dio !== 8 && l.irq_dio !== 11) {
+      return 'LoRa IRQ DIO must be 7, 8 or 11 (the DIOs the Core2021 module breaks out)';
+    }
+    var pins = [p.nss, p.rst, p.busy, p.irq, p.sck, p.mosi, p.miso, p.rxen];
+    var pn = ['NSS', 'RESET', 'BUSY', 'IRQ', 'SCK', 'MOSI', 'MISO', 'RXEN'];
+    for (i = 0; i < 8; i++) {
+      var g = pins[i];
+      if (i === 7 && g < 0) continue;   // no RF switch pin
+      var bad = g < 0 || g > 48 || (g >= 22 && g <= 25);
+      if (!(board === 'xiao' && i >= 4 && i <= 6) && res[0].indexOf(g) >= 0) bad = true;
+      if (bad) return 'LoRa ' + pn[i] + ' pin ' + g + ' is reserved (' + res[1] + ') or invalid';
+      for (j = 0; j < i; j++) if (g === pins[j]) return 'LoRa ' + pn[i] + ' and ' + pn[j] + ' use the same GPIO';
+    }
+    if (e.mode !== 'off' && e.chip === 'w5100')
+      return 'LoRa cannot share the SPI bus with a W5100 (it never releases MISO): use a W5500, or turn Ethernet off';
+    if (e.mode !== 'off') {
+      var ep = e.pins;
+      if (p.sck !== ep.sck || p.mosi !== ep.mosi || p.miso !== ep.miso)
+        return 'LoRa shares the SPI bus with Ethernet: its SCK/MOSI/MISO must be the Ethernet ones (' + ep.sck + '/' + ep.mosi + '/' +
+               ep.miso + ') while Ethernet is on';
+      var eps = [ep.cs, ep.rst, ep['int']], en = ['CS', 'RST', 'INT'];
+      for (i = 0; i < 4; i++)
+        for (j = 0; j < 3; j++)
+          if (eps[j] >= 0 && pins[i] === eps[j]) return 'LoRa ' + pn[i] + ' and Ethernet ' + en[j] + ' use the same GPIO ' + pins[i];
+    }
+    return '';
+  }
+  function loraDefaults(board) {
+    var x = board === 'xiao';
+    return { enabled: false, mode: 'ping', freq_khz: 0, tx_dbm: 14, sf: 9, bw_khz: 125, cr: 5, sync_word: 0x12, spi_mhz: 8, irq_dio: 11,
+             pins: x ? { nss: 41, rst: 42, busy: 40, irq: 39, sck: 7, mosi: 9, miso: 8, rxen: 38 }
+                     : { nss: 5, rst: 6, busy: 16, irq: 17, sck: 41, mosi: 40, miso: 38, rxen: -1 },
+             link: { modem: 'auto', flrc_kbps: 260, key: '', beacon_s: 10, remote_cmds: true },
+             meshcore: { freq_khz: 0, bw_khz: 0, sf: 0, cr: 0, bridge: true, advert_h: 12, name: '' } };
+  }
 
   // ---- small C-string helpers ----
 
@@ -367,6 +509,7 @@
                // several gateways on one mesh: the only gateway; a mesh point follows them when several announce
                mesh_gw_id: 0, mesh_prio: 5, mesh_select: 'auto', mesh_failback_s: 60 },
       usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(usbDefaultThird(SAMPLE_MAC[board])) },
+      lora: loraDefaults(board),
       port_forwards: []
     };
     if (backendOf(board, backend) === 'morse') {
@@ -456,7 +599,7 @@
 
   function toJson(cin, includeSecrets) {
     var c = canon(cin, looksXiao(cin) ? 'xiao' : 'rc32');
-    var s = c.sys, e = c.eth, f = c.wifi, h = c.halow, u = c.usb;
+    var s = c.sys, e = c.eth, f = c.wifi, h = c.halow, u = c.usb, lo = c.lora;
     var peers = [], bases = [], names = [];
     for (var i = 0; i < 4; i++) peers.push(h.mesh_peers && typeof h.mesh_peers[i] === 'string' ? h.mesh_peers[i] : '');
     for (i = 0; i < HLR_BASES; i++) {
@@ -481,6 +624,14 @@
                failback: !!h.failback, fail_s: h.fail_s, mesh_gw_id: h.mesh_gw_id, mesh_prio: h.mesh_prio,
                mesh_select: String(h.mesh_select), mesh_failback_s: h.mesh_failback_s },
       usb: { mode: u.mode, offer_gateway: !!u.offer_gateway, lan: lanToJson(u.lan) },
+      lora: { enabled: !!lo.enabled, mode: lo.mode, freq_khz: lo.freq_khz, tx_dbm: lo.tx_dbm, sf: lo.sf, bw_khz: lo.bw_khz, cr: lo.cr,
+              sync_word: lo.sync_word, spi_mhz: lo.spi_mhz, irq_dio: lo.irq_dio,
+              pins: { nss: lo.pins.nss, rst: lo.pins.rst, busy: lo.pins.busy, irq: lo.pins.irq, sck: lo.pins.sck, mosi: lo.pins.mosi,
+                      miso: lo.pins.miso, rxen: lo.pins.rxen },
+              link: { modem: lo.link.modem, flrc_kbps: lo.link.flrc_kbps, key: lo.link.key, beacon_s: lo.link.beacon_s,
+                      remote_cmds: !!lo.link.remote_cmds },
+              meshcore: { freq_khz: lo.meshcore.freq_khz, bw_khz: lo.meshcore.bw_khz, sf: lo.meshcore.sf, cr: lo.meshcore.cr,
+                          bridge: !!lo.meshcore.bridge, advert_h: lo.meshcore.advert_h, name: lo.meshcore.name } },
       port_forwards: (c.port_forwards || []).map(function (p) {
         return { enabled: !!p.enabled, name: p.name, proto: p.proto === 'udp' ? 'udp' : 'tcp', ext_port: p.ext_port,
                  ip: ipNorm(p.ip), port: p.port };
@@ -690,6 +841,7 @@
           if (pins[i] >= 0 && pins[i] === pins[j]) return 'Ethernet ' + pn[i] + ' and ' + pn[j] + ' use the same GPIO';
       }
     }
+    if ((v = loraValidate(c, board))) return v;
     var pf = c.port_forwards;
     for (i = 0; i < pf.length; i++) {
       var p = pf[i], udp = p.proto === 'udp';
@@ -727,6 +879,7 @@
   var WIFI_MODES = ['off', 'ap', 'sta', 'apsta'];
   var ETH_MODES = ['off', 'wan', 'lan'];
   var USB_MODES = ['off', 'lan'];
+  var LORA_MODES = ['ping', 'link', 'meshcore'];
   var ETH_CHIPS = ['auto', 'w5500', 'w5100'];
   function modeFrom(list, s) { var l = asciiLower(s); return list.indexOf(l) >= 0 ? l : null; }
   // halow.bases / halow.base_names: an array of at most HLR_BASES strings
@@ -1022,6 +1175,54 @@
       if (ok) getBool(o, 'offer_gateway', c.usb, 'offer_gateway');
       ok = ok && lanFromJson(item(o, 'lan'), c.usb.lan);
     }
+    if (ok && (o = item(root, 'lora'))) {
+      var L = c.lora;
+      if (!isObj(o)) { err = 'lora must be an object'; ok = false; }
+      if (ok) getBool(o, 'enabled', L, 'enabled');
+      if (ok && item(o, 'mode') && jstr(o, 'mode') === null) { err = 'lora.mode must be a string'; ok = false; }
+      if (ok && (s = jstr(o, 'mode')) !== null) {
+        if ((v = modeFrom(LORA_MODES, s)) !== null) L.mode = v;
+        else { err = "lora.mode: unknown value '" + s + "' (ping, link or meshcore)"; ok = false; }
+      }
+      ok = ok && getNum(o, 'freq_khz', L, 'freq_khz', 0, 960000) && getNum(o, 'tx_dbm', L, 'tx_dbm', -9, 22) &&
+           getNum(o, 'sf', L, 'sf', 5, 12) && getNum(o, 'bw_khz', L, 'bw_khz', 125, 500) &&
+           getNum(o, 'cr', L, 'cr', 5, 8) && getNum(o, 'sync_word', L, 'sync_word', 0, 255) &&
+           getNum(o, 'spi_mhz', L, 'spi_mhz', 1, 16) && getNum(o, 'irq_dio', L, 'irq_dio', 5, 11);
+      if (ok && L.freq_khz && L.freq_khz < 150000) { err = 'lora.freq_khz must be 0 (auto) or a frequency in kHz'; ok = false; }
+      var lp = item(o, 'pins');
+      if (ok && isObj(lp)) {
+        ok = ['nss', 'rst', 'busy', 'irq', 'sck', 'mosi', 'miso', 'rxen'].every(function (k) { return getNum(lp, k, L.pins, k, -1, 48); });
+      }
+      var ll = item(o, 'link');
+      if (ok && ll && !isObj(ll)) { err = 'lora.link must be an object'; ok = false; }
+      if (ok && ll) {
+        ok = getNum(ll, 'flrc_kbps', L.link, 'flrc_kbps', 260, 2600) && getNum(ll, 'beacon_s', L.link, 'beacon_s', 5, 600);
+        getStr(ll, 'key', L.link, 'key', 33);
+        if (ok && item(ll, 'modem')) {
+          var mv = jstr(ll, 'modem');
+          if (mv === 'auto' || mv === 'flrc' || mv === 'lora') L.link.modem = mv;
+          else { err = 'lora.link.modem must be auto, flrc or lora'; ok = false; }
+        }
+        getBool(ll, 'remote_cmds', L.link, 'remote_cmds');
+      }
+      var lm = item(o, 'meshcore');
+      if (ok && lm && !isObj(lm)) { err = 'lora.meshcore must be an object'; ok = false; }
+      if (ok && lm) {
+        var M = L.meshcore;
+        ok = getNum(lm, 'freq_khz', M, 'freq_khz', 0, 960000) && getNum(lm, 'sf', M, 'sf', 0, 12) &&
+             getNum(lm, 'cr', M, 'cr', 0, 8) && getNum(lm, 'advert_h', M, 'advert_h', 0, 168);
+        var bwi = item(lm, 'bw_khz', true);
+        if (ok && bwi) {
+          var bv = bwi.t === 'n' ? bwi.v : -1;
+          if (bv !== 0 && bv !== 62.5 && bv !== 125 && bv !== 250 && bv !== 500) { err = 'lora.meshcore.bw_khz must be 0 (preset), 62.5, 125, 250 or 500'; ok = false; }
+          else M.bw_khz = bv;
+        }
+        if (ok && M.freq_khz && M.freq_khz < 150000) { err = 'lora.meshcore.freq_khz must be 0 (preset) or a frequency in kHz'; ok = false; }
+        if (ok && ((M.sf && M.sf < 5) || (M.cr && M.cr < 5))) { err = 'lora.meshcore: sf must be 0 (preset) or 5-12, cr 0 (preset) or 5-8'; ok = false; }
+        getBool(lm, 'bridge', M, 'bridge');
+        getStr(lm, 'name', M, 'name', 24);
+      }
+    }
     if (ok && (o = item(root, 'port_forwards')) && o.t === 'a') {
       var n = o.v.length;
       if (n > MAX_PORT_FORWARDS) { err = 'too many port forwards (max ' + MAX_PORT_FORWARDS + ')'; ok = false; }
@@ -1235,6 +1436,13 @@
                          : 'gateway selection turned off on this mesh point (it needs the DNS proxy)');
             }
           }
+          // LoRa: a stored setting that does not validate turns LoRa off instead of costing other
+          // settings in steps 1-4
+          var el = t.lora.enabled ? loraValidate(t, board) : '';
+          if (el) {
+            jsonSet(jsonSection(root, 'lora'), 'enabled', { t: 'b', v: false });
+            addFix('LoRa turned off (' + el + ')');
+          }
         }
         if (!fixed) continue;
       }
@@ -1383,4 +1591,8 @@
   HLR.halowBases = function (c) { return halowBases(c); };
   HLR.halowDefaultCreds = function (c) { return halowDefaultCreds(c); };
   HLR.baseWdMinMinutes = function (c) { return baseWdMinMinutes(c); };
+  HLR.loraChip = function (board) { return loraChip(boardOf(board)); };
+  HLR.loraRf = function (c, board, chan) { return loraRf(canon(c, boardOf(board)), boardOf(board), chan); };
+  HLR.loraRegion = function (code) { return loraRegion(code); };
+  HLR.loraMaxDbm = function (r, f, bwHz) { return loraMaxDbm(r, f, bwHz); };
 })();
