@@ -319,6 +319,29 @@ results.jsonl).
 - **Not tested:** range, a W5500 sharing the SPI bus with LoRa (neither RC32 has one; with Ethernet on and no
   chip LoRa starts normally), HaLow throughput while LoRa transmits, the Elecrow XIAO with a LoRa module.
 
+## v1.6.0 runs (2026-12-08)
+
+USB uplink, with a Galaxy S10 (SM-G973F, Android 12, Magisk root, stock kernel) running a pre-release build of
+SegAP 1.3, and two RC32s (Heltec backend), DD60 and DDC4, one at a time on the phone's USB-C port. Pre-release
+builds of 1.6.0 (the same code, version string 1.5.0). Bench runs, not the hardware-in-the-loop suite (no
+entries in results.jsonl).
+
+| Test | Result |
+|---|---|
+| Update over v1.5.0 over USB (app at `0x10000`) | Both units: settings kept. DDC4 (an older 1.5.0 build) gained the `gps` and `battery` sections and `usb.wan_admin` at their defaults |
+| USB LAN (`usb.mode` `lan`), phone as DHCP client | The phone got 192.168.240.100/24 from DD60 and 192.168.229.100/24 from DDC4 (still on 1.5.0), about 4 s after plug-in |
+| Switch to the USB uplink from SegAP (console `config set` with `usb.mode` `wan` and a static `wan.ifs.usb` 10.48.2.2/24, gateway 10.48.2.1) | `OK saved, rebooting`; the link was up about 4 s after the unit came back on USB; ping about 2 ms. `uplinks`: usb healthy, `inet_ok` true (internet through the phone's Wi-Fi), as backup (prio 2) behind the Wi-Fi client uplink. `/api/status` answered the phone at 10.48.2.2 (`usb.wan_admin`) |
+| Host-side names on the S10 | Uplink mode: `usb0` (locally administered MAC), ignored by Android. LAN mode: `eth0` (universal MAC); Android's EthernetTracker noticed it (cable notification) but did not start its own DHCP or network on it |
+| Wi-Fi turned off from the API, USB uplink the only uplink, Ethernet off | Before the fix: `assert failed: xQueueSemaphoreTake queue.c:1653 (( pxQueue ))` about 3 s after every boot (backtrace through `MDNS.begin` -> `mdns_init` -> `esp_netif_get_handle_from_ifkey`; esp_netif never initialised), 3 crashes -> USB safe mode (303A:1001), still crashing there. After the fix (a0308cf): normal boot, USB uplink up, mDNS up at 5 s, no reset in 170 s |
+| Builds | rc32-heltec, rc32-morse, xiao-morse and xiao-elecrow compile (release images: `-Clean`); `check_validate_parity.js` 147/147; `flasher_test.js` 92/92; `clients_table_test.js` passed |
+| Web UI against the mock server (Microsoft Edge, Playwright) | `ui_smoke.py` 16/16, including the `--usb-wan` mock and the XIAO (no *Uplink (WAN)* option, `usb.mode` `wan` refused with 400) |
+
+- **Not tested:** the release images themselves on a board (the units ran the same code built before the version
+  bump), the GPS hat and the battery measurement, the web flasher's license restore on a board, the USB uplink
+  with DHCP or with a PC as the host (a PC was the host only while checking the fix), failover to and from the
+  USB uplink, two RC32s on one phone at once, the XIAO boards, `hil.py` (its `usbwan` group needs
+  `HIL_USB_WAN=1` and a USB host acting as the gateway), the web UI against a real unit in a browser.
+
 ## Files
 
 - `tests/hil.py`: the hardware test suite (18 groups). `tests/stall.py`: AP-reboot recovery test.

@@ -1,40 +1,49 @@
 # Changelog
 
-## Unreleased
+## v1.6.0 (2026-12-08)
+
+> **Downgrading to 1.5.x:** firmware up to 1.5.x refuses a config that names `usb` under `wan`, and
+> its boot repair then deletes the port forwards, Ethernet and every LAN and WAN address. With
+> `usb.mode` still `wan` it goes further: back to factory settings, keeping only the HaLow radio
+> settings, the Wi-Fi AP name and password and the admin login. A unit that never used the USB uplink
+> saves no such entry and loads on 1.5.x as it is. On a unit that did (SegAP's
+> *Phone is the router* included), first set `usb.mode` to `off` or `lan`, put `usb` last in
+> `wan.order` and reset `wan.ifs.usb` to the factory block (the console command is in the firmware
+> README's [USB uplink](firmware/README.md#usb-uplink-phone-as-the-router) section), then check that
+> `config` no longer names `usb` under `wan`. The new `gps`, `battery` and `usb.wan_admin` settings
+> are ignored by 1.5.x.
 
 ### Added
+- **USB uplink (RC32, Heltec backend)**: `usb.mode = "wan"` (*Uplink (WAN)* on Network → USB network)
+  makes the USB host the unit's router, for example an Android phone running
+  [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb). USB is a fourth uplink (`usb` in
+  `wan.order`, last by default; `wan.ifs.usb` with a static address or a DHCP client) with health
+  probes, failover, **Use now** and `uplink fault usb`. With `usb.wan_admin` (on by default) the USB
+  host itself may open the web UI at the unit's USB address without remote admin: only connections
+  to the USB uplink address from the uplink's gateway. The host side of the link gets a locally
+  administered MAC, so Linux and Android name it `usbN` and Android's Ethernet service leaves it to
+  the app. The uplink watchdog pauses while USB is the only uplink in use. The XIAO and the RC32
+  Morse build refuse the mode ("USB uplink needs the Heltec HaLow backend"). `/api/status` has
+  `sys.caps.usb_modes` (the modes a build accepts), `sys.mac`, `sys.default_pass` and, in `wan` mode,
+  the uplink's `usb.ip`, `mask`, `gw`, `dhcp` and `wan_admin`. Everything about the USB port, both
+  modes, the console and power: [docs/USB.md](docs/USB.md).
 - **Location (GPS)**: an optional GPS / GNSS receiver that sends NMEA over a serial line, such as
   the Heltec GPS hat on the RC32 header. On by default on the RC32 with the hat's pins (NMEA on GPIO 44,
   power switch GPIO 45); the bit rate is measured. With `gps.pins.rx` -1 the free header pins are
-  watched for serial traffic instead. The overview has a Location card (fix, position with a map link, altitude,
-  satellites, antenna, GPS time), and a new Location page has the details, the last NMEA sentences and
-  the settings. The clock is set from GPS time while NTP has not set it (`gps.set_clock`), so a
+  watched for serial traffic instead. The Overview has a Location card (fix, position with a map link,
+  altitude, satellites, antenna, GPS time), and a new Location page has the details, the last NMEA
+  sentences and the settings. GPS time sets the clock while NTP has not (`gps.set_clock`), so a
   network with no internet still gets the right time. Also in `status.gps`, `GET /api/gps` and the
   serial `gps [probe|raw|diag]`. Off on the XIAO (Seeed's L76K module on D6/D7 works when turned on).
 - **Battery status**: the RC32's VBAT (the GPS hat's battery port) is measured on GPIO 7 through its
-  4.9 divider, switched by GPIO 15. The overview has a Battery card with the voltage and an estimated
-  LiPo charge, and a warning is logged below about 10 %. Set on System → Battery (`battery.pin`, `divider`,
-  `ctrl_pin`); also in `status.battery` and the serial `battery [scan]`.
+  4.9 divider, switched by GPIO 15. The Overview has a Battery card with the voltage and an estimated
+  LiPo charge, and a warning is logged below about 10 %. Set on System → Battery (`battery.pin`,
+  `divider`, `ctrl_pin`); also in `status.battery` and the serial `battery [scan]`.
 - **Web flasher restores a lost RC32 HaLow license**: before writing, it reads the board's license
   area (0x7D0000). When that is blank, it looks the license up on Heltec's license site by the board's
-  chip ID (its MAC address) and writes it with the firmware. A license already on the board is never
-  touched. If Heltec has none, or the site can't be reached, the install goes ahead and the page says
-  how to enter the license by hand.
-- **USB uplink (RC32, Heltec backend)**: `usb.mode = "wan"` (*Uplink (WAN)* on Network → USB network)
-  makes the USB host, such as an Android phone running SegAP, the unit's router. The USB uplink is a
-  fourth uplink (`usb` in `wan.order`, default last, and `wan.ifs.usb` with a static address or a DHCP
-  client) with health probes, failover, **Use now** and `uplink fault usb`. With `usb.wan_admin` (on
-  by default) the USB host itself may open the web UI at the unit's USB address without remote admin.
-  The host side of the link gets a locally administered MAC, so Linux and Android name it `usbN` and
-  Android does not claim it as Ethernet. The uplink watchdog pauses while USB is the only uplink in
-  use. The XIAO and the RC32 Morse build refuse the mode ("USB uplink needs the Heltec HaLow
-  backend"); `sys.caps.usb_modes` lists the modes a build accepts. `/api/status` also has `sys.mac`,
-  `sys.default_pass` and, in `wan` mode, the uplink's `usb.ip` / `mask` / `gw` / `dhcp`. Before
-  downgrading to 1.5.x, set `usb.mode` to `off` or `lan`, put `usb` last in `wan.order` and reset
-  `wan.ifs.usb` to the factory block (the README's USB uplink section has the console command), then
-  check that the config no longer names `usb` under `wan`: only a config that does not use the USB
-  uplink at all is saved without it and loads on 1.5.x as it is. A unit SegAP ever set to *Phone is
-  the router* keeps its static `wan.ifs.usb` address and needs the reset.
+  chip ID (from its MAC address) and writes it with the firmware. A license already on the board is
+  never touched. If Heltec has none, or the site can't be reached, the install goes ahead and the page
+  says how to enter the license by hand.
 
 ### Fixed
 - **Web flasher erased the whole chip** on every install, deleting an RC32's Heltec HaLow license
@@ -43,10 +52,10 @@
   mean "never erase". The page now loads ESP Web Tools' install dialog up front and makes it never
   erase; if that cannot be applied, the manifests ask (erase unticked) instead of erasing. The
   setup guide's troubleshooting table shows how to write a lost license back.
-- **Boot loop with Wi-Fi and Ethernet both off** (RC32, Heltec backend): nothing set up esp_netif
-  (only Wi-Fi and Ethernet did), so a USB network adapter, or mDNS a few seconds after boot, hit
-  an assert and the unit restarted every few seconds; with USB on, it ended in USB safe mode.
-  Seen with a USB uplink after turning Wi-Fi off. esp_netif is now set up on every boot.
+- **Boot loop with Wi-Fi and Ethernet both off** (RC32, Heltec backend): only Wi-Fi and Ethernet set
+  up esp_netif, so with both off a USB network adapter, or mDNS a few seconds after boot, hit an
+  assert and the unit restarted every few seconds; with USB on, it ended in USB safe mode. Seen with a
+  USB uplink after turning Wi-Fi off. esp_netif is now set up on every boot.
 
 ## v1.5.0 (2026-12-07)
 
