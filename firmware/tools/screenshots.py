@@ -37,6 +37,7 @@ PAGES = [
     ("12-diagnostics", "tools", "ping+scan"),
     ("13-log", "log", None),
     ("14-usb-network", "usb", None),
+    ("15-location", "gps", None),
 ]
 
 

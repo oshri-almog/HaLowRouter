@@ -85,7 +85,7 @@ MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
 USB_WAN = False   # --usb-wan
 ADMIN_PASS = ["admin"]   # the running admin password (GET /api/config hides it): the factory one until changed
-FW = "1.5.0"
+FW = "1.6.0"
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {
@@ -1950,7 +1950,7 @@ if __name__ == "__main__":
             CFG["eth"]["mode"] = "off"
         CFG["usb"].update({"mode": "wan", "wan_admin": True})
         CFG["wan"]["ifs"]["usb"] = {**WAN_ADDR, "dhcp": False, "ip": "10.48.1.2", "mask": "255.255.255.0",
-                                    "gw": "10.48.1.1", "dns1": "10.48.1.1", "dns2": "8.8.8.8"}
+                                    "gw": "10.48.1.1", "dns1": "1.1.1.1", "dns2": "8.8.8.8"}
         if not MULTIWAN:   # the one uplink: the top-level wan keys are its copy
             CFG["wan"].update(CFG["wan"]["ifs"]["usb"])
         CFG["sys"]["dns_proxy"] = True

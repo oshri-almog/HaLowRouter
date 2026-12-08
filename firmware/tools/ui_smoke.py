@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Smoke test of the web UI's mesh gateway pieces (several gateways on one mesh) against mock_server.py.
+"""Smoke test of the web UI against mock_server.py: the mesh gateway pieces (several gateways on one
+mesh), and the USB uplink, Location and Battery pieces.
 
-Starts tools/mock_server.py on a free port in each mesh world and drives the UI in Microsoft Edge
+Starts tools/mock_server.py on a free port in each world and drives the UI in Microsoft Edge
 (or Chrome) through Playwright, as screenshots.py does:
 
   1. --mesh gw --mesh-conflict: the overview shows the conflict banner ("is also announced by") and
@@ -9,6 +10,11 @@ Starts tools/mock_server.py on a free port in each mesh world and drives the UI 
      to .2 with the pool .125-.149, DHCP and NAT on, and turn the DNS proxy on.
   2. --mesh point: "Use" in gateway 2's row posts /api/mesh/use?gw=2 (200); the HaLow card then
      says "pinned" and gateway 2 is "selected". "Auto" posts gw=auto (200) and the card says "auto".
+  3. --usb-wan: the WAN card names USB; the USB card shows the uplink with its gateway 10.48.1.1;
+     the Location and Battery cards are shown; the USB page offers "Uplink (WAN)"; WAN / Uplinks
+     has the USB row with the static address 10.48.1.2.
+  4. --board xiao: the USB page has no "Uplink (WAN)" (caps.usb_modes) and POST usb.mode "wan" is
+     refused (400).
 
 One PASS/FAIL line per check; exits 0 only if every check passed.
 
@@ -58,11 +64,12 @@ def mock(args):
     raise SystemExit(f"mock server {' '.join(args)} did not start")
 
 
-def open_ui(br, url):
+def open_ui(br, url, mesh=True):
     pg = br.new_context(viewport={"width": 1280, "height": 900}).new_page()
     pg.goto(url + "/")
     pg.wait_for_selector("#p-status:not(.hide)")
-    pg.wait_for_function("typeof S !== 'undefined' && S && S.halow && S.halow.mesh")
+    if mesh:
+        pg.wait_for_function("typeof S !== 'undefined' && S && S.halow && S.halow.mesh")
     return pg
 
 
@@ -110,13 +117,50 @@ def point_world(br):
         srv.terminate()
 
 
+def usb_wan_world(br):
+    srv, url = mock(["--usb-wan"])
+    try:
+        pg = open_ui(br, url, mesh=False)
+        pg.wait_for_function("document.querySelector('#stUsb').innerText.includes('10.48.1.1')", timeout=5000)
+        check("usb-wan: the WAN card names USB", "USB" in pg.inner_text("#stWan"), pg.inner_text("#stWan"))
+        check("usb-wan: the USB card shows the uplink", "wan" in pg.inner_text("#stUsb"), pg.inner_text("#stUsb"))
+        check("usb-wan: the Location card shows a position", "Position" in pg.inner_text("#stGps"), pg.inner_text("#stGps"))
+        check("usb-wan: the Battery card is shown", pg.is_visible("#stBatCard") and "V" in pg.inner_text("#stBat"),
+              pg.inner_text("#stBat"))
+        pg.evaluate("go('usb')")
+        pg.wait_for_selector("#p-usb:not(.hide)")
+        v = pg.eval_on_selector('[data-k="usb.mode"]', "e => e.value")
+        check("usb-wan: the USB page is on Uplink (WAN)", v == "wan", v)
+        pg.evaluate("go('wan')")
+        pg.wait_for_selector("#p-wan:not(.hide)")
+        ip = pg.eval_on_selector('[data-k="wan.ifs.usb.ip"]', "e => e.value")
+        check("usb-wan: WAN / Uplinks has the USB row", ip == "10.48.1.2", ip)
+    finally:
+        srv.terminate()
+
+
+def xiao_world(br):
+    srv, url = mock(["--board", "xiao"])
+    try:
+        pg = open_ui(br, url, mesh=False)
+        pg.evaluate("go('usb')")
+        pg.wait_for_selector("#p-usb:not(.hide)")
+        opts = pg.eval_on_selector_all('[data-k="usb.mode"] option', "o => o.map(x => x.value)")
+        check("xiao: no Uplink (WAN) on the USB page", "wan" not in opts, str(opts))
+        st = pg.evaluate("""fetch('/api/config', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({usb: {mode: 'wan'}})}).then(r => r.status)""")
+        check("xiao: POST usb.mode wan -> 400", st == 400, str(st))
+    finally:
+        srv.terminate()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--channel", default="msedge", help="installed browser to drive: msedge or chrome")
     a = ap.parse_args()
     with sync_playwright() as p:
         br = p.chromium.launch(channel=a.channel)
-        for world in (gw_world, point_world):
+        for world in (gw_world, point_world, usb_wan_world, xiao_world):
             try:
                 world(br)
             except Exception as e:   # a timeout or a missing element fails the world, not the run

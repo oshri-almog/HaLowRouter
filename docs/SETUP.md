@@ -195,10 +195,12 @@ Ethernet or LoRa to other pins, or cut those two lines on the GPS hat.
    passwords, TX power, BASEs, uplinks, LANs, port forwarding, admin login...). Only the settings you
    change are written; the board keeps its own MAC-based hostname, Wi-Fi name and USB subnet.
 4. Connect the board over USB-C, click **Connect & install** and pick its serial port. The page never
-   erases the whole flash: that would also erase the RC32's HaLow license.
+   erases the whole flash: that would also erase the RC32's HaLow license. If an RC32's license is
+   already gone (it stops at `Please provide a correct license!`), the page looks it up at Heltec by
+   the board's chip ID and writes it back with the firmware.
 5. If an RC32 doesn't connect, put it in download mode: hold **BOOT**, tap **RST**, release
    **BOOT**, and try again. Press **RST** after flashing in that case.
-6. If the unit has the USB network on (a XIAO by default), its USB-Serial/JTAG port is gone. Press **Reboot for flashing**
+6. If the unit has the USB network or the USB uplink on (a XIAO by default), its USB-Serial/JTAG port is gone. Press **Reboot for flashing**
    (Network → USB network) in the web UI, or type `dfu` on the new serial port. The board reboots once
    with the USB network paused. Then connect to the port that comes back.
 
@@ -210,17 +212,17 @@ image use Option B.
 Download `HaLowRouter-vX.Y.Z-merged.bin` from the
 [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) and write it at `0x0`. On a
 XIAO use `HaLowRouter-xiao-vX.Y.Z-merged.bin` (Seeed HaLow module) or
-`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.5.0:
+`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.6.0:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.5.0-merged.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.6.0-merged.bin
 ```
 
 The merged image also covers the settings partition, so it resets the configuration. To update and keep
 your settings, flash the separate parts from the release instead:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.5.0.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.6.0.bin
 ```
 
 ### Option C: build from source
@@ -290,10 +292,11 @@ one on the remote to the device.
 | **USB HaLow adapter** | HaLow client | USB network (XIAO only) |
 
 Rules the firmware enforces: every interface in a client role (Ethernet *WAN*, HaLow *client* or
-*mesh point*, Wi-Fi *client*) is an uplink. An RC32 can have up to three uplinks (Ethernet, HaLow and
-Wi-Fi), and two or more need the DNS proxy. The XIAO and the RC32 Morse build have exactly one. LAN
-subnets can't overlap each other or the WAN, and you can't save a config that leaves no way to reach
-the admin page.
+*mesh point*, Wi-Fi *client*, USB *Uplink (WAN)*) is an uplink. An RC32 can have up to four uplinks
+(Ethernet, HaLow, Wi-Fi and USB), and two or more need the DNS proxy. The XIAO and the RC32 Morse build
+have exactly one. LAN subnets can't overlap each other or the WAN, and you can't save a config that
+leaves no way to reach the admin page: a LAN, an uplink with remote admin on, or a USB uplink with
+**Allow admin from the USB host** on.
 
 ### Backup uplinks
 
@@ -311,6 +314,28 @@ network:
 For a base station with two internet connections, set Ethernet to *WAN uplink* and the 2.4 GHz Wi-Fi
 to *Access point + client uplink* (or *Client*), and order them on **WAN / Uplinks**. The Overview lists every uplink with
 its state, and **Use now** picks one by hand until the next restart.
+
+### A phone as the uplink (USB)
+
+An RC32 (Heltec backend) can take its internet from a phone plugged into its USB-C port and share it
+over HaLow, for example as a base station in the field:
+
+```
+ internet ── phone (SegAP) ──USB── [RC32 Base station] ))) HaLow ((( [RC32 Remote] ── devices
+                                   usb = uplink 10.48.K.2, gateway the phone
+```
+
+- **With [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb)** (Android, root): plug the
+  RC32 in, add it on SegAP's **Networks** tab and choose *Phone is the router* in its editor. SegAP
+  writes the USB mode and the address into the RC32 over its serial console, and the RC32 restarts.
+- **By hand:** **Network → USB network → Mode** *Uplink (WAN)*, then the *USB* uplink's address on
+  **WAN / Uplinks** (static, with the phone or PC as the gateway, or DHCP). The USB host must route
+  and share its internet on that link.
+
+Set up the HaLow side as for any base station: Quick Setup → **Base station**, then set USB to
+*Uplink (WAN)*. The preset makes Ethernet a WAN uplink too: set Ethernet to *off* or *LAN* if USB
+should be the only uplink, or keep it (or a Wi-Fi client) as a second uplink. One RC32 runs from a
+phone's USB port; for more, use a self-powered hub. All the details: [USB.md](USB.md).
 
 ### Several BASE stations
 
@@ -396,7 +421,9 @@ follows your system's light or dark theme.
 Live status of the system, the uplink, each radio, Ethernet, and every LAN segment with its DHCP and NAT
 state. It refreshes every 4 seconds. A warning card appears if the unit had to repair a saved
 configuration after a firmware update. With a GPS receiver there is a **Location** card. With a battery
-monitor there is a **Battery** card with the voltage and the estimated charge.
+monitor there is a **Battery** card with the voltage and the estimated charge. The **USB network** card
+shows the mode and the host connection; in *Uplink (WAN)* mode also the uplink's address, gateway and
+protocol.
 
 ### Clients & Leases
 
@@ -477,8 +504,10 @@ adapter (or over the serial console: `config set {"usb":{"mode":"lan"}}`). After
   (not tested).
 - **Linux / Raspberry Pi (not tested):** a new `ethX` / `enx...` interface (driver `cdc_ncm`) plus `/dev/ttyACM0`.
   NetworkManager and dhcpcd pick up the lease on their own.
-- **Android** (tested with an RC32): plug it in with a USB-C cable or an OTG adapter. Recent phones show it as Ethernet and
-  can use it for internet.
+- **Android** (tested with an RC32): plug it in with a USB-C cable or an OTG adapter. Android names it `eth0` and treats it
+  as Ethernet. Whether it sets up the network by itself depends on the phone: in a v1.2.0 test a phone used it for
+  internet; a Galaxy S10 (Android 12) only showed the cable notification. [SegAP](USB.md#with-segap) sets the link up
+  itself (root).
 - **macOS:** should appear as a USB 10/100 LAN adapter (not tested).
 
 **The address:** 192.168.N.1, where N (170-249) is the unit's own: it comes from the unit's factory
@@ -516,14 +545,16 @@ networking back on. Web OTA keeps working as usual. To turn USB networking off a
 
 **USB uplink (RC32 only):** Mode *Uplink (WAN)* turns the roles around: the USB host, for example an
 Android phone running SegAP, is the router and gives the unit internet. The unit then has no USB LAN
-(no DHCP server on USB). Set the uplink's address on **WAN / Uplinks** (*USB*): static, as SegAP
-sets it up, with the phone as the gateway, or DHCP. With **Allow admin from the USB host** on (the
-default) the phone itself can open the web UI at the unit's USB address, also with remote admin off;
-other devices behind the phone need remote admin. The USB uplink takes part in failover like the other
-uplinks, and the uplink watchdog pauses while it is the only one, so an unplugged phone does not
-reboot the unit again and again. The XIAO and the RC32 Morse build do not offer this mode. See
-[USB uplink](../firmware/README.md#usb-uplink-phone-as-the-router) in the firmware README, also for
-going back to firmware 1.5.x or older.
+(no DHCP server on USB, no USB devices table). The page shows **Allow admin from the USB host** and a
+link to **WAN / Uplinks**, where the *USB* uplink's address is set: static, as SegAP sets it up, with
+the phone as the gateway, or DHCP. With **Allow admin from the USB host** on (the default) the phone
+itself can open the web UI at the unit's USB address, also with remote admin off; other devices behind
+the phone need remote admin. The USB uplink takes part in failover like the other uplinks, and the
+uplink watchdog pauses while it is the only one, so an unplugged phone does not reboot the unit again
+and again. Linux and Android name the link `usbN` (not `ethN`), so Android does not take it over. The XIAO and
+the RC32 Morse build do not offer this mode. The status card shows the uplink's address, gateway,
+protocol and whether admin from the host is allowed. See [USB.md](USB.md), also for going back to
+firmware 1.5.x or older.
 
 ### LoRa
 
@@ -540,6 +571,8 @@ lists the MeshCore nodes heard, and **Send advert now** floods this repeater's a
 module](#lora-module-optional) and [LORA.md](LORA.md).
 
 ### Location (GPS)
+
+![Location (GPS)](screenshots/15-location.png)
 
 **GPS receiver** switch, **Set the clock from GPS**, and a **Status** card: receiver state, pin and bit rate, fix
 (2D/3D), position with a map link, altitude, speed, course, satellites used and in view, HDOP, antenna,
@@ -670,9 +703,13 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
   - Web UI or new serial port: set USB network to *Disabled* (`config set {"usb":{"mode":"off"}}`).
   - Web OTA works regardless.
   - Last resort: hold BOOT while pressing RST (ROM bootloader), or a UART adapter on GPIO43/44.
-- **Serial console:** `help`, `status`, `clients`, `config`, `config set {json}`, `log`, `reboot`, `dfu`
-  (reboot once with USB networking paused, for flashing), `factory`.
-  `python firmware/tools/console.py COM5 status` sends one command and prints the reply.
+- **Serial console** (115200 baud; with the USB network or USB uplink on, the new serial port):
+  `help`, `status`, `clients`, `config`, `config set {json}` (saves and reboots), `config check {json}`
+  (validates only), `log`, `uplink`, `ping <host> [n]`, `update [check|install <ver>]`, `lora ...`,
+  `gps [probe|raw|diag]`, `battery [scan]`, `reboot`, `dfu` (reboot once with USB networking paused,
+  for flashing), `factory`. `python firmware/tools/console.py COM5 status` sends one command and
+  prints the reply. A program that only talks to the console must not open the new port at 1200 baud:
+  that requests the flashing reboot (see [USB.md](USB.md#serial-console)).
 
 ## 8. Troubleshooting
 
@@ -688,5 +725,7 @@ The last 8 KB of log messages: interface bring-up, DHCP, link changes, port forw
 | Devices behind the remote can't be reached from home | Expected with double NAT. Use port forwards on both units. |
 | Some subnet is unreachable from one device | Overlap with another network or a VPN route on that device. Move the router's LANs to unused subnets. |
 | USB network adapter: no lease / no adapter | Check the Overview page (USB network: *attached, interface not active* means the host has not enabled its NCM interface). Use a data cable. Windows: Device Manager → Network adapters → *UsbNcm Host Device* must show no warning. |
+| USB uplink: no internet through the phone | **Overview → USB network**: *Host* must be *connected* and *Address* set; the gateway must be the phone's address on the link. The phone has to route and share its internet on the USB link (SegAP does this in *Phone is the router*). On **WAN / Uplinks**, check the USB uplink's order and the health check. |
+| The board shows up as `303A:1001` (USB-Serial/JTAG) although USB networking is on | It is in a flashing (maintenance) boot or in safe mode after 3 quick crashes, or USB networking failed to start: the USB network is off for this boot. **Overview → USB network** says which, and **System Log** shows why. Reset or replug it to start USB networking again. |
 | Board resets when a phone powers it | The phone's USB supply sags under HaLow transmit peaks. Use a powered hub or power the board separately. |
 | Locked out after a config change | Factory reset with the BOOT button, or use the serial console. |

@@ -4,13 +4,15 @@ Router firmware with a web UI for the **Heltec HT-RC3268 (RC32 + MM6108 Wi-Fi Ha
 **W5500 Ethernet hat** in `../hardware`. It is built on Heltec's
 [ESP_HaLow](https://github.com/HelTecAutomation/ESP_HaLow) Arduino core.
 
-Each unit has three interfaces, and you set the role of each one in the web UI:
+Each unit has three network interfaces, plus an optional USB network on its USB-C port, and you set
+the role of each one in the web UI:
 
 | Interface | Roles |
 |---|---|
 | **Wi-Fi HaLow** (sub-GHz, MM6108) | off · Access point · Client (STA) · 802.11s Mesh gateway · Mesh point |
 | **Wi-Fi 2.4 GHz** (ESP32-S3) | off · Access point · Client · AP + client |
 | **Ethernet** (W5500 or W5100 on SPI3) | off · WAN (DHCP or static client) · LAN (static IP + DHCP server) |
+| **USB network** (CDC-NCM on the USB-C port) | off · LAN (static IP + DHCP server) · Uplink (WAN, DHCP or static client; RC32 default build only) |
 
 Every interface in a client role is an **uplink (WAN)**. The default RC32 build can use several at
 once and fails over between them (see [Several uplinks](#several-uplinks)); the Morse builds (XIAO,
@@ -31,11 +33,13 @@ segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of 
   address as the source.
 - **DNS proxy**: LAN clients use the router as their DNS server. It answers `router.lan` and `<hostname>.lan` itself, `<device>.lan` / `<unit>.lan` for the devices and routers reachable from this unit, and forwards everything else upstream. You can override the upstream servers.
 - **mDNS** (`http://<hostname>.local/`), **NTP** with a POSIX timezone
-- **Admin**: HTTP Basic auth, CSRF protection, optional remote admin from the WAN (off by default)
+- **Admin**: HTTP Basic auth, CSRF protection, optional remote admin from the WAN (off by default); with a USB uplink, admin from the USB host itself (`usb.wan_admin`, on by default)
 - **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.N.1/24 by default, N = 170-249 and different per unit) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). On the RC32 the USB host can instead be an uplink: a phone that
-  routes for the unit. See [USB network adapter](#usb-network-adapter) and
-  [USB uplink](#usb-uplink-phone-as-the-router).
+  routes for the unit. See [USB network adapter](#usb-network-adapter),
+  [USB uplink](#usb-uplink-phone-as-the-router) and [docs/USB.md](../docs/USB.md).
 - **LoRa module** (optional, off by default): on the RC32 a Waveshare Core2021-HF-M (Semtech LR2021) on the SPI3 bus next to the Ethernet chip; on the XIAO a Seeed Wio-SX1262 on the B2B connector (only with HaLow off next to the Seeed HaLow module). One job at a time: a range test (`lora ping`), a backup link (FLRC or LoRa) that shows the other units' HaLow state and can reboot them when HaLow is down, or a MeshCore repeater bridged between units over the network. See [docs/LORA.md](../docs/LORA.md).
+- **Location (GPS)** (optional): an NMEA receiver on a serial line, such as the Heltec GPS hat on the RC32 (on by default there: GPIO 44, power switch GPIO 45, bit rate measured); with `gps.pins.rx` -1 the free header pins are searched. Position, altitude, speed, satellites and fix on the overview and the Location page, `GET /api/gps`, serial `gps`; GPS time sets the clock while NTP has not (`gps.set_clock`). See [Location (GPS) and battery](#location-gps-and-battery).
+- **Battery status** (optional): a LiPo cell's voltage through a divider on an ADC pin (RC32: GPIO 7, factor 4.9, switched by GPIO 15, the GPS hat's battery port), with an estimated charge and a low warning; serial `battery [scan]`
 - **Maintenance**: firmware upgrade from the web page (OTA, A/B partitions), online update from the GitHub releases with optional automatic updates (see [Online firmware update](#online-firmware-update)), config backup/restore as JSON, reboot, factory reset, ping, system log
 
 ## Typical setup: two units as a long-range Ethernet link
@@ -375,6 +379,13 @@ BASEs only*.
 open connections once. A remote without BASEs listed runs none of this and joins any AP with the SSID,
 as before.
 
+## Downgrade to 1.5.x
+
+1.5.x knows no USB uplink. A unit that never used it loads its config on 1.5.x as it is. A unit that
+did (also one SegAP set to *Phone is the router*) needs its USB uplink reset first: see the
+*Downgrade* item under [USB uplink](#usb-uplink-phone-as-the-router). The `gps`, `battery` and
+`usb.wan_admin` settings are ignored by 1.5.x.
+
 ## Downgrade to 1.2.x
 
 1.2 knows neither several uplinks nor BASE lists nor mesh gateway numbers. Before installing 1.2.x:
@@ -393,7 +404,9 @@ as before.
 | Wi-Fi 2.4 GHz AP | SSID `HaLowRouter-XXXX`, password `halowsetup`, 192.168.4.1/24, DHCP |
 | Ethernet | WAN, DHCP client |
 | HaLow | AP, region **US**, SSID `HaLowRouter`, password `halowrouter`, ch 28 / 8 MHz, 192.168.150.1/24, DHCP |
-| USB network | off; when turned on, a LAN on this unit's own subnet 192.168.N.0/24 (see [USB network adapter](#usb-network-adapter)) |
+| USB network | RC32: off; when turned on, a LAN on this unit's own subnet 192.168.N.0/24 (see [USB network adapter](#usb-network-adapter)). XIAO: LAN. As an uplink: `wan.ifs.usb` DHCP client, last in `wan.order`, admin from the USB host allowed |
+| GPS | RC32: on, NMEA on GPIO 44, power switch GPIO 45 (high = on), bit rate measured, sets the clock. XIAO: off |
+| Battery monitor | RC32: GPIO 7, divider 4.9, switch GPIO 15. XIAO: none |
 | Web UI | http://192.168.4.1 from the Wi-Fi AP, http://halow-router-xxxx.local, or the Ethernet WAN IP if remote admin is on |
 
 **Set the HaLow region for your country before you use it.** The sub-GHz bands differ by country
@@ -407,11 +420,14 @@ as before.
   *while* pressing RST, because that enters the ROM bootloader instead.
 - Over USB serial: send `factory`.
 
-**Serial console** (USB, 115200 baud). It's useful when the web UI can't be reached:
-`help`, `status`, `config`, `config set {json}`, `log`, `reboot`, `factory`. Run
-`python tools/console.py COM5 status` to send one command and print the reply. `config set` takes the
-same partial JSON as the web API (for example `config set {"halow":{"mode":"sta"}}`) and reboots to
-apply it.
+**Serial console** (USB, 115200 baud; with the USB network or USB uplink on, it is on the new serial
+port, see [USB network adapter](#usb-network-adapter)). It's useful when the web UI can't be reached:
+`help`, `status`, `clients`, `config`, `config set {json}`, `config check {json}`, `log`, `uplink`,
+`ping <host> [n]`, `update`, `lora`, `gps`, `battery`, `reboot`, `dfu`, `factory` (`help` lists the
+arguments). Run `python tools/console.py COM5 status` to send one command and print the reply.
+`config set` takes the same partial JSON as the web API (for example
+`config set {"halow":{"mode":"sta"}}`) and reboots to apply it; `config check` only validates it. The
+console has no login.
 
 ## Building and flashing
 
@@ -435,7 +451,9 @@ blank board (write it at `0x0`). Prebuilt files are on the
 [releases page](https://github.com/oshri-almog/HaLowRouter/releases), and the
 [web flasher](https://oshri-almog.github.io/HaLowRouter/) installs the RC32 and XIAO images from the
 browser, optionally with settings filled in beforehand (written as the NVS partition at `0x9000`;
-`docs/flasher/flasher.js`, tested by `node tools/flasher_test.js`). For a release, copy the builds into
+`docs/flasher/flasher.js`, tested by `node tools/flasher_test.js`). The flasher never erases the chip,
+and before writing an RC32 image it reads the Heltec HaLow license area (`0x7D0000`); when that is
+blank it fetches the license from Heltec by chip ID and writes it too. For a release, copy the builds into
 it with `python tools/stage_flasher.py` (after the `-Clean` builds of each variant).
 
 Other builds (each in its own folder under `firmware\build`, the default build is unchanged):
@@ -486,7 +504,10 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/halow_relay.*` | HaLow AP (Heltec backend): relays frames between its stations, unless `halow.ap_isolate` |
 | `HaLowRouter/fwupdate.*` | online firmware update: latest stable release from GitHub, download over HTTPS into PSRAM, the nightly automatic update, `/api/fwup*`, serial `update` |
 | `HaLowRouter/imgtag.*` | OTA board tag (`HLRBOARD=...;HLRHALOW=...;`) and the upload check |
-| `HaLowRouter/usbnet.*` | USB network adapter: PHY switch, TinyUSB task, descriptors, NCM ↔ esp_netif glue, USB console |
+| `HaLowRouter/usbnet.*` | USB network adapter: PHY switch, TinyUSB task, descriptors, NCM ↔ esp_netif glue, the USB uplink's address and DHCP client, USB console, maintenance boot and safe mode |
+| `HaLowRouter/lora.*`, `lora_mesh.*` | optional LoRa radio: ping, backup link, MeshCore repeater (see [docs/LORA.md](../docs/LORA.md)) |
+| `HaLowRouter/gps.*` | optional GPS receiver: pin and bit-rate search, NMEA parser, clock from GPS time, `/api/gps*`, serial `gps` |
+| `HaLowRouter/battery.*` | optional battery monitor: VBAT through a divider, charge estimate, serial `battery` |
 | `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
 | `boards/xiao-elecrow/` | variant header (pin map) for the Elecrow HaLow module; partition table and BCF come from `boards/xiao/` (`build.ps1 -Board xiao -XiaoModule elecrow`) |
 | `libraries/TinyUSB_HaLow/` | vendored, pruned TinyUSB (pinned commit, see its README) |
@@ -669,6 +690,28 @@ The Wi-Fi driver gets 16 transmit buffers instead of the Arduino library's 32 (`
 (soft reset, then the RTR reset value). The W5100 driver runs socket 0 in MACRAW mode, polls every 2 ms
 (the common modules have no INT pin), and caps SPI at 13 MHz.
 
+## Location (GPS) and battery
+
+- **GPS** (`gps.*`, `gps.cpp`): NMEA 0183 on UART1 (UART0 stays the boot console). On the RC32 the
+  defaults fit the Heltec GPS hat: receive on GPIO 44, power switch GPIO 45 (`gps.en_high`), bit rate
+  0 = found by itself (the rate measured from the shortest pulse first, then the standard rates
+  4800-460800, 9600 first). With `gps.pins.rx` -1 the free header GPIOs (those
+  Ethernet, LoRa and the battery monitor do not use) are watched for serial traffic, the bit rate is
+  measured from the shortest pulse, and the first pin with NMEA sentences with good checksums is used.
+  `gps.pins.tx` (optional) needs a fixed receive pin. A missing receiver shows as "not found" and is
+  looked for again now and then; the router never waits on it. Parsed: RMC, GGA, GSA, GSV, TXT.
+  `gps.set_clock` sets the system clock from GPS time while NTP has not set it. Status `gps`,
+  `GET /api/gps`, `GET /api/gps/raw` (the last sentences), `POST /api/gps/probe` (search again), serial
+  `gps [probe|raw|diag]`. Off by default on the XIAO, where Seeed's L76K module on D6/D7 works.
+- **Battery** (`battery.*`, `battery.cpp`): a single Li-ion / LiPo cell through a divider on an ADC pin
+  (`battery.pin`, `battery.divider` 1-20, `battery.ctrl_pin` / `ctrl_high` for a switch that connects
+  the divider only while measuring). RC32 defaults: GPIO 7, 4.9 (390k/100k), GPIO 15. Reported as
+  status `battery` with the voltage, an estimated charge from a LiPo discharge curve and a state (`ok`,
+  `low` below about 10 %, `absent` below 2.5 V); a low battery is logged once. Serial `battery scan`
+  reads every free ADC header pin.
+
+No recorded hardware test yet. Wiring and the hat's other lines: [SETUP.md](../docs/SETUP.md#gps-hat-and-battery-optional).
+
 ## USB network adapter
 
 `usb.mode = "lan"` (default `off`, applied at boot) turns the ESP32-S3's USB-C port into a composite
@@ -744,7 +787,9 @@ USB host an uplink instead: see [USB uplink](#usb-uplink-phone-as-the-router).
 ### USB uplink (phone as the router)
 
 `usb.mode = "wan"` (**Network → USB network**, *Uplink (WAN)*) turns the roles around: the USB host,
-for example an Android phone running SegAP, is the router, and the unit gets its internet through it.
+for example an Android phone running [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb),
+is the router, and the unit gets its internet through it. The user-level description (setup, console,
+power, test status) is in [docs/USB.md](../docs/USB.md); this section has the implementation details.
 The USB device is the same (NCM + console), but the USB interface is no longer a LAN: no DHCP server,
 no `usb` entry in `lans[]`, leases or the client list.
 
@@ -766,15 +811,17 @@ no `usb` entry in `lans[]`, leases or the client list.
 - **DNS:** a static block's `dns1` / `dns2`; with DHCP the servers of the USB host's lease, recorded by
   the `dns_setserver` wrap also when USB is the only uplink.
 - **Admin from the USB host** (`usb.wan_admin`, default on): the web UI and API answer a connection
-  from the USB host itself (the uplink's gateway address) to the unit's USB address, also with
-  `sys.remote_admin` off. Hosts behind the phone (its Wi-Fi hotspot, say) keep their own source
+  from the USB host itself (the uplink's gateway address) to the unit's USB uplink address, also with
+  `sys.remote_admin` off (`netUsbWanAdminPeer`: both ends are checked, and only while the uplink has
+  an address and a gateway). Hosts behind the phone (its Wi-Fi hotspot, say) keep their own source
   address and still need remote admin. A USB uplink with `wan_admin` on counts as a management path
   for the rule that a unit needs a LAN or a WAN with remote admin.
 - **Host MAC:** in `wan` mode the host side of the link gets the BT MAC made locally administered
   (bit 0x02 of the first byte set; bits 2-7 change if that collides with another MAC of the unit).
-  Linux's usbnet names such a point-to-point NCM device `usbN` on every kernel, so Android's
-  EthernetService (which claims `eth*`) never takes the link over with its own DHCP client and
-  default route: the phone app owns it.
+  Linux's usbnet layer names a CDC-NCM device (a point-to-point device) `usbN` when its MAC is locally
+  administered and `ethN` when it is universal, so Android's Ethernet service (which claims `eth*`)
+  does not take the link over with its own DHCP client and default route: the phone app owns it. A
+  Galaxy S10 (stock kernel) named the link `eth0` in `lan` mode and `usb0` in `wan` mode.
 - **Uplink watchdog:** paused while USB is the only present uplink, or, with several, while USB is the
   active one and no other present uplink has a link. A reboot does not bring back an unplugged or
   switched-off phone. The log says `wan: watchdog paused: the only uplink is USB` once; when the
@@ -787,8 +834,9 @@ no `usb` entry in `lans[]`, leases or the client list.
 - **Log:** `usb: uplink 10.48.1.2/255.255.255.0 gw 10.48.1.1, ...` or `usb: uplink, DHCP client, ...`
   at boot, then `usb: uplink got 10.48.1.2 gw 10.48.1.1` and `usb: uplink lost address`.
 - **Downgrade:** firmware up to 1.5.x knows neither `usb.mode = "wan"` nor `usb` in `wan.order` /
-  `wan.ifs`, and its boot repair answers such a config by deleting the port forwards, Ethernet and every
-  LAN and WAN address. Only a config that does not use the USB uplink at all (mode not `wan`, `usb` last
+  `wan.ifs`. Its boot repair answers `usb` under `wan` by deleting the port forwards, Ethernet and
+  every LAN and WAN address, and `usb.mode = "wan"` by going back to factory settings (only the HaLow
+  radio settings, the Wi-Fi AP name and password and the admin login are kept). Only a config that does not use the USB uplink at all (mode not `wan`, `usb` last
   in the order, its `wan.ifs.usb` block the factory one) is saved without `usb` in `wan.order` and
   `wan.ifs` and loads on older firmware as it is. A unit that ever had the USB uplink, for example
   from SegAP's *Phone is the router*, keeps its `wan.ifs.usb` address after the mode changes, so
@@ -907,7 +955,8 @@ is allowed.
   the USB-Serial/JTAG port is gone until the next boot with it off, so flash through the 1200-baud
   touch, web OTA or BOOT+RST. Windows 10's NCM driver has a
   known problem with host-to-device transfers that are an exact multiple of 64 bytes. Tested on
-  Windows 11 and Android only; Linux, Windows 10 and macOS are not tested.
+  Windows 11 and Android only; Linux, Windows 10 and macOS are not tested. The USB uplink (`wan`
+  mode) runs only on the RC32's default build and was tested with an Android phone (SegAP) only.
 - **This is an L3 router, not a bridge.** Each interface is its own subnet. Transparent L2 bridging
   of Ethernet over HaLow needs 4-address/WDS support, which the Heltec library does not expose.
 - **Throughput**: Heltec measures about 6.5 Mbit/s TCP at 8 MHz bandwidth, and range trades against

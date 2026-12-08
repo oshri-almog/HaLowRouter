@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: configuration model.
  *
- * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.5.0) to browser JavaScript, so the
+ * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.6.0) to browser JavaScript, so the
  * static demo accepts and rejects settings exactly like a real unit: factory defaults
  * (configDefaults), GET /api/config (configToJson), POST /api/config (configParse + validate, with
  * the same error messages) and the boot-time repair that sets sys.config_warning (configLoad /
@@ -12,7 +12,8 @@
  *
  * API (window.HLR):
  *   defaults(board, backend)     factory-default config, as GET /api/config?export=1 after a reset
- *   sampleConfig(board)          the demo's starting config (tools/mock_server.py sample world)
+ *   sampleConfig(board, world)   the demo's starting config (tools/mock_server.py sample world;
+ *                                world "phone": the RC32 with a phone as its router, as --usb-wan)
  *   publicConfig(cfg)            GET /api/config            (admin password blanked)
  *   exportConfig(cfg)            GET /api/config?export=1   (everything)
  *   applyConfig(cfg, body, board, backend)  POST /api/config -> {ok:true, cfg} | {ok:false, status:400, error}
@@ -607,7 +608,10 @@
 
   // mock_server.py sample world: a BASE unit (Ethernet WAN, Wi-Fi AP, HaLow AP) with three port
   // forwards; with --board xiao, xiao_config() (which equals the XIAO factory defaults).
-  function sampleConfig(board) {
+  // world "phone" (rc32 only), as mock_server.py --usb-wan: SegAP's "Phone is the router". The
+  // phone on the USB port is the only uplink (usb.mode "wan", Ethernet off), with the static
+  // address SegAP writes for its first link (10.48.1.2/24, the phone 10.48.1.1).
+  function sampleConfig(board, world) {
     board = boardOf(board);
     var c = defaults(board);
     if (board === 'rc32') {
@@ -616,6 +620,14 @@
         { enabled: true, name: 'camera', proto: 'tcp', ext_port: 8554, ip: '192.168.150.100', port: 554 },
         { enabled: false, name: 'sensor-udp', proto: 'udp', ext_port: 5683, ip: '192.168.4.120', port: 5683 }
       ];
+      if (world === 'phone') {
+        c.eth.mode = 'off';
+        c.usb.mode = 'wan';
+        c.usb.wan_admin = true;
+        c.wan.ifs.usb = { dhcp: false, ip: '10.48.1.2', mask: '255.255.255.0', gw: '10.48.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' };
+        ['dhcp', 'ip', 'mask', 'gw', 'dns1', 'dns2'].forEach(function (k) { c.wan[k] = c.wan.ifs.usb[k]; });   // the one uplink
+        c.sys.dns_proxy = true;
+      }
     } else {
       c.sys.hostname = 'halow-xiao-5e10';
       c.eth.mode = 'off';
@@ -1695,7 +1707,7 @@
   // ---- public API ----
 
   HLR.defaults = function (board, backend) { return defaults(board, backend); };
-  HLR.sampleConfig = function (board) { return sampleConfig(board); };
+  HLR.sampleConfig = function (board, world) { return sampleConfig(board, world); };
   HLR.usbDefaultThird = function (mac) { return usbDefaultThird(mac); };
   HLR.sampleMac = function (board) { return SAMPLE_MAC[boardOf(board)]; };
   HLR.publicConfig = function (cfg) { return toJson(cfg, false); };

@@ -10,20 +10,21 @@ choose the role of each one in the browser.
 
 **[Live UI demo](https://oshri-almog.github.io/HaLowRouter/demo/)** · **[Web flasher](https://oshri-almog.github.io/HaLowRouter/)** · **[Setup guide](docs/SETUP.md)** ·
 **[Releases](https://github.com/oshri-almog/HaLowRouter/releases)** · **[Hardware](hardware/README.md)** ·
-**[Firmware details](firmware/README.md)** · **[Test report](firmware/tests/TEST_REPORT.md)**
+**[Firmware details](firmware/README.md)** · **[USB network](docs/USB.md)** · **[LoRa](docs/LORA.md)** ·
+**[Test report](firmware/tests/TEST_REPORT.md)**
 
 [![The web UI in the live demo: click to try it](docs/demo-overview.png)](https://oshri-almog.github.io/HaLowRouter/demo/)
 
 **[Try the live demo](https://oshri-almog.github.io/HaLowRouter/demo/)**: the real web UI running in your browser against a
-simulated router (an RC32 base unit or a XIAO adapter). Change settings, save and watch it reboot, scan, ping,
-upload firmware. Nothing leaves your browser; **Reset demo** starts over.
+simulated router (an RC32 base unit, an RC32 with a phone on USB as its router, or a XIAO adapter). Change
+settings, save and watch it reboot, scan, ping, upload firmware. Nothing leaves your browser; **Reset demo** starts over.
 
 ## Features
 
-- **Any interface can be the uplink (WAN):** Ethernet, 2.4 GHz Wi-Fi client, HaLow client or HaLow
-  mesh point; DHCP or static.
-- **Several uplinks with failover (RC32):** up to 3 uplinks at once (Ethernet, 2.4 GHz Wi-Fi client,
-  HaLow client) with gateway and internet probes, a priority order and failback.
+- **Any interface can be the uplink (WAN):** Ethernet, 2.4 GHz Wi-Fi client, HaLow client, HaLow
+  mesh point or (RC32) a phone or PC on USB; DHCP or static.
+- **Several uplinks with failover (RC32):** up to 4 uplinks at once (Ethernet, 2.4 GHz Wi-Fi client,
+  HaLow client, USB host) with gateway and internet probes, a priority order and failback.
 - **Several BASEs for a remote:** a HaLow client can list up to 4 base stations of the same network
   and moves to the next one when its base loses the link, the gateway or the internet.
 - **Every other interface is a routed LAN** with its own subnet, DHCP server and NAT (NAPT).
@@ -46,6 +47,13 @@ upload firmware. Nothing leaves your browser; **Reset demo** starts over.
   the hat's battery port shows as voltage and charge. Any NMEA receiver on a serial line also works.
 - **USB network adapter (optional):** plug a PC, Raspberry Pi or Android phone into the USB-C port and
   it gets a routed LAN (CDC-NCM, about 5 Mbit/s) plus a serial console on the same cable.
+- **USB uplink (RC32, optional):** the other way round: a phone or PC on the USB-C port is the
+  unit's router, and the unit shares its internet over HaLow. The USB host may manage the unit
+  without remote admin. See [docs/USB.md](docs/USB.md).
+- **SegAP companion app:** [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb), an
+  Android hotspot app (root), drives RC32s over USB in both directions: the phone as the RC32's
+  router, or the RC32 as an internet source and a way into its HaLow network. It manages the RC32
+  and lists the devices of its HaLow network.
 - **Network-wide client list:** every unit lists every device in the network (HaLow, Wi-Fi, Ethernet)
   with its hostname and the router it is connected through; the units share their lists over UDP.
 - **Router services:** port forwarding (16 TCP/UDP rules), DNS proxy with local names (`router.lan`,
@@ -55,7 +63,8 @@ upload firmware. Nothing leaves your browser; **Reset demo** starts over.
 - **Quick Setup presets:** base station, second BASE station, remote/client, remote with Wi-Fi
   backup, Wi-Fi uplink, mesh gateway, mesh point.
 - **Web flasher with settings:** pick the hardware, then keep the board's settings, flash factory
-  settings or fill in your own settings in the browser before flashing.
+  settings or fill in your own settings in the browser before flashing. It never erases the chip, and
+  writes back an RC32's HaLow license if it is missing (looked up at Heltec by chip ID).
 
 ## Quick start
 
@@ -105,6 +114,9 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | XIAO + Elecrow HaLow module (v1.3.0) | Separate build (`build.ps1 -Board xiao -XiaoModule elecrow`). Tested on one unit: HaLow client of an RC32 base station, USB network on Windows 11 (19 checks of the `validate_morse` and `usb` groups passed, internet included). **Not tested:** web OTA, Android and Linux hosts. |
 | Online firmware update, automatic updates (v1.4.0) | Every build. Tested on an RC32 base station with a test image reporting 1.1.99: the check found the v1.3.0 release in 2 s, **Install** downloaded it (2.28 MB in 6 s) and flashed it with all 114 settings kept, and the automatic update installed it by itself inside its hour window. **Not tested on hardware:** the no-internet message (mock server only) and the rule that skips a version that did not start; an online install on a XIAO was tested with v1.5.0 (settings kept). |
 | LoRa (v1.5.0) | Optional, off by default. Tested on two RC32s with Core2021 modules (LR2021) about 1 m apart: ping 5/5 both ways, the FLRC backup link at 260 and 1300 kb/s with status, HaLow and reboot commands, wrong-key rejection, the link on LoRa, MeshCore neighbours, and the MeshCore bridge over HaLow (radios on different frequencies, neighbours seen only via the bridge); 110 of 110 reboots brought the radio up. An RC32 and a XIAO with a Wio-SX1262 talked on ping, the LoRa link and MeshCore with the XIAO's HaLow off. **Limits:** on the XIAO the running Seeed HaLow module holds the shared MISO line, so LoRa works only with HaLow off there. **Not tested:** range, a W5500 sharing the bus with LoRa. Details in [docs/LORA.md](docs/LORA.md#hardware-test-status). |
+| USB uplink (v1.6.0) | RC32, Heltec backend. Tested on two RC32s with a Galaxy S10 (Android 12, root) running SegAP: *RC32 is the router* (USB LAN, also with an RC32 still on 1.5.0), the switch to *Phone is the router* from the app (static 10.48.2.2/24, link up about 4 s after the RC32 enumerated, ping about 2 ms), the USB uplink healthy with internet as backup behind a Wi-Fi client uplink, and the RC32's admin API answering the phone over USB through `usb.wan_admin`. The boot loop with Wi-Fi off found there is fixed; the fixed build ran past 170 s with Wi-Fi off. **Not tested:** a DHCP client on the USB uplink, a PC as the USB host, failover onto USB on hardware, two RC32s on a hub. Details in [docs/USB.md](docs/USB.md#hardware-test-status). |
+| Location (GPS) and battery (v1.6.0) | Optional; GPS on by default on the RC32. **No recorded hardware test yet** of the GPS hat or the battery measurement. |
+| Web flasher license restore (v1.6.0) | Checked by `firmware/tools/flasher_test.js`. **No recorded run yet** on a board with an erased license. |
 | W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
 
 ## Repository layout

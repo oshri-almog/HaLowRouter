@@ -10,6 +10,10 @@
 // Saving settings, Reboot, Factory reset and a firmware upload "reboot" the
 // simulated router: it stops answering for a few seconds, like a real unit.
 //
+// The banner's Board list starts the demo over as a Heltec RC32 base unit, as an RC32 on a phone
+// (the phone on the USB port is its router: usb.mode "wan", SegAP's "Phone is the router") or as a
+// Seeed XIAO.
+//
 // LoRa: GET /api/lora/ping, POST /api/lora/cmd and /api/lora/advert answer from a simulated peer
 // (the link's peers in the status), with round trips like the bench units (SF9 ~640 ms, FLRC ~20 ms).
 //
@@ -23,7 +27,7 @@
   var PROV = QS.get('provision') === '1';
   var PROV_BOARD = QS.get('board') === 'xiao' ? 'xiao' : 'rc32';
   var KEY = PROV ? 'hlr-prov-v1-' + PROV_BOARD : 'hlr-demo-v1';
-  var FW = '1.5.0';             // the simulated firmware (hlr-config.js / hlr-status.js)
+  var FW = '1.6.0';             // the simulated firmware (hlr-config.js / hlr-status.js)
   var DOWN_MS = 7000;           // simulated reboot: no answers for this long
   var BOOT_AT = Date.now();     // page load, for counters that move
   var HLR = window.HLR || {};
@@ -72,15 +76,17 @@
     });
   }
 
-  function fresh(board) {
+  // world: the starting example ('' or "phone": the RC32 with a phone on USB as its router)
+  function fresh(board, world) {
     if (PROV) {   // the factory defaults of the board to flash; no sample data, no fake log
       st = { v: 2, board: board, cfg: HLR.defaults(board), bootAt: Date.now(), resetReason: 'power-on',
              downUntil: 0, fw: FW, log: [] };
       persist();
       return;
     }
-    var cfg = HLR.sampleConfig ? HLR.sampleConfig(board) : HLR.defaults(board);
-    st = { v: 2, board: board, cfg: cfg, bootAt: Date.now() - (3 * 3600 + 17 * 60) * 1000, resetReason: 'power-on',
+    world = board === 'rc32' && world === 'phone' ? 'phone' : '';
+    var cfg = HLR.sampleConfig ? HLR.sampleConfig(board, world) : HLR.defaults(board);
+    st = { v: 2, board: board, world: world, cfg: cfg, bootAt: Date.now() - (3 * 3600 + 17 * 60) * 1000, resetReason: 'power-on',
            downUntil: 0, fw: FW, log: [] };
     bootLines(st.bootAt);
     log('wifi: AP client DA:64:0C:CC:51:6F joined', st.bootAt + 21000);
@@ -625,15 +631,21 @@
     d.innerHTML = '<span><b>Demo</b> — the real HaLowRouter web UI, talking to a simulated router in your browser. ' +
       'Nothing is sent anywhere; settings stay in this browser.</span><span class="sp"></span>' +
       '<label>Board <select id="demoBoard"><option value="rc32">Heltec RC32 (base unit)</option>' +
+      '<option value="rc32-phone">Heltec RC32 on a phone (USB uplink)</option>' +
       '<option value="xiao">Seeed XIAO (USB HaLow adapter)</option></select></label>' +
       '<button type="button" id="demoReset">Reset demo</button>' +
       '<a href="https://github.com/oshri-almog/HaLowRouter">Project on GitHub</a>';
     document.body.insertBefore(d, document.body.firstChild);
     var sel = d.querySelector('#demoBoard');
-    sel.value = st.board;
-    var restart = function (board) { window.onbeforeunload = null; fresh(board); location.hash = ''; location.reload(); };
+    sel.value = st.board === 'rc32' && st.world === 'phone' ? 'rc32-phone' : st.board;
+    // value "rc32-phone": the RC32 board in the "phone" world (hlr-config.js sampleConfig)
+    var restart = function (v) {
+      window.onbeforeunload = null;
+      fresh(v === 'xiao' ? 'xiao' : 'rc32', v === 'rc32-phone' ? 'phone' : '');
+      location.hash = ''; location.reload();
+    };
     sel.onchange = function () { restart(sel.value); };
-    d.querySelector('#demoReset').onclick = function () { if (confirm('Reset the demo to its starting settings?')) restart(st.board); };
+    d.querySelector('#demoReset').onclick = function () { if (confirm('Reset the demo to its starting settings?')) restart(sel.value); };
 
     // On a phone the UI's menu drawer is fixed just under its 46 px header; the banner pushes
     // the header down, so keep the drawer's top at the header's bottom edge instead.
