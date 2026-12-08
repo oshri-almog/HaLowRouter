@@ -3,6 +3,18 @@
 ## Unreleased
 
 ### Added
+- **Location (GPS)**: an optional GPS / GNSS receiver that sends NMEA over a serial line, such as
+  the Heltec GPS hat on the RC32 header. On by default on the RC32 with the hat's pins (NMEA on GPIO 44,
+  power switch GPIO 45); the bit rate is measured. With `gps.pins.rx` -1 the free header pins are
+  watched for serial traffic instead. The overview has a Location card (fix, position with a map link, altitude,
+  satellites, antenna, GPS time), and a new Location page has the details, the last NMEA sentences and
+  the settings. The clock is set from GPS time while NTP has not set it (`gps.set_clock`), so a
+  network with no internet still gets the right time. Also in `status.gps`, `GET /api/gps` and the
+  serial `gps [probe|raw|diag]`. Off on the XIAO (Seeed's L76K module on D6/D7 works when turned on).
+- **Battery status**: the RC32's VBAT (the GPS hat's battery port) is measured on GPIO 7 through its
+  4.9 divider, switched by GPIO 15. The overview has a Battery card with the voltage and an estimated
+  LiPo charge, and a warning is logged below about 10 %. Set on System → Battery (`battery.pin`, `divider`,
+  `ctrl_pin`); also in `status.battery` and the serial `battery [scan]`.
 - **Web flasher restores a lost RC32 HaLow license**: before writing, it reads the board's license
   area (0x7D0000). When that is blank, it looks the license up on Heltec's license site by the board's
   chip ID (its MAC address) and writes it with the firmware. A license already on the board is never

@@ -202,6 +202,73 @@
     }
     return '';
   }
+  // ---- GPS (gps.cpp: kReserved, pinUser, gpsValidate) ----
+  var GPS_BAUDS = [4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800];
+  var GPS_RESERVED = {
+    rc32: LORA_RESERVED.rc32,
+    xiao: [LORA_RESERVED.xiao[0].concat([7, 8, 9]), 'HaLow module pins, BOOT 0, USB 19/20, flash/PSRAM 26-37']
+  };
+  function gpsDefaults(board) {
+    var x = board === 'xiao';
+    return { enabled: !x, pins: { rx: 44, tx: -1, en: x ? -1 : 45 }, en_high: true, baud: 0, set_clock: true };
+  }
+  function batteryDefaults(board) {
+    return board === 'xiao' ? { pin: -1, divider: 2, ctrl_pin: -1, ctrl_high: true } : { pin: 7, divider: 4.9, ctrl_pin: 15, ctrl_high: true };
+  }
+  function gpsPinUser(c, p) {
+    var e = c.eth, l = c.lora, k;
+    if (e.mode !== 'off') {
+      var ep = e.pins, el = [ep.cs, ep.sck, ep.mosi, ep.miso, ep.rst, ep['int']];
+      for (k = 0; k < el.length; k++) if (el[k] >= 0 && el[k] === p) return 'Ethernet';
+    }
+    if (l.enabled) {
+      var lp = l.pins, ll = [lp.nss, lp.rst, lp.busy, lp.irq, lp.sck, lp.mosi, lp.miso, lp.rxen];
+      for (k = 0; k < ll.length; k++) if (ll[k] >= 0 && ll[k] === p) return 'LoRa';
+    }
+    if (c.battery.pin >= 0 && (p === c.battery.pin || p === c.battery.ctrl_pin)) return 'the battery monitor';
+    return '';
+  }
+  function gpsValidate(c, board) {
+    var g = c.gps, res = GPS_RESERVED[board === 'xiao' ? 'xiao' : 'rc32'];
+    if (g.baud && GPS_BAUDS.indexOf(g.baud) < 0) return 'gps.baud must be 0 (find it), 4800, 9600, 19200, 38400, 57600, 115200, 230400 or 460800';
+    if (!g.enabled) return '';
+    if (g.pins.tx >= 0 && g.pins.rx < 0) return 'gps.pins.tx needs a fixed gps.pins.rx';
+    var pins = [g.pins.rx, g.pins.tx, g.pins.en], pn = ['RX', 'TX', 'power enable'];
+    for (var i = 0; i < 3; i++) {
+      var p = pins[i];
+      if (p < 0) continue;
+      if (p > 48 || (p >= 22 && p <= 25) || res[0].indexOf(p) >= 0) return 'GPS ' + pn[i] + ' pin ' + p + ' is reserved (' + res[1] + ') or invalid';
+      var u = gpsPinUser(c, p);
+      if (u) return 'GPS ' + pn[i] + ' pin ' + p + ' is used by ' + u;
+    }
+    for (i = 0; i < 3; i++)
+      for (var j = 0; j < i; j++)
+        if (pins[i] >= 0 && pins[i] === pins[j]) return 'GPS ' + pn[i] + ' and ' + pn[j] + ' use the same GPIO';
+    return '';
+  }
+
+  // ---- battery (battery.cpp: kAdcPins, pinUser, batteryValidate) ----
+  var BAT_ADC = { rc32: [4, 5, 6, 16, 17, 2, 7, 15, 18], xiao: [6] };
+  function batteryValidate(c, board) {
+    var b = c.battery, pins = BAT_ADC[board === 'xiao' ? 'xiao' : 'rc32'];
+    if (b.pin < 0) return '';
+    if (pins.indexOf(b.pin) < 0) return 'battery.pin must be -1 (none) or an ADC header pin (' + pins.join(', ') + ')';
+    var gpsUses = function (p) { var g = c.gps.pins; return c.gps.enabled && (p === g.rx || p === g.tx || p === g.en) ? 'GPS' : ''; };
+    var ethLora = function (p) { var s = c.battery; c.battery = { pin: -1 }; var r = gpsPinUser(c, p); c.battery = s; return r; };
+    var u = ethLora(b.pin) || gpsUses(b.pin);
+    if (u) return 'battery.pin ' + b.pin + ' is used by ' + u;
+    var d = Math.round(b.divider * 100);
+    if (d < 100 || d > 2000) return 'battery.divider must be 1.00-20.00';
+    var cp = b.ctrl_pin;
+    if (cp >= 0) {
+      if (cp > 48 || (cp >= 22 && cp <= 25) || cp === 0 || cp === 19 || cp === 20 || (cp >= 26 && cp <= 37) || cp === b.pin)
+        return 'battery.ctrl_pin ' + cp + ' is reserved or invalid';
+      var cu = ethLora(cp) || gpsUses(cp);
+      if (cu) return 'battery.ctrl_pin ' + cp + ' is used by ' + cu;
+    }
+    return '';
+  }
+
   function loraDefaults(board) {
     var x = board === 'xiao';
     return { enabled: false, mode: 'ping', freq_khz: 0, tx_dbm: 14, sf: 9, bw_khz: 125, cr: 5, sync_word: 0x12, spi_mhz: 8, irq_dio: 11,
@@ -510,6 +577,8 @@
                mesh_gw_id: 0, mesh_prio: 5, mesh_select: 'auto', mesh_failback_s: 60 },
       usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(usbDefaultThird(SAMPLE_MAC[board])) },
       lora: loraDefaults(board),
+      gps: gpsDefaults(board),
+      battery: batteryDefaults(board),
       port_forwards: []
     };
     if (backendOf(board, backend) === 'morse') {
@@ -632,6 +701,10 @@
                       remote_cmds: !!lo.link.remote_cmds },
               meshcore: { freq_khz: lo.meshcore.freq_khz, bw_khz: lo.meshcore.bw_khz, sf: lo.meshcore.sf, cr: lo.meshcore.cr,
                           bridge: !!lo.meshcore.bridge, advert_h: lo.meshcore.advert_h, name: lo.meshcore.name } },
+      gps: { enabled: !!c.gps.enabled, pins: { rx: c.gps.pins.rx, tx: c.gps.pins.tx, en: c.gps.pins.en }, en_high: !!c.gps.en_high,
+             baud: c.gps.baud, set_clock: !!c.gps.set_clock },
+      battery: { pin: c.battery.pin, divider: Math.round(c.battery.divider * 100) / 100, ctrl_pin: c.battery.ctrl_pin,
+                 ctrl_high: !!c.battery.ctrl_high },
       port_forwards: (c.port_forwards || []).map(function (p) {
         return { enabled: !!p.enabled, name: p.name, proto: p.proto === 'udp' ? 'udp' : 'tcp', ext_port: p.ext_port,
                  ip: ipNorm(p.ip), port: p.port };
@@ -842,6 +915,8 @@
       }
     }
     if ((v = loraValidate(c, board))) return v;
+    if ((v = gpsValidate(c, board))) return v;
+    if ((v = batteryValidate(c, board))) return v;
     var pf = c.port_forwards;
     for (i = 0; i < pf.length; i++) {
       var p = pf[i], udp = p.proto === 'udp';
@@ -1221,6 +1296,30 @@
         if (ok && ((M.sf && M.sf < 5) || (M.cr && M.cr < 5))) { err = 'lora.meshcore: sf must be 0 (preset) or 5-12, cr 0 (preset) or 5-8'; ok = false; }
         getBool(lm, 'bridge', M, 'bridge');
         getStr(lm, 'name', M, 'name', 24);
+      }
+    }
+    if (ok && (o = item(root, 'gps'))) {
+      var G = c.gps;
+      if (!isObj(o)) { err = 'gps must be an object'; ok = false; }
+      if (ok) getBool(o, 'enabled', G, 'enabled');
+      ok = ok && getNum(o, 'baud', G, 'baud', 0, 460800);
+      if (ok) getBool(o, 'set_clock', G, 'set_clock');
+      var gp = item(o, 'pins');
+      if (ok && gp && !isObj(gp)) { err = 'gps.pins must be an object'; ok = false; }
+      if (ok && gp) ok = getNum(gp, 'rx', G.pins, 'rx', -1, 48) && getNum(gp, 'tx', G.pins, 'tx', -1, 48) &&
+                         getNum(gp, 'en', G.pins, 'en', -1, 48);
+      if (ok) getBool(o, 'en_high', G, 'en_high');
+    }
+    if (ok && (o = item(root, 'battery'))) {
+      var Bt = c.battery;
+      if (!isObj(o)) { err = 'battery must be an object'; ok = false; }
+      ok = ok && getNum(o, 'pin', Bt, 'pin', -1, 48) && getNum(o, 'ctrl_pin', Bt, 'ctrl_pin', -1, 48);
+      if (ok) getBool(o, 'ctrl_high', Bt, 'ctrl_high');
+      var dvi = ok ? item(o, 'divider', true) : null;
+      if (ok && dvi) {
+        var dvv = dvi.t === 'n' ? dvi.v : -1;
+        if (dvv < 1 || dvv > 20) { err = 'battery.divider must be 1.00-20.00'; ok = false; }
+        else Bt.divider = Math.round(dvv * 100) / 100;
       }
     }
     if (ok && (o = item(root, 'port_forwards')) && o.t === 'a') {

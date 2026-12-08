@@ -42,6 +42,8 @@
 #include "dhcpkeep.h"
 #include "halow_relay.h"
 #include "lora.h"
+#include "gps.h"
+#include "battery.h"
 #include <esp_heap_caps.h>
 #if HLR_HALOW_MORSE
 #include <bootloader_random.h>
@@ -2023,6 +2025,7 @@ String netStatusJson() {
     cJSON_AddNumberToObject(caps, "mesh_gw_max", configMeshGwMax());   // several gateways on one mesh (0 on Morse)
     cJSON_AddBoolToObject(caps, "lora", loraBoardHas());               // optional LoRa module (lora.cpp)
   cJSON_AddStringToObject(caps, "lora_chip", loraChip());            // LR2021 (RC32) / SX1262 (XIAO)
+    cJSON_AddBoolToObject(caps, "gps", gpsBoardHas());                 // optional GPS receiver (gps.cpp)
   }
 
   addUplinkStatus(root);
@@ -2219,6 +2222,8 @@ String netStatusJson() {
   }
 
   loraStatusJson(root);   // optional LoRa module
+  gpsStatusJson(root);    // optional GPS receiver
+  batteryStatusJson(root);   // optional battery monitor
 
   // USB network adapter
   {

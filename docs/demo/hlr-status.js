@@ -21,6 +21,7 @@
  *   HLR.loraModel(cfg, board)        the LoRa radio's state (ready / off / the XIAO's MISO error) and settings;
  *                                    status.lora (loraStatusJson, lora.cpp) and caps.lora / lora_chip come with HLR.status;
  *                                    rt.lora = what demo.js's pings, commands and adverts added since boot
+ *                                    status.gps (gps.cpp): the demo world's receiver at a made-up spot
  *
  *   board: "rc32" (Heltec HaLow backend, every feature, up to 3 uplinks) or "xiao" (Morse backend:
  *          HaLow off/sta, regions US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet, one uplink)
@@ -892,7 +893,36 @@
   function caps(B) {
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
              eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 3, halow_bases: 4, halow_scan_async: true,
-             mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name) };
+             mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name), gps: true };
+  }
+
+  // ------------------------------------------------------------------ GPS (gps.cpp fill)
+  // The demo world's receiver: found 3 s after boot on GPIO 44 at 9600 baud, a 3D fix after 25 s, at
+  // a made-up spot (Golden Gate Park, San Francisco) that drifts by a metre or two.
+  var GPS_SPOT = { lat: 37.7694, lon: -122.4862, alt: 64 };
+  function gpsStatus(c, M, rtx) {
+    var g = c.gps, up = M.up, t = M.t, run = g.enabled && up >= 3, fix = run && up >= 25;
+    var nowS = Math.floor(Number(rtx.nowS) || 0);
+    var o = { enabled: !!g.enabled, state: !g.enabled ? 'off' : run ? 'running' : 'searching', detected: run, auto_pins: g.pins.rx < 0,
+              rx_pin: run ? (g.pins.rx >= 0 ? g.pins.rx : 44) : g.pins.rx, tx_pin: g.pins.rx >= 0 ? g.pins.tx : -1,
+              baud: run ? (g.baud || 9600) : g.baud, en_pin: g.pins.en, fix: fix, fix_type: fix ? '3d' : 'none', quality: fix ? 1 : 0 };
+    var r7 = function (x) { return Math.round(x * 1e7) / 1e7; };
+    if (fix) {
+      o.lat = r7(GPS_SPOT.lat + wob(1, t, 12) * 1e-6); o.lon = r7(GPS_SPOT.lon + wob(2, t, 15) * 1e-6);
+      o.alt_m = GPS_SPOT.alt + wob(3, t, 2) / 2; o.speed_kmh = 0; o.course_deg = null; o.fix_age_s = 0;
+      o.hdop = 0.9 + Math.abs(wob(4, t, 3)) / 10;
+    } else {
+      o.lat = o.lon = o.alt_m = o.speed_kmh = o.course_deg = o.fix_age_s = o.hdop = null;
+    }
+    o.sats_used = fix ? 9 + wob(5, t, 1) : 0;
+    o.sats_view = run ? Math.min(up, 16) + wob(6, t, 1) : 0;
+    o.utc = fix && nowS > 1700000000 ? nowS : null;
+    o.antenna = run ? 'ok' : null;
+    o.set_clock = !!g.set_clock;
+    o.clock_set = false;   // the demo world has NTP
+    o.sentences = run ? (up - 3) * 6 : 0;
+    o.checksum_errors = 0;
+    return o;
   }
 
   // ------------------------------------------------------------------ LoRa (lora.cpp loraStatusJson)
@@ -984,6 +1014,25 @@
                beacons_tx: n, beacons_rx: 2 * n, auth_fail: 0, cmds_rx: 0, cmds_tx: lp.cmds || 0, peers: on ? loraPeers(B, M) : [] };
     return o;
   }
+  // the last sentences an L76K sends for status.gps g (GET /api/gps/raw), with good checksums
+  HLR.gpsNmea = function (g) {
+    function sum(s) { var x = 0; for (var i = 0; i < s.length; i++) x ^= s.charCodeAt(i); return ('0' + x.toString(16).toUpperCase()).slice(-2); }
+    function nm(s) { return '$' + s + '*' + sum(s); }
+    function dm(v, w) { var a = Math.abs(v), d = Math.floor(a), m = (a - d) * 60; return ('00' + d).slice(-w) + (m < 10 ? '0' : '') + m.toFixed(5); }
+    var d = new Date((g.utc || 1796700000) * 1000), p2 = function (n) { return ('0' + n).slice(-2); };
+    var hms = p2(d.getUTCHours()) + p2(d.getUTCMinutes()) + p2(d.getUTCSeconds()) + '.000';
+    var dmy = p2(d.getUTCDate()) + p2(d.getUTCMonth() + 1) + p2(d.getUTCFullYear() % 100);
+    var f = g.fix, la = f ? dm(g.lat, 2) + ',' + (g.lat < 0 ? 'S' : 'N') : ',', lo = f ? dm(g.lon, 3) + ',' + (g.lon < 0 ? 'W' : 'E') : ',';
+    return [nm('GNGGA,' + hms + ',' + la + ',' + lo + ',' + (f ? 1 : 0) + ',' + ('0' + g.sats_used).slice(-2) + ',' + (f ? g.hdop.toFixed(1) : '') + ',' +
+               (f ? g.alt_m.toFixed(1) : '') + ',M,-28.0,M,,'),
+            nm('GNGSA,A,' + (f ? 3 : 1) + ',05,13,15,18,20,23,29,,,,,,1.6,' + (f ? g.hdop.toFixed(1) : '') + ',1.3,1'),
+            nm('GPGSV,3,1,' + ('0' + Math.max(0, g.sats_view - 4)).slice(-2) + ',05,48,195,38,13,62,045,41,15,33,290,35,18,21,091,29,0'),
+            nm('BDGSV,1,1,04,08,41,118,33,13,27,212,30,24,55,320,36,26,12,061,22,0'),
+            nm('GNRMC,' + hms + ',' + (f ? 'A' : 'V') + ',' + la + ',' + lo + ',0.00,,' + dmy + ',,,' + (f ? 'A' : 'N') + ',V'),
+            nm('GNVTG,,T,,M,0.00,N,0.00,K,' + (f ? 'A' : 'N')),
+            nm('GNZDA,' + hms + ',' + p2(d.getUTCDate()) + ',' + p2(d.getUTCMonth() + 1) + ',' + d.getUTCFullYear() + ',00,00'),
+            nm('GPTXT,01,01,01,ANTENNA OK')];
+  };
   HLR.loraModel = function (cfg, board) {
     var B = BOARDS[boardOf(board)], c = canon(cfg, B);
     return loraModel(cfg, B, c);
@@ -1295,6 +1344,12 @@
       return x;
     });
     out.lora = loraStatus(cfg, B, c, M, rtx);
+    out.gps = gpsStatus(c, M, rtx);
+    // battery.cpp: the demo world's cell, slowly discharging from 3.95 V
+    var bp = c.battery.pin, bv = Math.round((3.95 - (M.up % 7200) / 7200 * 0.1 + wob(7, M.t, 1) / 200) * 100) / 100;
+    out.battery = bp < 0 ? { enabled: false, pin: bp, divider: c.battery.divider, ctrl_pin: c.battery.ctrl_pin, state: 'off', voltage: null, percent: null }
+                         : { enabled: true, pin: bp, divider: c.battery.divider, ctrl_pin: c.battery.ctrl_pin, state: 'ok', voltage: bv,
+                             percent: Math.round(68 + (bv - 3.9) / 0.1 * 11) };
     return out;
   };
 

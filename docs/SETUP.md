@@ -157,6 +157,32 @@ works only with HaLow off** on that combination (the status says so otherwise; d
 [LORA.md](LORA.md#xiao-sx1262)). The SX1262 has no FLRC: for a backup link with RC32 units, set
 **Link modem** to **LoRa** on the RC32s.
 
+### GPS hat and battery (optional)
+
+The Heltec GPS hat for the RC32 plugs onto the header with no wiring, and the defaults match it. Its
+receiver sends NMEA at 9600 baud to GPIO 44, and GPIO 45 switches its power (on when high). The firmware
+does not use the hat's reset (GPIO 40) or PPS (GPIO 41) lines. A few seconds after boot the **System Log**
+shows `gps: receiver on GPIO 44 at 9600 baud`. A first fix needs a sky view and can take a few minutes.
+Indoors the receiver still sends sentences, but with no position. The **Overview** then has a **Location**
+card with the position (and a map link), altitude, satellites and GPS time. While NTP has not set the
+clock, GPS time sets it (`gps.set_clock`), so a network with no internet still logs the right time.
+
+Another receiver that sends NMEA over a serial line works too. Set its pins on **Location (GPS) →
+Hardware**. With **Receive pin** set to -1, the unit watches the free header GPIOs for serial traffic
+and measures the bit rate. The serial console has `gps`, `gps raw` (the last sentences) and `gps diag`
+(what the search saw). On the XIAO, GPS is off by default. Seeed's L76K module on D6/D7 (GPIO 43/44)
+works when you turn it on.
+
+**Battery:** a LiPo cell plugged into the hat's battery port shows on the **Overview** as voltage and
+an estimated charge. The RC32 measures its VBAT pin on GPIO 7 through a 390k/100k divider (factor 4.9).
+GPIO 15 connects the divider only while measuring, so it draws no current in between. A warning is logged
+below about 10 % (3.55 V). Another board's divider can be set on **System → Battery**. `battery scan` on the console
+shows the voltage on every free ADC pin, which helps to find it.
+
+**Not tested:** the GPS hat stacked with the Ethernet hat or a LoRa module. The hat's reset and PPS lines
+(GPIO 40, 41) are the default Ethernet and LoRa MOSI and SCK pins. With both hats stacked, move
+Ethernet or LoRa to other pins, or cut those two lines on the GPS hat.
+
 ## 3. Flash the firmware
 
 ### Option A: web flasher (easiest)
@@ -369,7 +395,8 @@ follows your system's light or dark theme.
 
 Live status of the system, the uplink, each radio, Ethernet, and every LAN segment with its DHCP and NAT
 state. It refreshes every 4 seconds. A warning card appears if the unit had to repair a saved
-configuration after a firmware update.
+configuration after a firmware update. With a GPS receiver there is a **Location** card. With a battery
+monitor there is a **Battery** card with the voltage and the estimated charge.
 
 ### Clients & Leases
 
@@ -501,6 +528,14 @@ lists the MeshCore nodes heard, and **Send advert now** floods this repeater's a
 (advanced)** has the pins, the RF switch RXEN pin, the IRQ DIO (RC32), the SPI clock and (range test) the sync word. See [LoRa
 module](#lora-module-optional) and [LORA.md](LORA.md).
 
+### Location (GPS)
+
+**GPS receiver** switch, **Set the clock from GPS**, and a **Status** card: receiver state, pin and bit rate, fix
+(2D/3D), position with a map link, altitude, speed, course, satellites used and in view, HDOP, antenna,
+GPS time and sentence counts. **Search for the receiver again** restarts detection; **Show the last NMEA
+sentences** shows the raw NMEA. **Hardware** has the receive and transmit pins, the power switch pin, and the bit rate (0 = measure
+it). See [GPS hat and battery](#gps-hat-and-battery-optional).
+
 ### WAN / Uplinks
 
 ![WAN](screenshots/07-wan.png)
@@ -555,7 +590,8 @@ LAN device sees the router's LAN address as the source. **Allow web admin from W
 ![System](screenshots/10-system.png)
 
 Hostname (also used for `<hostname>.local` and `<hostname>.lan`), mDNS, NTP server, POSIX timezone (for
-example `CET-1CEST,M3.5.0,M10.5.0/3`), and the admin username and password.
+example `CET-1CEST,M3.5.0,M10.5.0/3`), and the admin username and password. The **Battery** card has
+the battery monitor's ADC pin (-1 = none), divider factor and divider switch pin (RC32: 7, 4.9, 15).
 
 ### Backup & Firmware
 

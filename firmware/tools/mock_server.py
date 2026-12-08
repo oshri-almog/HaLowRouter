@@ -82,10 +82,10 @@ FW = "1.5.0"
 CAPS = {
     "rc32": {"halow_modes": ["off", "ap", "sta", "mesh_gw", "mesh_point"], "regions": None, "wifi": True,
              "eth": True, "halow_scan": True, "max_uplinks": 3, "halow_bases": 4, "halow_scan_async": True,
-             "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021"},
+             "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021", "gps": True},
     "xiao": {"halow_modes": ["off", "sta"], "regions": ["US", "CA", "AU"], "wifi": False, "eth": False,
              "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True, "mesh_gw_max": 0,
-             "lora": True, "lora_chip": "SX1262"},
+             "lora": True, "lora_chip": "SX1262", "gps": True},
 }
 
 
@@ -155,6 +155,10 @@ CFG = {
              "pins": {"nss": 5, "rst": 6, "busy": 16, "irq": 17, "sck": 41, "mosi": 40, "miso": 38, "rxen": -1},
              "link": {"modem": "auto", "flrc_kbps": 260, "key": "", "beacon_s": 10, "remote_cmds": True},
              "meshcore": {"freq_khz": 0, "bw_khz": 0, "sf": 0, "cr": 0, "bridge": True, "advert_h": 12, "name": ""}},
+    # optional GPS receiver (gps.cpp): found on GPIO 44 at 9600 baud, a 3D fix at a made-up spot
+    "gps": {"enabled": True, "pins": {"rx": 44, "tx": -1, "en": 45}, "en_high": True, "baud": 0, "set_clock": True},
+    # battery monitor (battery.cpp): the RC32's VBAT divider on GPIO 7 (switched by GPIO 15); pin -1 = off
+    "battery": {"pin": 7, "divider": 4.9, "ctrl_pin": 15, "ctrl_high": True},
     "port_forwards": [
         {"enabled": True, "name": "remote-web", "proto": "tcp", "ext_port": 8081, "ip": "192.168.150.100", "port": 80},
         {"enabled": True, "name": "camera", "proto": "tcp", "ext_port": 8554, "ip": "192.168.150.100", "port": 554},
@@ -226,7 +230,33 @@ def status():
     base_status(s)
     mesh_status(s)
     lora_status(s)
+    gps_status(s)
+    b = CFG.get("battery", {})
+    on = b.get("pin", -1) >= 0
+    s["battery"] = {"enabled": on, "pin": b.get("pin", -1), "divider": b.get("divider", 2), "ctrl_pin": b.get("ctrl_pin", -1),
+                    "state": "ok" if on else "off",
+                    "voltage": 3.95 if on else None, "percent": 74 if on else None}
     return s
+
+
+def gps_status(s):
+    """status.gps as gps.cpp reports it: off, or the sample receiver with a 3D fix (Golden Gate Park, made up)."""
+    g = CFG.get("gps", {})
+    on = bool(g.get("enabled"))
+    rx = g.get("pins", {}).get("rx", -1)
+    st = {"enabled": on, "state": "running" if on else "off", "detected": on, "auto_pins": rx < 0,
+          "rx_pin": (rx if rx >= 0 else 44) if on else rx, "tx_pin": g.get("pins", {}).get("tx", -1) if rx >= 0 else -1,
+          "baud": (g.get("baud") or 9600) if on else g.get("baud", 0), "fix": on, "fix_type": "3d" if on else "none",
+          "quality": 1 if on else 0}
+    if on:
+        st.update({"lat": 37.7694, "lon": -122.4862, "alt_m": 64.0, "speed_kmh": 0.0, "course_deg": None, "fix_age_s": 0,
+                   "hdop": 0.9, "sats_used": 9, "sats_view": 15, "utc": int(time.time()), "antenna": "ok"})
+    else:
+        st.update({k: None for k in ("lat", "lon", "alt_m", "speed_kmh", "course_deg", "fix_age_s", "hdop", "utc", "antenna")})
+        st.update({"sats_used": 0, "sats_view": 0})
+    st.update({"set_clock": bool(g.get("set_clock", True)), "clock_set": False, "sentences": s["sys"]["uptime"] * 6 if on else 0,
+               "checksum_errors": 0})
+    s["gps"] = st
 
 
 def lora_status(s):
@@ -293,6 +323,8 @@ def xiao_config():
     CFG["usb"].update({"mode": "lan", "lan": lan(usb_default_third(SAMPLE_MAC["xiao"]))})   # its own subnet
     CFG["port_forwards"] = []
     CFG["lora"]["pins"] = {"nss": 41, "rst": 42, "busy": 40, "irq": 39, "sck": 7, "mosi": 9, "miso": 8, "rxen": 38}
+    CFG["gps"].update({"enabled": False, "pins": {"rx": 44, "tx": -1, "en": -1}})
+    CFG["battery"].update({"pin": -1, "ctrl_pin": -1})
 
 
 def halow_sta_status(s, bcf=None):
@@ -1670,6 +1702,12 @@ class H(http.server.BaseHTTPRequestHandler):
             self._json(status())
         elif u.path == "/api/clients":
             self._json(clients())
+        elif u.path == "/api/gps":
+            self._json(status()["gps"])
+        elif u.path == "/api/gps/raw":
+            on = CFG.get("gps", {}).get("enabled")
+            self._json({"lines": ["$GNRMC,120000.000,A,3746.16400,N,12229.17200,W,0.00,,081226,,,A,V*01",
+                                  "$GPTXT,01,01,01,ANTENNA OK*35"] if on else []})
         elif u.path == "/api/lora/ping":   # one peer answers every ping (lora.cpp's reply format)
             if not CFG.get("lora", {}).get("enabled"):
                 self._json({"error": "LoRa is disabled (lora.enabled)"}, 400)
@@ -1713,6 +1751,10 @@ class H(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
+        if u.path == "/api/gps/probe":   # gps.cpp gpsProbe
+            if not CFG.get("gps", {}).get("enabled"):
+                return self._json({"error": "GPS is off (gps.enabled)"}, 409)
+            return self._json({"ok": True})
         if u.path in ("/api/lora/cmd", "/api/lora/advert"):   # lora.cpp's link command / MeshCore advert
             lc = CFG.get("lora", {})
             want = "link" if u.path == "/api/lora/cmd" else "meshcore"

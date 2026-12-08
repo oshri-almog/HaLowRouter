@@ -44,7 +44,11 @@
         if (s.fw === '1.2.0') s.fw = FW;
         s.v = 2;
       }
-      if (s && s.v === 2 && s.cfg) return s;
+      if (s && s.v === 2 && s.cfg) {
+        // kept by an older demo: fill in the sections added since (gps, battery...), as the firmware does
+        try { s.cfg = HLR.exportConfig(HLR.loadSavedConfig(JSON.stringify(s.cfg), s.board).cfg); } catch (e) {}
+        return s;
+      }
     } catch (e) {}
     return null;
   }
@@ -260,6 +264,11 @@
           return r(json(s));
         }
         case '/api/clients': return r(json(HLR.clients(cfg, board, rt())));
+        case '/api/gps': return r(json(HLR.status(cfg, board, rt()).gps));
+        case '/api/gps/raw': {   // gps.cpp gpsRawJson: the last sentences of the demo world's receiver
+          var gs = HLR.status(cfg, board, rt()).gps;
+          return r(json({ lines: gs.state === 'running' ? HLR.gpsNmea(gs) : [] }));
+        }
         case '/api/config': return r(json(q.get('export') === '1' ? HLR.exportConfig(cfg) : HLR.publicConfig(cfg)));
         case '/api/channels': return r(json(HLR.channels(q.get('region') || 'US', board)));
         case '/api/scan/halow': {
@@ -325,6 +334,10 @@
           if (lc.err) return wait(400).then(function () { return err(lc.err, 409); });
           if (lc.body.command === 'reboot' || lc.body.command === 'halow') log('lora link: ' + lc.body.command + ' sent to ' + lc.body.peer);
           return wait(lc.ms).then(function () { return json(lc.body); });
+        }
+        case '/api/gps/probe': {   // gps.cpp gpsProbe
+          if (!HLR.status(cfg, board, rt()).gps.enabled) return r(err('GPS is off (gps.enabled)', 409));
+          return r(json({ ok: true }));
         }
         case '/api/lora/advert': {   // MeshCore: send our advert now
           var la = loraNow();

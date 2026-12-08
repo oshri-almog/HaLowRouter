@@ -41,6 +41,9 @@ upload firmware. Nothing leaves your browser; **Reset demo** starts over.
   Wio-SX1262 on the XIAO: a range test, a signed backup link (FLRC or LoRa) that shows the other units'
   HaLow state and can reboot them when HaLow is down, or a MeshCore repeater bridged between units
   over the network. See [docs/LORA.md](docs/LORA.md).
+- **Location and battery (optional):** with the Heltec GPS hat on the RC32 the overview shows the
+  position, satellites and GPS time. GPS time sets the clock when there is no internet. A LiPo cell on
+  the hat's battery port shows as voltage and charge. Any NMEA receiver on a serial line also works.
 - **USB network adapter (optional):** plug a PC, Raspberry Pi or Android phone into the USB-C port and
   it gets a routed LAN (CDC-NCM, about 5 Mbit/s) plus a serial console on the same cable.
 - **Network-wide client list:** every unit lists every device in the network (HaLow, Wi-Fi, Ethernet)

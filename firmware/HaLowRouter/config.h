@@ -162,6 +162,27 @@ struct LoraCfg {
   char mcName[24];      // advertised name, empty = hostname
 };
 
+// Optional GPS / GNSS receiver (gps.cpp): NMEA over UART1. On by default on the RC32: the Heltec
+// GPS hat (receiver TX on GPIO 44, power switch GPIO 45 high, as Meshtastic's heltec_rc32 variant);
+// off on the XIAO.
+struct GpsCfg {
+  bool enabled;
+  int8_t pinRx;         // the receiver's TX goes to this GPIO; -1 = find it among the free header pins
+  int8_t pinTx;         // this GPIO goes to the receiver's RX (needs a fixed pinRx), -1 = none: receive only
+  int8_t pinEn;         // the receiver's power switch, -1 = none (always powered)
+  bool enHigh;          // pinEn level that powers the receiver
+  uint32_t baud;        // 0 = find it; else 4800-460800
+  bool setClock;        // set the clock from GPS time while NTP has not set it
+};
+
+// Optional battery monitor (battery.cpp): a single Li-ion cell through a divider on an ADC pin.
+struct BatteryCfg {
+  int8_t pin;           // ADC GPIO, -1 = none
+  uint16_t dividerX100; // battery voltage / pin voltage x 100 (200 = two equal resistors)
+  int8_t ctrlPin;       // switches the divider on while measuring, -1 = none (always on)
+  bool ctrlHigh;        // ctrlPin level that switches it on
+};
+
 struct SysCfg {
   char hostname[32];
   char adminUser[32];
@@ -187,6 +208,8 @@ struct RouterConfig {
   HalowCfg halow;
   UsbCfg usb;
   LoraCfg lora;
+  GpsCfg gps;
+  BatteryCfg battery;
   PortForward pf[MAX_PORT_FORWARDS];
   uint8_t pfCount;
 };

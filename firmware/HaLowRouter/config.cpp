@@ -7,6 +7,8 @@
 #include <esp_mac.h>
 #include "cJSON.h"
 #include "lora.h"
+#include "gps.h"
+#include "battery.h"
 #include "mmwlan.h"
 #include "mmregdb.h"
 #include <math.h>
@@ -463,6 +465,21 @@ void configDefaults(RouterConfig &c) {
   c.lora.mcAdvertH = 12;
   c.lora.mcName[0] = 0;
 
+  // GPS: the Heltec GPS hat on the header (bit rate measured)
+  c.gps.enabled = true;
+  c.gps.pinRx = 44;
+  c.gps.pinTx = -1;
+  c.gps.pinEn = 45;
+  c.gps.enHigh = true;
+  c.gps.baud = 0;
+  c.gps.setClock = true;
+
+  // battery: the RC32's own VBAT divider (GPIO 7, 390k/100k, switched on by GPIO 15 high)
+  c.battery.pin = 7;
+  c.battery.dividerX100 = 490;
+  c.battery.ctrlPin = 15;
+  c.battery.ctrlHigh = true;
+
   c.pfCount = 0;
 
 #if HLR_HALOW_MORSE
@@ -488,6 +505,10 @@ void configDefaults(RouterConfig &c) {
   c.lora.pinMiso = 8;
   c.lora.pinRxen = 38;
   c.lora.spiMhz = 8;
+  c.gps.enabled = false;   // Seeed's L76K GNSS module for XIAO: RX 44 (D7), always powered
+  c.gps.pinEn = -1;
+  c.battery.pin = -1;      // no battery divider
+  c.battery.ctrlPin = -1;
   c.halow.mode = HALOW_STA;   // client of a HaLowRouter base with its default SSID / password
 #if HLR_XIAO_STAGING
   // first flash only: keep USB-Serial/JTAG (console + esptool) until HaLow is proven;
@@ -667,6 +688,20 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddBoolToObject(lm, "bridge", c.lora.mcBridge);
   cJSON_AddNumberToObject(lm, "advert_h", c.lora.mcAdvertH);
   cJSON_AddStringToObject(lm, "name", c.lora.mcName);
+  cJSON *gp = cJSON_AddObjectToObject(root, "gps");
+  cJSON_AddBoolToObject(gp, "enabled", c.gps.enabled);
+  cJSON *gpp = cJSON_AddObjectToObject(gp, "pins");
+  cJSON_AddNumberToObject(gpp, "rx", c.gps.pinRx);
+  cJSON_AddNumberToObject(gpp, "tx", c.gps.pinTx);
+  cJSON_AddNumberToObject(gpp, "en", c.gps.pinEn);
+  cJSON_AddBoolToObject(gp, "en_high", c.gps.enHigh);
+  cJSON_AddNumberToObject(gp, "baud", c.gps.baud);
+  cJSON_AddBoolToObject(gp, "set_clock", c.gps.setClock);
+  cJSON *bt = cJSON_AddObjectToObject(root, "battery");
+  cJSON_AddNumberToObject(bt, "pin", c.battery.pin);
+  cJSON_AddNumberToObject(bt, "divider", c.battery.dividerX100 / 100.0);
+  cJSON_AddNumberToObject(bt, "ctrl_pin", c.battery.ctrlPin);
+  cJSON_AddBoolToObject(bt, "ctrl_high", c.battery.ctrlHigh);
 
   cJSON *pf = cJSON_AddArrayToObject(root, "port_forwards");
   for (int i = 0; i < c.pfCount; i++) {
@@ -1042,6 +1077,8 @@ static bool validate(const RouterConfig &c, String &err) {
     }
   }
   if (!loraValidate(c, err)) return false;
+  if (!gpsValidate(c, err)) return false;
+  if (!batteryValidate(c, err)) return false;
   for (int i = 0; i < c.pfCount; i++) {
     const PortForward &p = c.pf[i];
     if (!p.extPort || !p.dstPort) { err = "port forward: ports must be 1-65535"; return false; }
@@ -1350,6 +1387,28 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
       if (ok && ((c->lora.mcSf && c->lora.mcSf < 5) || (c->lora.mcCr && c->lora.mcCr < 5))) { err = "lora.meshcore: sf must be 0 (preset) or 5-12, cr 0 (preset) or 5-8"; ok = false; }
       getBool(m, "bridge", c->lora.mcBridge);
       getStr(m, "name", c->lora.mcName, sizeof(c->lora.mcName));
+    }
+  }
+  if (ok && (o = cJSON_GetObjectItem(root, "gps"))) {
+    if (!cJSON_IsObject(o)) { err = "gps must be an object"; ok = false; }
+    if (ok) getBool(o, "enabled", c->gps.enabled);
+    ok = ok && getNum(o, "baud", c->gps.baud, 0, 460800, err);
+    if (ok) getBool(o, "set_clock", c->gps.setClock);
+    cJSON *p = cJSON_GetObjectItem(o, "pins");
+    if (ok && p && !cJSON_IsObject(p)) { err = "gps.pins must be an object"; ok = false; }
+    if (ok && p) ok = getNum(p, "rx", c->gps.pinRx, -1, 48, err) && getNum(p, "tx", c->gps.pinTx, -1, 48, err) &&
+                      getNum(p, "en", c->gps.pinEn, -1, 48, err);
+    if (ok) getBool(o, "en_high", c->gps.enHigh);
+  }
+  if (ok && (o = cJSON_GetObjectItem(root, "battery"))) {
+    if (!cJSON_IsObject(o)) { err = "battery must be an object"; ok = false; }
+    ok = ok && getNum(o, "pin", c->battery.pin, -1, 48, err) && getNum(o, "ctrl_pin", c->battery.ctrlPin, -1, 48, err);
+    if (ok) getBool(o, "ctrl_high", c->battery.ctrlHigh);
+    cJSON *dv = cJSON_GetObjectItemCaseSensitive(o, "divider");
+    if (ok && dv) {
+      double v = cJSON_IsNumber(dv) ? dv->valuedouble : -1;
+      if (v < 1 || v > 20) { err = "battery.divider must be 1.00-20.00"; ok = false; }
+      else c->battery.dividerX100 = (uint16_t)lround(v * 100);
     }
   }
   if (ok && (o = cJSON_GetObjectItem(root, "port_forwards")) && cJSON_IsArray(o)) {

@@ -92,6 +92,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <a data-p="eth" data-cap="eth">Ethernet</a>
  <a data-p="usb">USB network</a>
  <a data-p="lora" data-cap="lora">LoRa</a>
+ <a data-p="gps" data-cap="gps">Location (GPS)</a>
  <a data-p="wan">WAN / Uplinks</a>
  <a data-p="dhcp">DHCP &amp; DNS</a>
  <a data-p="fw">Port Forwarding</a>
@@ -120,6 +121,8 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <div class="card" data-cap="eth"><h3>Ethernet</h3><div class="kv" id="stEth"></div></div>
   <div class="card"><h3>USB network</h3><div class="kv" id="stUsb"></div></div>
   <div class="card" data-cap="lora"><h3>LoRa</h3><div class="kv" id="stLora"></div></div>
+  <div class="card" data-cap="gps"><h3>Location</h3><div class="kv" id="stGps"></div></div>
+  <div class="card hide" id="stBatCard"><h3>Battery</h3><div class="kv" id="stBat"></div></div>
   <div class="card"><h3>LAN segments</h3><div class="tw"><table id="stLans"></table></div></div>
  </div>
 </section>
@@ -360,6 +363,31 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  </div>
 </section>
 
+<!-- ============ GPS ============ -->
+<section id="p-gps" class="hide">
+ <h2>Location (GPS)</h2>
+ <div class="card">
+  <div class="row"><label>GPS receiver</label><input type="checkbox" data-k="gps.enabled"><div class="help">A GPS / GNSS receiver that sends NMEA over a serial line, such as the Heltec GPS hat on the RC32 header (or Seeed's L76K GNSS module on a XIAO's D6/D7). A missing receiver only shows as <i>not found</i> below. Applied at boot.</div></div>
+  <div data-show="gps.enabled==true">
+   <div class="row"><label>Set the clock from GPS</label><input type="checkbox" data-k="gps.set_clock"><div class="help">Until NTP sets it: the log, the client list and the BASE / LoRa timers get the right time on a network with no internet.</div></div>
+  </div>
+ </div>
+ <div class="card" data-show="gps.enabled==true">
+  <h3>Status</h3>
+  <div class="kv" id="gpsLive"></div>
+  <div class="bar" style="margin-top:10px"><button class="btn" onclick="gpsProbe()">Search for the receiver again</button><button class="btn" onclick="gpsRaw()">Show the last NMEA sentences</button><span id="gpsRes" class="mut"></span></div>
+  <pre class="hide" id="gpsRaw" style="white-space:pre-wrap;font-size:12px;margin-top:10px"></pre>
+ </div>
+ <div class="card" data-show="gps.enabled==true">
+  <h3>Hardware (advanced)</h3>
+  <p class="mut">The defaults match the Heltec GPS hat on the RC32 (receiver TX on GPIO 44, power switch on GPIO 45). Receive pin -1 = look for the receiver on the free header GPIOs; bit rate "find it" = measured.</p>
+  <div class="row"><label>Receive pin (RX)</label><input type="number" style="width:70px" min="-1" max="48" data-k="gps.pins.rx"><div class="help">The GPIO wired to the receiver's TX. -1 = find it.</div></div>
+  <div class="row"><label>Power switch pin</label><div class="bar"><input type="number" style="width:70px" min="-1" max="48" data-k="gps.pins.en"><label><input type="checkbox" data-k="gps.en_high"> on when high</label></div><div class="help">The GPIO that powers the receiver, -1 = always powered. Off while GPS is off.</div></div>
+  <div class="row"><label>Transmit pin (TX)</label><input type="number" style="width:70px" min="-1" max="48" data-k="gps.pins.tx"><div class="help">The GPIO wired to the receiver's RX, -1 = none. Not needed: the router only listens. Needs a fixed receive pin.</div></div>
+  <div class="row"><label>Bit rate</label><select data-k="gps.baud" data-num><option value="0">find it</option><option value="4800">4800</option><option value="9600">9600</option><option value="19200">19200</option><option value="38400">38400</option><option value="57600">57600</option><option value="115200">115200</option><option value="230400">230400</option><option value="460800">460800</option></select></div>
+ </div>
+</section>
+
 <!-- ============ WAN ============ -->
 <section id="p-wan" class="hide">
  <h2>WAN / Uplinks</h2>
@@ -426,6 +454,12 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <h3>Administrator</h3>
   <div class="row"><label>Username</label><input type="text" maxlength="31" data-k="sys.admin_user"></div>
   <div class="row"><label>New password</label><div class="pwwrap"><input type="password" maxlength="63" data-k="sys.admin_pass" placeholder="unchanged"><button class="btn" onclick="pw(this)">show</button></div></div>
+ </div>
+<div class="card">
+  <h3>Battery</h3>
+  <div class="row"><label>Battery sense pin</label><input type="number" style="width:70px" min="-1" max="48" data-k="battery.pin"><div class="help">The ADC GPIO with the battery voltage divider, -1 = no battery monitor. The RC32 measures its VBAT pin (the battery port of the GPS hat) on GPIO 7. Serial <code>battery scan</code> shows the voltage on each free ADC pin. Applied at boot.</div></div>
+  <div class="row" data-show="battery.pin!=-1"><label>Divider</label><input type="number" style="width:90px" min="1" max="20" step="0.01" data-k="battery.divider"><div class="help">Battery voltage / pin voltage: 2 for two equal resistors. RC32: 4.9 (390k / 100k).</div></div>
+  <div class="row" data-show="battery.pin!=-1"><label>Divider switch pin</label><div class="bar"><input type="number" style="width:70px" min="-1" max="48" data-k="battery.ctrl_pin"><label><input type="checkbox" data-k="battery.ctrl_high"> on when high</label></div><div class="help">The GPIO that connects the divider while measuring (RC32: 15), -1 = always connected.</div></div>
  </div>
 </section>
 
@@ -517,7 +551,7 @@ function ipOk(s){return /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d
 
 // ---------- navigation ----------
 function go(p){page=p;$$('nav a').forEach(a=>a.classList.toggle('on',a.dataset.p===p));$$('main>section').forEach(s=>s.classList.toggle('hide',s.id!=='p-'+p));$('#nav').classList.remove('open');
- if(['status','clients','usb','wan','lora'].includes(p))refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();if(p==='maint')fwPoll(true);location.hash=p}
+ if(['status','clients','usb','wan','lora','gps'].includes(p))refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();if(p==='maint')fwPoll(true);location.hash=p}
 $$('nav a').forEach(a=>a.onclick=()=>go(a.dataset.p));
 
 // ---------- config binding ----------
@@ -660,7 +694,7 @@ async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=
  const f=S.wifi;kv('#stWifi',[['Mode','<span class="pill">'+f.mode+'</span>'],f.ap_ssid&&['AP SSID',esc(f.ap_ssid)],f.ap_ip&&['AP address',f.ap_ip+' (ch '+f.ap_channel+')'],f.clients&&['AP clients',f.clients.length],f.sta_ssid&&['Uplink',esc(f.sta_ssid)+' — '+yes(f.sta_connected,'connected','not connected')],f.sta_rssi!=null&&['Uplink signal',f.sta_rssi+' dBm, ch '+f.sta_channel]]);
  const e=S.eth;kv('#stEth',[['Mode','<span class="pill">'+e.mode+'</span>'],e.mode!=='off'&&['Chip',e.present?esc((e.chip||'').toUpperCase())+' detected':'<span class="down">not detected</span>'],e.present&&['Link',e.link_detect===false?(e.w5100&&!e.w5100.alive?yes(false,'','chip not answering'):'not reported by the W5100'):yes(e.link,e.speed+' Mbps '+(e.full_duplex?'full':'half')+' duplex')],e.w5100&&['Frames',e.w5100.rx_frames+' in / '+e.w5100.tx_frames+' out'+(e.w5100.rx_errors+e.w5100.tx_errors?', '+(e.w5100.rx_errors+e.w5100.tx_errors)+' errors':'')],e.present&&['IP',e.ip],e.mac&&['MAC',e.mac]]);
  const u=S.usb||{mode:'off'};kv('#stUsb',[['Mode','<span class="pill">'+esc(u.mode)+'</span>'],u.paused&&['Paused',(u.paused==='safe_mode'?'safe mode after repeated crashes':'reboot for flashing')+' <span class="mut">(USB-Serial/JTAG port active; the next reset turns USB networking back on)</span>'],u.mode==='lan'&&!u.paused&&['Host',u.error?'<span class="down">'+esc(u.error)+'</span>':!u.started?'<span class="mut">starting</span>':yes(u.link,'connected',u.suspended?'suspended':u.mounted?'attached, interface not active':'not connected')],u.mode==='lan'&&['Address',esc(u.ip)+(u.offer_gateway===false?' <span class="mut">(no gateway offered)</span>':'')],u.mode==='lan'&&['Frames',u.rx_frames+' in / '+u.tx_frames+' out'+(u.tx_drops||u.rx_drops?', '+(u.tx_drops+u.rx_drops)+' dropped':'')],u.stall_resets&&['Stall resets',u.stall_resets],u.host_mac&&['Host MAC',esc(u.host_mac)],u.mac&&['Router MAC',esc(u.mac)]]);
- loraStatus();
+ loraStatus();gpsStatus();batStatus();
  if(page==='usb'){usbOwn();$('#usbLive').innerHTML=$('#stUsb').innerHTML;table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
  $('#stBaseCard').classList.toggle('hide',!b);if(b)renderBases(b);$('#stMeshCard').classList.toggle('hide',!(hm&&(hm.multi||hm.gws&&hm.gws.length)));if(hm&&hm.gws)renderMesh(hm);
  table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
@@ -852,6 +886,26 @@ function loraStatus(){const l=S.lora;if(!l||!$('#stLora'))return;const st=LORA_S
  $('#loraNeighCard').classList.toggle('hide',!mc);if(mc)$('#loraNeigh').innerHTML=mc.neighbours.length?'<tr><th>Name</th><th>Type</th><th>Key</th><th>Path</th><th>Signal</th><th>Last advert</th></tr>'+mc.neighbours.map(n=>'<tr><td>'+esc(n.name||'?')+'</td><td>'+esc(n.type)+'</td><td class="mut">'+esc(n.key)+'</td><td>'+(n.via_bridge?'via bridge, ':'')+(n.hops?n.hops+' hop'+(n.hops===1?'':'s'):'direct')+'</td><td>'+(n.rssi!=null?n.rssi.toFixed(0)+' dBm, SNR '+n.snr.toFixed(1):'—')+'</td><td>'+ago(n.age_s)+'</td></tr>').join(''):'<tr><td class="mut">No adverts heard yet.</td></tr>'}
 async function loraPing(){const r=$('#loraPingRes');r.textContent='pinging...';try{const p=await api('/api/lora/ping?count=3');const ok=p.replies.filter(x=>!x.timeout);r.innerHTML=p.received+'/'+p.sent+' answered'+(ok.length?': '+ok.map(x=>esc(x.from)+' '+x.rtt_ms+' ms, we heard '+x.rssi.toFixed(0)+' dBm / they heard '+x.peer_rssi+' dBm').join('; '):'');refresh()}catch(e){r.textContent=e.message}}
 async function loraCmd(id,c){const r=$('#loraCmdRes');if(c==='reboot'&&!confirm('Reboot '+id+' over the backup link?'))return;r.textContent=c+' → '+id+'...';try{const x=await api('/api/lora/cmd',{method:'POST',body:new URLSearchParams({peer:id,cmd:c})});r.innerHTML=esc(x.peer)+': '+(x.ok?'':'<span class="warn">refused</span> ')+esc(x.reply)+' <span class="mut">('+x.rtt_ms+' ms)</span>';refresh()}catch(e){r.textContent=e.message}}
+// GPS: the Location card on the overview and the Location page (status gps, firmware with caps.gps)
+function gpsPos(g){return g.lat.toFixed(6)+', '+g.lon.toFixed(6)}
+function gpsStatus(){const g=S.gps;if(!g||!$('#stGps'))return;const run=g.state==='running';
+ const st=!g.enabled?'disabled':g.state==='searching'?'<span class="mut">looking for the receiver</span>':g.state==='not found'?'<span class="down">receiver not found</span>':g.fix?'<span class="up">'+g.fix_type.toUpperCase()+' fix</span>':'<span class="warn">no fix yet</span> <span class="mut">(needs a view of the sky)</span>';
+ const map=g.lat!=null?' <a href="https://www.openstreetmap.org/?mlat='+g.lat+'&mlon='+g.lon+'#map=16/'+g.lat+'/'+g.lon+'" target="_blank" rel="noopener noreferrer">map</a>':'';
+ const rows=[['State',st],g.lat!=null&&[g.fix?'Position':'Last position',gpsPos(g)+map+(g.fix?'':' <span class="mut">'+ago(g.fix_age_s)+'</span>')],
+  g.fix&&g.alt_m!=null&&['Altitude',g.alt_m.toFixed(0)+' m'],g.fix&&g.speed_kmh>=1&&['Moving',g.speed_kmh.toFixed(1)+' km/h'+(g.course_deg!=null?', heading '+g.course_deg.toFixed(0)+'°':'')],
+  run&&['Satellites',g.sats_used+' used / '+g.sats_view+' in view'+(g.hdop!=null?' <span class="mut">(HDOP '+g.hdop.toFixed(1)+')</span>':'')],
+  run&&g.antenna&&['Antenna',g.antenna==='ok'?'ok':'<span class="warn">'+esc(g.antenna)+'</span>'],
+  g.utc&&['GPS time',new Date(g.utc*1000).toISOString().replace('T',' ').slice(0,19)+' UTC'+(g.clock_set?' <span class="mut">(set the clock)</span>':'')],
+  run&&['Receiver','GPIO '+g.rx_pin+(g.tx_pin>=0?' / '+g.tx_pin:'')+', '+g.baud+' baud'+(g.auto_pins?' <span class="mut">(found by itself)</span>':'')]];
+ kv('#stGps',rows);if(page!=='gps')return;
+ kv('#gpsLive',rows.concat([g.enabled&&['NMEA',g.sentences+' sentences'+(g.checksum_errors?', '+g.checksum_errors+' bad':'')]]))}
+// Battery (status battery, battery.cpp): the overview card, shown while a sense pin is set
+function batStatus(){const b=S.battery,card=$('#stBatCard');if(!card)return;card.classList.toggle('hide',!(b&&b.enabled));if(!b||!b.enabled)return;
+ const bar=b.percent!=null?' <span class="mut">'+'▮'.repeat(Math.round(b.percent/20))+'▯'.repeat(5-Math.round(b.percent/20))+'</span>':'';
+ kv('#stBat',[['State',b.state==='ok'?'<span class="up">ok</span>':b.state==='low'?'<span class="warn">low</span>':b.state==='absent'?'<span class="mut">no battery</span>':'<span class="mut">'+esc(b.state)+'</span>'],
+  b.percent!=null&&['Charge','about '+b.percent+' %'+bar],b.voltage!=null&&['Voltage',b.voltage.toFixed(2)+' V'],['Sense pin','GPIO '+b.pin+' <span class="mut">(divider '+b.divider+')</span>']])}
+async function gpsProbe(){const r=$('#gpsRes');try{await api('/api/gps/probe',{method:'POST'});r.textContent='searching...';setTimeout(refresh,6000)}catch(e){r.textContent=e.message}}
+async function gpsRaw(){const r=$('#gpsRaw');try{const x=await api('/api/gps/raw');r.textContent=x.lines.length?x.lines.join('\n'):'No sentences yet.';r.classList.remove('hide')}catch(e){$('#gpsRes').textContent=e.message}}
 async function loraAdvert(){const r=$('#loraAdvRes');try{await api('/api/lora/advert',{method:'POST'});r.textContent='advert queued'}catch(e){r.textContent=e.message}}
 async function doPing(){const r=$('#pingRes');r.textContent='pinging...';try{const p=await api('/api/ping?count=4&host='+encodeURIComponent($('#pingHost').value));r.innerHTML=`${p.ip}: ${p.recv}/${p.sent} replies`+(p.recv?`, min/avg/max ${p.min}/${p.avg}/${p.max} ms`:'')}catch(e){r.textContent=e.message}}
 async function loadLog(){const b=$('#logBox');b.textContent=await api('/api/log');b.scrollTop=b.scrollHeight}
@@ -881,7 +935,7 @@ function flash(){const f=$('#fwFile').files[0];if(!f)return toast('Choose a .bin
 
 // ---------- boot ----------
 loadCfg().then(()=>{const h=location.hash.slice(1);go(h&&$('#p-'+h)?h:'status')}).catch(e=>toast(e.message,true));
-setInterval(()=>{if(['status','clients','usb','wan','lora'].includes(page)&&!document.hidden)refresh()},4000);
+setInterval(()=>{if(['status','clients','usb','wan','lora','gps'].includes(page)&&!document.hidden)refresh()},4000);
 </script>
 </body>
 </html>
