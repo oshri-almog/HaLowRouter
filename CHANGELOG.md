@@ -43,6 +43,10 @@
   mean "never erase". The page now loads ESP Web Tools' install dialog up front and makes it never
   erase; if that cannot be applied, the manifests ask (erase unticked) instead of erasing. The
   setup guide's troubleshooting table shows how to write a lost license back.
+- **Boot loop with Wi-Fi and Ethernet both off** (RC32, Heltec backend): nothing set up esp_netif
+  (only Wi-Fi and Ethernet did), so a USB network adapter, or mDNS a few seconds after boot, hit
+  an assert and the unit restarted every few seconds; with USB on, it ended in USB safe mode.
+  Seen with a USB uplink after turning Wi-Fi off. esp_netif is now set up on every boot.
 
 ## v1.5.0 (2026-12-07)
 

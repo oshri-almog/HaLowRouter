@@ -1733,6 +1733,14 @@ void netBegin() {
   HEAPWATCH("after wifiBegin");
   ethBegin();
   HEAPWATCH("after ethBegin");
+  // esp_netif's own state (its API semaphores, the default event loop) is set up only by
+  // Network.begin(): Wi-Fi and Ethernet call it, but the Heltec HaLow driver starts lwIP's
+  // tcpip thread itself. With Wi-Fi and Ethernet both off (a USB uplink, or a HaLow station
+  // alone) nothing did, and the first esp_netif call made outside the tcpip thread asserted on
+  // the missing semaphore: usbnetBegin's esp_netif_new() during setup, or (USB paused in safe
+  // mode, or off) mDNS at 5 s - a boot loop. After halowBegin, so esp_netif_init sees lwIP
+  // already running and only adds its own state (as with Wi-Fi on); idempotent.
+  if (!Network.begin()) logf("net: esp_netif init FAILED");
   uplinksDecide();   // the interfaces started (or failed to; USB by its configuration): the active uplink
   if (!uplinksMulti()) logf("net: WAN=%s", wanIfName(activeWan()));
   usbnetBegin();
