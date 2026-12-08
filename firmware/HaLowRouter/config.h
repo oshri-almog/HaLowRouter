@@ -18,10 +18,13 @@ enum EthMode : uint8_t { ETH_OFF = 0, ETH_WAN, ETH_LAN };
 enum EthChip : uint8_t { ETH_CHIP_AUTO = 0, ETH_CHIP_W5500, ETH_CHIP_W5100 };
 enum WifiMode : uint8_t { WIFI_OFF_M = 0, WIFI_AP_M, WIFI_STA_M, WIFI_APSTA_M };
 enum HalowMode : uint8_t { HALOW_OFF = 0, HALOW_AP, HALOW_STA, HALOW_MESH_GW, HALOW_MESH_POINT };
-enum WanIf : uint8_t { WAN_NONE = 0, WAN_ETH, WAN_WIFI, WAN_HALOW };
-// USB networking on the ESP32-S3 OTG port (CDC-NCM + CDC-ACM console). LAN only:
-// "off" keeps the stock USB-Serial/JTAG port (console + flashing) exactly as before.
-enum UsbMode : uint8_t { USB_OFF = 0, USB_LAN };
+enum WanIf : uint8_t { WAN_NONE = 0, WAN_ETH, WAN_WIFI, WAN_HALOW, WAN_USB };
+// USB networking on the ESP32-S3 OTG port (CDC-NCM + CDC-ACM console). "off" keeps the stock
+// USB-Serial/JTAG port (console + flashing) exactly as before. "lan": this unit is the USB host's
+// router (a LAN with a DHCP server). "wan": the USB host (a phone running SegAP, a PC sharing its
+// connection) is this unit's router, so USB is an uplink like the others (wan.ifs.usb holds its
+// addressing); Heltec HaLow backend only (configUsbModeAllowed).
+enum UsbMode : uint8_t { USB_OFF = 0, USB_LAN, USB_WAN };
 
 // A routed LAN segment that this device serves (static IP + optional DHCP server).
 struct LanCfg {
@@ -42,8 +45,10 @@ struct WanCfg {
 
 // ---- Uplinks: every interface in a client role is one ----------------------------
 
-#define WAN_IF_COUNT 3
-static inline int wanIdx(WanIf w) { return (int)w - 1; }   // eth 0, wifi 1, halow 2 (WAN_NONE -> -1)
+// 4 is the hard maximum: the health probes carry the uplink index in 2 bits of the ICMP
+// sequence number (ulprobe.cpp)
+#define WAN_IF_COUNT 4
+static inline int wanIdx(WanIf w) { return (int)w - 1; }   // eth 0, wifi 1, halow 2, usb 3 (WAN_NONE -> -1)
 
 enum InetProbe : uint8_t { INET_PROBE_AUTO = 0, INET_PROBE_ON, INET_PROBE_OFF };
 // Compact addressing of one uplink (lwIP byte order, as (uint32_t)IPAddress): 24 B instead
@@ -51,7 +56,7 @@ enum InetProbe : uint8_t { INET_PROBE_AUTO = 0, INET_PROBE_ON, INET_PROBE_OFF };
 struct UlAddr { bool dhcp; uint32_t ip, mask, gw, dns1, dns2; };
 struct UplinkCfg {
   UlAddr ifs[WAN_IF_COUNT];    // index wanIdx()
-  WanIf order[WAN_IF_COUNT];   // always a permutation of ETH, HALOW, WIFI
+  WanIf order[WAN_IF_COUNT];   // always a permutation of ETH, HALOW, WIFI, USB
   InetProbe inetProbe;         // AUTO = on when 2+ uplinks are configured
   uint32_t probe[2];           // internet probe targets, 0 = unused
   uint8_t probeS, failN, okN;  // probe period (s); failed / ok rounds to change state
@@ -122,6 +127,9 @@ struct UsbCfg {
   UsbMode mode;
   bool offerGateway;    // DHCP hands out the router as default gateway (off = USB host keeps its own internet)
   LanCfg lan;
+  // "wan" mode: the USB host itself (the uplink's gateway, from our own uplink address) may open
+  // the web UI and the API, without sys.remote_admin (webui.cpp allowedSource)
+  bool wanAdmin;
 };
 
 // Optional LoRa module (lora.cpp, Waveshare Core2021-HF-M / Semtech LR2021). Off by default.
@@ -243,15 +251,15 @@ bool configFromJson(const char *json, String &err);
 // Which uplink is active or present at runtime is netmgr's business.
 WanIf configWanIf(const RouterConfig &c);
 bool configIsUplink(const RouterConfig &c, WanIf w);       // interface is in a client role
-int configUplinks(const RouterConfig &c, WanIf *out = nullptr);   // configured uplinks in wan.order (out[3])
-int configMaxUplinks();                                    // 1 on the Morse backend, else 3
+int configUplinks(const RouterConfig &c, WanIf *out = nullptr);   // configured uplinks in wan.order (out[WAN_IF_COUNT])
+int configMaxUplinks();                                    // 1 on the Morse backend, else WAN_IF_COUNT
 bool configInetProbeOn(const RouterConfig &c);             // wan.inet_probe with AUTO resolved
 WanCfg configUplinkWan(const RouterConfig &c, WanIf w);    // IPAddress view of ul.ifs[wanIdx(w)]
 void ulFromWan(UlAddr &a, const WanCfg &w);
 void ulToWan(WanCfg &w, const UlAddr &a);
-const char *wanIfName(WanIf w);                            // "eth" / "wifi" / "halow" / "none"
+const char *wanIfName(WanIf w);                            // "eth" / "wifi" / "halow" / "usb" / "none"
 bool wanIfFrom(const char *s, WanIf &out);                 // case-insensitive
-const char *wanIfLabel(WanIf w);                           // "Ethernet" / "Wi-Fi client" / "HaLow client"
+const char *wanIfLabel(WanIf w);                           // "Ethernet" / "Wi-Fi client" / "HaLow client" / "USB host (phone)"
 bool configParseMac(const char *s, uint8_t out[6]);   // strict "AA:BB:CC:DD:EE:FF", unicast
 int configHalowBases(const RouterConfig &c);          // BSSIDs listed in halow.bases
 bool configHalowDefaultCreds(const RouterConfig &c);  // the HaLow SSID or password is the factory one
@@ -279,6 +287,7 @@ const char *loraModeName(LoraMode m);
 // What this firmware / board supports (board.h): validation, defaults and the
 // "caps" object in /api/status all use these.
 bool configHalowModeAllowed(HalowMode m);          // Morse backend: off / sta only
+bool configUsbModeAllowed(UsbMode m);              // Morse backend (XIAO, rc32-morse): no "wan" (one uplink only)
 const char *const *configBoardRegions(int &n);     // XIAO: US/CA/AU; nullptr = any region
 bool configBoardHasWifi();                         // false on the XIAO (2.4 GHz radio kept off)
 bool configBoardHasEth();                          // false on the XIAO

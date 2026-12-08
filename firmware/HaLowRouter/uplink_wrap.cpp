@@ -17,12 +17,12 @@ volatile bool g_ulMulti = false;
 bool g_ulOwn = false;
 struct netif *g_ulActive = nullptr;
 volatile int8_t g_ulActiveIdx = -1;
-struct netif *g_ulNif[3] = {};
+struct netif *g_ulNif[WAN_IF_COUNT] = {};
 TaskHandle_t volatile g_tcpipTask = nullptr;
 volatile uint32_t g_ulBlocked = 0, g_ulDnsRec = 0, g_ulSeenDef = 0, g_ulSeenDns = 0, g_ulDnsBlocked = 0;
 volatile bool g_ulDnsDirty = false;
 portMUX_TYPE g_ulDnsMux = portMUX_INITIALIZER_UNLOCKED;
-uint32_t g_ulDns[3][2] = {};
+uint32_t g_ulDns[WAN_IF_COUNT][2] = {};
 uint32_t g_dnsGlobal[2] = {};
 volatile uint32_t g_dnsForeign = 0;
 

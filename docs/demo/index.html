@@ -277,14 +277,18 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <h2>USB network adapter</h2>
  <div class="card">
   <div class="row"><label>Mode</label><select data-k="usb.mode">
-   <option value="off">Disabled (USB port = serial console / flashing)</option><option value="lan">LAN (USB network adapter, CDC-NCM)</option></select>
-   <div class="help">Applied at boot. With <i>LAN</i>, a PC, Raspberry Pi or Android phone plugged into the USB-C port gets a wired network interface (about 5 Mbit/s, USB full speed) with an address from this router.</div></div>
+   <option value="off">Disabled (USB port = serial console / flashing)</option><option value="lan">LAN (USB network adapter, CDC-NCM)</option><option value="wan">Uplink (WAN): get internet from the USB host (e.g. a phone running SegAP)</option></select>
+   <div class="help">Applied at boot. With <i>LAN</i>, a PC, Raspberry Pi or Android phone plugged into the USB-C port gets a wired network interface (about 5 Mbit/s, USB full speed) with an address from this router. With <i>Uplink</i> it is the other way round: the USB host is this router's uplink and shares its internet with the router's networks.</div></div>
   <div data-show="usb.mode==lan">
    <div class="row"><label>Offer default gateway</label><input type="checkbox" data-k="usb.offer_gateway"><div class="help">On = the USB host may route its internet traffic through this router. Off = DHCP offers no gateway (management link): the host keeps its own internet connection and over USB reaches only the router itself (web UI, DNS, API at the router address). Devices on the router's other LANs need a static route on the host via the router address, or this option on.</div></div>
   </div>
+  <div data-show="usb.mode==wan">
+   <div class="row"><label>Allow admin from the USB host</label><input type="checkbox" data-k="usb.wan_admin"><div class="help">On = the USB host itself (the uplink's gateway, e.g. the phone) may open this web UI and the API over USB, as a LAN device can, without remote admin. Other hosts behind it may not. SegAP manages the router this way.</div></div>
+  </div>
  </div>
+ <div class="card" data-show="usb.mode==wan"><p>USB is an <b>uplink</b> (WAN). Its IP settings and its priority among the uplinks are on the <a href="#" onclick="go('wan');return false">WAN / Uplinks</a> page. SegAP writes a static address there for you when you choose "Phone is the router".</p></div>
  <div class="card" data-show="usb.mode==lan"><h3>USB LAN</h3><div data-lan="usb"></div><div id="usbOwn"></div></div>
- <div class="card" data-show="usb.mode==lan">
+ <div class="card" data-show="usb.mode!=off">
   <h3>Connected host</h3>
   <div class="kv" id="usbLive"></div>
   <div class="tw" style="margin-top:10px"><table id="usbHosts"></table></div>
@@ -298,7 +302,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
    <li>To give the port back permanently: set Mode to <i>Disabled</i> here, or type <code>config set {"usb":{"mode":"off"}}</code> on the new serial port. Last resort: hold BOOT while pressing RST.</li>
    <li>Phones power the board from their USB port: HaLow transmit peaks can exceed what some phones supply. Use a powered hub or a phone with a solid OTG supply if the link drops.</li>
   </ul>
-  <div class="bar" data-show="usb.mode==lan"><button class="btn" onclick="act('/api/usb/flashmode','Reboot with USB networking paused for one boot, to flash on the USB-Serial/JTAG port?')">Reboot for flashing</button></div>
+  <div class="bar" data-show="usb.mode!=off"><button class="btn" onclick="act('/api/usb/flashmode','Reboot with USB networking paused for one boot, to flash on the USB-Serial/JTAG port?')">Reboot for flashing</button></div>
  </div>
 </section>
 
@@ -543,7 +547,7 @@ const yes=(b,t='up',f='down')=>`<span class="dot ${b?'on':''}"></span>${b?t:f}`;
 function pw(b){const i=b.previousElementSibling;i.type=i.type==='password'?'text':'password';b.textContent=i.type==='password'?'show':'hide'}
 const ifName={eth:'Ethernet',wifi:'Wi-Fi 2.4 GHz',halow:'Wi-Fi HaLow',usb:'USB',none:'none'};
 // The uplinks: every interface in a client role, in wan.order; the first is the primary (config.h configUplinks)
-const UL_ROLE={eth:['wan'],halow:['sta','mesh_point'],wifi:['sta','apsta']};
+const UL_ROLE={eth:['wan'],halow:['sta','mesh_point'],wifi:['sta','apsta'],usb:['wan']};
 function upl(c){return c.wan.order.filter(i=>UL_ROLE[i].includes(c[i].mode))}
 function wanIf(c){return upl(c)[0]||'none'}
 function maxUl(){const c=caps();return c&&c.max_uplinks||1}
@@ -572,7 +576,7 @@ function renderUplinks(){const d=$('#ulList'),u=upl(C),mx=maxUl(),rows=mx>1?C.wa
  $('#wanIfL').textContent=mx>1?'Primary uplink':'Uplink interface';
  $('#ulHelp').innerHTML=mx>1?'Each interface in a client role is an uplink. Traffic uses the first healthy one in this order and moves back once it has been healthy for the failback time. Requires the DNS proxy. A Wi-Fi backup in AP+client mode must be on the AP\'s channel.':'The uplink is whichever interface is set to a client role: Ethernet <i>WAN</i>, HaLow <i>client</i> / <i>mesh point</i>, or Wi-Fi <i>client</i>. Only one can be active.';
  const f=(k,x)=>`<input type="text" style="max-width:170px" data-k="wan.ifs.${k}.${x}" data-ip>`,r=(l,h)=>`<div class="row"><label>${l}</label>${h}</div>`;
- d.innerHTML=rows.map(k=>{const n=u.indexOf(k);if(n<0)return`<div class="ul mut"><b>${ifName[k]}</b>: not an uplink (set ${ifName[k]} to a client role on <a href="#" onclick="go('${k}');return false">its page</a>)</div>`;
+ d.innerHTML=rows.map(k=>{const n=u.indexOf(k);if(n<0)return`<div class="ul mut"><b>${ifName[k]}</b>: not an uplink (set ${ifName[k]} to ${k==='usb'?'<i>Uplink</i>':'a client role'} on <a href="#" onclick="go('${k}');return false">its page</a>)</div>`;
   return(mx>1?`<div class="ul"><div class="bar"><b>${n+1}. ${ifName[k]}</b>`+(u.length>1?`<button class="btn" onclick="ulMove('${k}',-1)"${n?'':' disabled'}>&#9650;</button><button class="btn" onclick="ulMove('${k}',1)"${n<u.length-1?'':' disabled'}>&#9660;</button>`:'')+'</div>':'<div>')+
    r('Protocol',`<select data-k="wan.ifs.${k}.dhcp" data-bool><option value="true">DHCP client</option><option value="false">Static address</option></select>`)+
    `<div data-show="wan.ifs.${k}.dhcp==false">${r('IP address',f(k,'ip'))+r('Netmask',f(k,'mask'))+r('Gateway',f(k,'gw'))+r('DNS 1 / DNS 2','<div class="bar">'+f(k,'dns1')+f(k,'dns2')+'</div>')}</div></div>`}).join('');
@@ -597,6 +601,10 @@ function usbUseOwn(){Object.assign(C.usb.lan,usbOwnLan());fill();markDirty();if(
 async function loadCfg(){if(!S)try{S=await api('/api/status')}catch(e){}C=await api('/api/config');if(!C.lora)C.lora={enabled:false,freq_khz:0,tx_dbm:14,sf:9,bw_khz:125,cr:5,sync_word:18,spi_mhz:8,irq_dio:11,pins:{nss:5,rst:6,busy:16,irq:17,sck:41,mosi:40,miso:38,rxen:-1}};C.lora.mode=C.lora.mode||'ping';C.lora.link=Object.assign({modem:'auto',flrc_kbps:260,key:'',beacon_s:10,remote_cmds:true},C.lora.link);if(C.lora.pins&&C.lora.pins.rxen===undefined)C.lora.pins.rxen=-1;C.lora.meshcore=Object.assign({freq_khz:0,bw_khz:0,sf:0,cr:0,bridge:true,advert_h:12,name:''},C.lora.meshcore);if(!C.usb)C.usb={mode:'off',offer_gateway:true,lan:Object.assign({dhcp:true,lease_min:120,nat:true},usbOwnLan())};
  if(!C.wan.ifs){const a=()=>({dhcp:C.wan.dhcp,ip:C.wan.ip,mask:C.wan.mask,gw:C.wan.gw,dns1:C.wan.dns1,dns2:C.wan.dns2});Object.assign(C.wan,{order:['eth','halow','wifi'],ifs:{eth:a(),halow:a(),wifi:a()},inet_probe:'auto',probe:['1.1.1.1','8.8.8.8'],probe_s:5,fail_n:3,ok_n:3,failback_s:60,wifi_standby:'hot'})}
  if(!C.halow.bases)Object.assign(C.halow,{bases:['','','',''],base_names:['','','',''],bases_only:false,failback:false,fail_s:40});
+ // The router leaves an unused USB uplink out of wan.order / wan.ifs (older firmware refuses "usb" there): put it
+ // back as the parse would, last with the factory block, so it shows up once USB is set to Uplink. Firmware
+ // without the USB uplink (no caps.usb_modes) gets its config back unchanged.
+ if(caps()&&caps().usb_modes){if(!C.wan.order.includes('usb'))C.wan.order.push('usb');if(!C.wan.ifs.usb)C.wan.ifs.usb={dhcp:true,ip:'192.168.1.2',mask:'255.255.255.0',gw:'192.168.1.1',dns1:'1.1.1.1',dns2:'8.8.8.8'};if(C.usb.wan_admin===undefined)C.usb.wan_admin=true}
  buildLans();applyCaps();fill();dirty=false;$('#saveBar').classList.add('hide');if(page==='fw')renderPf();if(page==='dhcp')renderDhcp();if(page==='wizard')renderWizard()}
 // false = the user cancelled a warning
 function validate(){capsCheck();const bad=$$('[data-ip]').filter(i=>!i.closest('.hide')&&i.value&&!ipOk(i.value));if(bad.length){bad[0].focus();throw new Error('Invalid IP address: '+bad[0].value)}
@@ -645,7 +653,7 @@ function caps(){return S&&S.sys&&S.sys.caps}
 function loraSx(){const c=caps();return !!c&&c.lora_chip==='SX1262'}
 function applyCaps(){const c=caps();if(!c)return;
  const keep=(sel,list)=>{const e=$(sel);[...e.options].filter(o=>!list.includes(o.value)).forEach(o=>e.removeChild(o))};
- keep('[data-k="halow.mode"]',c.halow_modes);if($('#loraChipH'))$('#loraChipH').textContent=c.lora_chip?'('+c.lora_chip+' module)':'';if(c.regions)keep('[data-k="halow.region"]',c.regions);
+ keep('[data-k="halow.mode"]',c.halow_modes);keep('[data-k="usb.mode"]',c.usb_modes||['off','lan']);if($('#loraChipH'))$('#loraChipH').textContent=c.lora_chip?'('+c.lora_chip+' module)':'';if(c.regions)keep('[data-k="halow.region"]',c.regions);
  const lan=c.halow_modes.some(x=>x==='ap'||x==='mesh_gw');$('#baseCap').classList.toggle('hide',!c.halow_bases);
  $$('[data-cap]').forEach(e=>e.classList.toggle('hide',e.dataset.cap==='halowlan'?!lan:c[e.dataset.cap]===false));
  $$('[data-preset]').forEach(b=>{const k=b.dataset.preset,n=presetNeeds[k];const ok=c.halow_modes.includes(n[0])&&(!n[1]||c.wifi!==false)&&(!n[2]||c.eth!==false)&&(k!=='xiaousb'||c.wifi===false)&&(k!=='remotebk'||c.max_uplinks>1);b.classList.toggle('hide',!ok)})}
@@ -653,7 +661,8 @@ function capsCheck(){const c=caps();if(!c)return;
  if(!c.halow_modes.includes(C.halow.mode))throw new Error('This firmware supports these HaLow modes only: '+c.halow_modes.join(', ')+'.');
  if(c.regions&&C.halow.mode!=='off'&&!c.regions.includes(C.halow.region))throw new Error('HaLow region must be one of '+c.regions.join(', ')+' on this board.');
  if(c.wifi===false&&C.wifi.mode!=='off')throw new Error('This board keeps the 2.4 GHz Wi-Fi radio off.');
- if(c.eth===false&&C.eth.mode!=='off')throw new Error('Ethernet is not available on this board.')}
+ if(c.eth===false&&C.eth.mode!=='off')throw new Error('Ethernet is not available on this board.');
+ if(C.usb.mode==='wan'&&!(c.usb_modes||[]).includes('wan'))throw new Error('USB uplink needs the Heltec HaLow backend.')}
 
 // ---------- presets ----------
 function applyPreset(k){const h=C.halow,w=C.wifi,e=C.eth;
@@ -664,9 +673,10 @@ function applyPreset(k){const h=C.halow,w=C.wifi,e=C.eth;
  if(k==='xiaousb'){e.mode='off';h.mode='sta';w.mode='off';C.usb.mode='lan'}
  if(k==='meshpt'){e.mode='lan';h.mode='mesh_point';w.mode='ap';e.lan.ip='192.168.120.1';e.lan.dhcp_start='192.168.120.100';e.lan.dhcp_end='192.168.120.199';w.lan.ip='192.168.105.1';w.lan.dhcp_start='192.168.105.100';w.lan.dhcp_end='192.168.105.150'}
  // on remote's LAN addresses: the backup network cannot overlap a base unit's AP subnet, and Ethernet is a LAN, not a missing uplink
- if(k==='remotebk'){applyPreset('remote');w.mode='apsta';C.sys.dns_proxy=true;C.wan.order=['eth','halow','wifi'];C.wan.wifi_standby='hot'}
+ if(k==='remotebk'){applyPreset('remote');w.mode='apsta';C.sys.dns_proxy=true;C.wan.order=['eth','halow','wifi'].concat(C.wan.order.filter(x=>!['eth','halow','wifi'].includes(x)));C.wan.wifi_standby='hot'}
  if(k==='base2'){applyPreset('base');if(h.region==='US'){h.channel=44;h.bw=8}h.lan.dhcp_start='192.168.150.150';h.lan.dhcp_end='192.168.150.199'}}
-function preset(k){applyPreset(k);C.wan.dhcp=true;Object.values(C.wan.ifs).forEach(i=>i.dhcp=true);fill();markDirty();renderWizard();
+// every uplink back to DHCP, except the USB uplink: its static address is the USB host's (SegAP writes it)
+function preset(k){applyPreset(k);C.wan.dhcp=true;Object.entries(C.wan.ifs).forEach(([n,i])=>{if(n!=='usb')i.dhcp=true});fill();markDirty();renderWizard();
  toast(k==='remotebk'?'Pick the backup Wi-Fi network on the Wi-Fi page (Scan): its channel becomes the AP channel.':k==='base2'?'Use the same HaLow SSID and password as BASE 1, on its own channel. Set BASE 1\'s HaLow pool to .100-.149.':k==='meshgw'&&caps()&&caps().mesh_gw_max>0?'For several gateways pick a gateway number and press Fill IP and pool on the HaLow page':'Preset applied to the forms. Review, then Save & Apply.')}
 function renderWizard(){if(!C)return;const u=upl(C);const lans=[];if(C.eth.mode==='lan')lans.push('Ethernet '+C.eth.lan.ip);if(['ap','apsta'].includes(C.wifi.mode))lans.push('Wi-Fi "'+esc(C.wifi.ap_ssid)+'" '+C.wifi.lan.ip);if(['ap','mesh_gw'].includes(C.halow.mode))lans.push('HaLow "'+esc(C.halow.ssid)+'" '+C.halow.lan.ip);if(C.usb.mode==='lan')lans.push('USB '+C.usb.lan.ip);
  kv('#wzSummary',[u.length>1?['Uplinks',u.map(i=>ifShort[i]).join(' &gt; ')]:['Uplink (WAN)',ifName[wanIf(C)]],['HaLow',C.halow.mode+' — '+esc(C.halow.ssid)+' ('+C.halow.region+')'],['LAN segments',lans.join('<br>')||'none']])}
@@ -693,9 +703,11 @@ async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=
   b&&['BASE',baseLine(b)],hm&&meshLine(hm)&&['Gateway',meshLine(hm)],b&&(b.paused_by||b.error)&&['','<span class="warn">'+(b.paused_by==='crash_guard'?'BASE selector paused until restart (crash guard): any AP with this SSID may be used.':b.paused_by==='flap'?'BASE moves paused: too many in 10 min.':esc(b.error))+'</span>'],h.ssid&&[h.mode.startsWith('mesh')?'Mesh ID':'SSID',esc(h.ssid)],h.channel&&['Channel','ch '+h.channel+' / '+h.bw+' MHz'+(h.freq_khz?' @ '+(h.freq_khz/1000).toFixed(1)+' MHz':'')],!h.channel&&h.freq_khz&&['Frequency',(h.freq_khz/1000).toFixed(1)+' MHz, '+h.bw+' MHz'],h.rssi!=null&&['Signal',h.rssi+' dBm'+(h.noise!=null?' (noise '+h.noise+')':'')],h.bssid&&['BSSID',h.bssid],h.ip&&['IP',h.ip],h.clients&&['Stations',h.clients.length],h.relay&&['Station relay',relayLine(h.relay)],h.peers&&['Mesh peers',h.peers.length],h.region&&['Region',h.region],h.mac&&['MAC',h.mac],h.morse_fw&&['Morse FW',esc(h.morse_fw)],h.bcf&&['BCF',esc(h.bcf)]]);
  const f=S.wifi;kv('#stWifi',[['Mode','<span class="pill">'+f.mode+'</span>'],f.ap_ssid&&['AP SSID',esc(f.ap_ssid)],f.ap_ip&&['AP address',f.ap_ip+' (ch '+f.ap_channel+')'],f.clients&&['AP clients',f.clients.length],f.sta_ssid&&['Uplink',esc(f.sta_ssid)+' — '+yes(f.sta_connected,'connected','not connected')],f.sta_rssi!=null&&['Uplink signal',f.sta_rssi+' dBm, ch '+f.sta_channel]]);
  const e=S.eth;kv('#stEth',[['Mode','<span class="pill">'+e.mode+'</span>'],e.mode!=='off'&&['Chip',e.present?esc((e.chip||'').toUpperCase())+' detected':'<span class="down">not detected</span>'],e.present&&['Link',e.link_detect===false?(e.w5100&&!e.w5100.alive?yes(false,'','chip not answering'):'not reported by the W5100'):yes(e.link,e.speed+' Mbps '+(e.full_duplex?'full':'half')+' duplex')],e.w5100&&['Frames',e.w5100.rx_frames+' in / '+e.w5100.tx_frames+' out'+(e.w5100.rx_errors+e.w5100.tx_errors?', '+(e.w5100.rx_errors+e.w5100.tx_errors)+' errors':'')],e.present&&['IP',e.ip],e.mac&&['MAC',e.mac]]);
- const u=S.usb||{mode:'off'};kv('#stUsb',[['Mode','<span class="pill">'+esc(u.mode)+'</span>'],u.paused&&['Paused',(u.paused==='safe_mode'?'safe mode after repeated crashes':'reboot for flashing')+' <span class="mut">(USB-Serial/JTAG port active; the next reset turns USB networking back on)</span>'],u.mode==='lan'&&!u.paused&&['Host',u.error?'<span class="down">'+esc(u.error)+'</span>':!u.started?'<span class="mut">starting</span>':yes(u.link,'connected',u.suspended?'suspended':u.mounted?'attached, interface not active':'not connected')],u.mode==='lan'&&['Address',esc(u.ip)+(u.offer_gateway===false?' <span class="mut">(no gateway offered)</span>':'')],u.mode==='lan'&&['Frames',u.rx_frames+' in / '+u.tx_frames+' out'+(u.tx_drops||u.rx_drops?', '+(u.tx_drops+u.rx_drops)+' dropped':'')],u.stall_resets&&['Stall resets',u.stall_resets],u.host_mac&&['Host MAC',esc(u.host_mac)],u.mac&&['Router MAC',esc(u.mac)]]);
+ // usb.mode wan: the USB host is an uplink, so the rows show the uplink's address, gateway and protocol
+ const u=S.usb||{mode:'off'},uw=u.mode==='wan';kv('#stUsb',[['Mode','<span class="pill">'+esc(u.mode)+'</span>'+(uw?' <span class="mut">(uplink)</span>':'')],u.paused&&['Paused',(u.paused==='safe_mode'?'safe mode after repeated crashes':'reboot for flashing')+' <span class="mut">(USB-Serial/JTAG port active; the next reset turns USB networking back on)</span>'],u.mode!=='off'&&!u.paused&&['Host',u.error?'<span class="down">'+esc(u.error)+'</span>':!u.started?'<span class="mut">starting</span>':yes(u.link,'connected',u.suspended?'suspended':u.mounted?'attached, interface not active':'not connected')],u.mode==='lan'&&['Address',esc(u.ip)+(u.offer_gateway===false?' <span class="mut">(no gateway offered)</span>':'')],
+  uw&&!u.paused&&['Address',u.ip&&u.ip!=='0.0.0.0'?esc(u.ip)+' / '+esc(u.mask):'<span class="mut">none yet</span>'],uw&&!u.paused&&u.gw&&u.gw!=='0.0.0.0'&&['Gateway',esc(u.gw)],uw&&['Protocol',u.dhcp?'DHCP client':'static'],uw&&['Admin from the host',u.wan_admin?'allowed':'off'],u.mode!=='off'&&['Frames',u.rx_frames+' in / '+u.tx_frames+' out'+(u.tx_drops||u.rx_drops?', '+(u.tx_drops+u.rx_drops)+' dropped':'')],u.stall_resets&&['Stall resets',u.stall_resets],u.host_mac&&['Host MAC',esc(u.host_mac)],u.mac&&['Router MAC',esc(u.mac)]]);
  loraStatus();gpsStatus();batStatus();
- if(page==='usb'){usbOwn();$('#usbLive').innerHTML=$('#stUsb').innerHTML;table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
+ if(page==='usb'){usbOwn();$('#usbLive').innerHTML=$('#stUsb').innerHTML;if(uw)$('#usbHosts').innerHTML='';else table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
  $('#stBaseCard').classList.toggle('hide',!b);if(b)renderBases(b);$('#stMeshCard').classList.toggle('hide',!(hm&&(hm.multi||hm.gws&&hm.gws.length)));if(hm&&hm.gws)renderMesh(hm);
  table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
  if(page==='clients'){try{K=await api('/api/clients')}catch(e){K=null}renderClients(1)}}

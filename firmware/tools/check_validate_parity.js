@@ -39,6 +39,12 @@
  * And that the demo's per-unit USB LAN default (HLR.usbDefaultThird, 192.168.N.0/24) gives the
  * MAC -> N values config.cpp lists next to configUsbThirdForMac (and the fixed ones below), that its
  * factory defaults use it, and that HLR.status reports it as usb.lan_default on every build.
+ *
+ * Last the USB uplink (usb.mode "wan", a phone as the router): sys.caps (max_uplinks, usb_modes), sys.mac
+ * and sys.default_pass per build; the downgrade-safe omission (a config that never used the USB uplink
+ * has no "usb" in wan.order / wan.ifs, so firmware up to 1.5.0 still reads it) and its round trip; the
+ * boot-time repair of a USB uplink on a Morse build; the status of a USB uplink; and that config.cpp
+ * still has the texts the demo copies (a rename there fails here instead of drifting).
  */
 'use strict';
 const fs = require('fs');
@@ -237,4 +243,86 @@ for (const [board, backend] of VARIANTS) {
 }
 console.log(`usb subnet: ${USB_N.length + cExp.length} MAC -> N checks (${cExp.length} from config.cpp), defaults and ` +
             `status on ${VARIANTS.length} builds ` + (ubad ? `FAILED in ${ubad} case(s)` : 'match'));
-process.exit(bad || kbad || mbad || ubad ? 1 : 0);
+
+// USB uplink (usb.mode "wan")
+let wbad = 0;
+function wcheck(name, good, got) {
+  if (good) return;
+  wbad++;
+  console.log(`USB UPLINK ${name}: got ${JSON.stringify(got)}`);
+}
+const CAPS = { heltec: [4, ['off', 'lan', 'wan']], morse: [1, ['off', 'lan']] };   // configMaxUplinks, configUsbModeAllowed
+// (HLR.status models a board with its usual backend: the RC32 on Heltec, the XIAO on Morse)
+for (const [board, backend] of [['rc32', 'heltec'], ['xiao', 'morse']]) {
+  const def = HLR.defaults(board, backend);
+  const sy = HLR.status(def, board, { uptimeS: 3600 }).sys || {};
+  const c = sy.caps || {};
+  wcheck(`[${board}/${backend}] caps`, c.max_uplinks === CAPS[backend][0] &&
+         JSON.stringify(c.usb_modes) === JSON.stringify(CAPS[backend][1]), { max_uplinks: c.max_uplinks, usb_modes: c.usb_modes });
+  wcheck(`[${board}/${backend}] sys.mac`, sy.mac === HLR.sampleMac(board), sy.mac);
+  wcheck(`[${board}/${backend}] factory sys.default_pass`, sy.default_pass === true, sy.default_pass);
+  const pw = applied0(def, { sys: { admin_pass: 'a-new-one' } }, board, backend);
+  wcheck(`[${board}/${backend}] sys.default_pass after a new password`,
+         pw && HLR.status(pw, board, { uptimeS: 3600 }).sys.default_pass === false, pw && HLR.status(pw, board, { uptimeS: 3600 }).sys.default_pass);
+}
+function applied0(base, patch, board, backend) {
+  const r = HLR.applyConfig(base, JSON.stringify(patch), board, backend);
+  if (!r.ok) { wbad++; console.log(`USB UPLINK ${JSON.stringify(patch).slice(0, 80)} is rejected on ${board}/${backend}: ${r.error}`); }
+  return r.ok ? r.cfg : null;
+}
+const hasUsb = (j) => j.wan.order.includes('usb') || 'usb' in j.wan.ifs;
+// Downgrade safety (configToJson, usbUplinkUnused): left out while unused, kept once anything of it is set
+const FDEF = HLR.defaults('rc32', 'heltec');
+wcheck('factory config leaves usb out of wan.order / wan.ifs', !hasUsb(HLR.publicConfig(FDEF)) && !hasUsb(HLR.exportConfig(FDEF)),
+       HLR.publicConfig(FDEF).wan);
+const WAN = applied0(BENCH, { usb: { mode: 'wan' } }, 'rc32', 'heltec');
+if (WAN) {
+  wcheck('usb.mode "wan" keeps usb in wan.order and wan.ifs', WAN.wan.order.join() === 'eth,halow,wifi,usb' && WAN.wan.ifs.usb &&
+         WAN.usb.mode === 'wan' && WAN.usb.wan_admin === true, { order: WAN.wan.order, usb: WAN.usb });
+  const back = applied0(WAN, { usb: { mode: 'off' } }, 'rc32', 'heltec');
+  wcheck('back to off with the template address: left out again', back && !hasUsb(back), back && back.wan);
+  const t = applied0(WAN, { usb: { mode: 'off' }, wan: { ifs: { usb: { dhcp: false, ip: '10.48.1.2', mask: '255.255.255.0', gw: '10.48.1.1' } } } }, 'rc32', 'heltec');
+  wcheck('off with a static address of its own: kept', t && hasUsb(t) && t.wan.ifs.usb.ip === '10.48.1.2', t && t.wan);
+  // the README's downgrade command (a SegAP phone-router unit switched back): the factory block drops usb again
+  const lanT = t && applied0(t, { usb: { mode: 'lan' } }, 'rc32', 'heltec');
+  wcheck('lan keeps a static usb block', lanT && hasUsb(lanT), lanT && lanT.wan);
+  const dg = lanT && applied0(lanT, { usb: { mode: 'off' }, wan: { ifs: { usb: { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0',
+    gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' } } } }, 'rc32', 'heltec');
+  wcheck('the README downgrade command leaves usb out', dg && !hasUsb(dg) && !hasUsb(HLR.exportConfig(dg)), dg && dg.wan);
+  const o = applied0(BENCH, { wan: { order: ['usb', 'wifi'] } }, 'rc32', 'heltec');
+  wcheck('off but not last in wan.order: kept', o && o.wan.order.join() === 'usb,wifi,eth,halow', o && o.wan.order);
+  const s = applied0(BENCH, { wan: { order: ['wifi', 'eth'] } }, 'rc32', 'heltec');
+  wcheck('an order without usb: usb filled in last, then left out', s && s.wan.order.join() === 'wifi,eth,halow', s && s.wan.order);
+  // the round trip: a document without usb posted back is the same config
+  const rt = applied0(HLR.defaults('rc32', 'heltec'), HLR.exportConfig(FDEF), 'rc32', 'heltec');
+  wcheck('round trip of a document without usb', rt && JSON.stringify(rt) === JSON.stringify(HLR.exportConfig(FDEF)), rt && rt.wan);
+  // move-along: a single WAN moved onto USB does not take the old WAN's static block (the phone's net is its own)
+  const one = applied0(BENCH, { wifi: { mode: 'ap' }, usb: { mode: 'wan' } }, 'rc32', 'heltec');
+  wcheck('single WAN moved onto USB keeps the USB block', one && one.wan.ifs.usb.dhcp === true && one.wan.dhcp === true,
+         one && { wan: one.wan.dhcp, usb: one.wan.ifs.usb });
+  // the status of a USB uplink beside the Wi-Fi client
+  const st = HLR.status(WAN, 'rc32', { uptimeS: 3600 });
+  const u = st.usb || {};
+  const miss = ['ip', 'mask', 'gw', 'dhcp', 'wan_admin', 'mac', 'host_mac'].filter((k) => !(k in u));
+  wcheck('status usb in "wan" mode', u.mode === 'wan' && !miss.length && u.ip !== '0.0.0.0', { mode: u.mode, miss, ip: u.ip });
+  wcheck('status lans / leases without usb', !(st.lans || []).some((l) => l.iface === 'usb') && !(st.leases || []).some((l) => l.iface === 'usb'),
+         (st.lans || []).map((l) => l.iface));
+  const ue = (st.uplinks || []).find((x) => x.iface === 'usb');
+  wcheck('status uplinks has usb, after the Wi-Fi client', ue && ue.prio === 2 && ue.active && ue.ip === u.ip,
+         (st.uplinks || []).map((x) => [x.iface, x.prio, x.state, x.ip]));
+}
+// boot-time repair on a Morse build: USB back to the board's default mode, before the keep-one-uplink step
+for (const [board, backend, want] of [['rc32', 'morse', 'off'], ['xiao', 'morse', 'lan']]) {
+  const doc = HLR.exportConfig(HLR.defaults(board, backend));
+  doc.usb.mode = 'wan';
+  const r = HLR.loadSavedConfig(doc, board, backend);
+  wcheck(`[${board}/${backend}] saved USB uplink repaired`, r.cfg.usb.mode === want &&
+         r.warning.includes(`USB set to ${want} (the USB uplink needs the Heltec HaLow backend)`) && !r.warning.includes('kept only'),
+         { mode: r.cfg.usb.mode, warning: r.warning });
+}
+// the texts the demo copies from config.cpp
+for (const t of ['USB uplink needs the Heltec HaLow backend', "' (off, lan or wan)'", '"USB host (phone)"',
+                 '(eth, halow, wifi, usb)', 'USB set to ', '"wan_admin"'])
+  wcheck(`config.cpp has ${t}`, ccpp.includes(t.replace(/^'|'$/g, '')), 'missing');
+console.log(`usb uplink: caps, sys.mac / default_pass, omission, repair and status ` + (wbad ? `FAILED in ${wbad} check(s)` : 'match'));
+process.exit(bad || kbad || mbad || ubad || wbad ? 1 : 0);

@@ -3,7 +3,8 @@
  * MM6108 Wi-Fi HaLow) + W5500 Ethernet hat.
  *
  * Interfaces:   W5500/W5100 Ethernet (SPI3), 2.4 GHz Wi-Fi, Wi-Fi HaLow (SPI2),
- *               optional USB network adapter (CDC-NCM on the USB-C port),
+ *               optional USB network adapter (CDC-NCM on the USB-C port: a LAN, or
+ *               an uplink through a phone or PC on the RC32's Heltec builds),
  *               optional LoRa module (LR2021 on SPI3 beside Ethernet, RC32 only),
  *               optional GPS receiver (NMEA on UART1: position, GPS time)
  * Roles:        any one interface can be the WAN (DHCP/static client);

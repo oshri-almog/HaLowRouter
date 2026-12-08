@@ -28,7 +28,7 @@ struct cJSON;
 
 enum UlState : uint8_t { ULS_OFF, ULS_ABSENT, ULS_COLD, ULS_DOWN, ULS_CHECKING, ULS_HEALTHY, ULS_FAILED, ULS_REFUSED };
 // Test faults: link = the uplink's link is taken down (HaLow station disabled, Wi-Fi client
-// parked, Ethernet netif link down); gw = no reply from anywhere (probes and data);
+// parked, Ethernet / USB netif link down); gw = no reply from anywhere (probes and data);
 // inet = only hosts outside the uplink's subnet stop answering.
 enum UlFault : uint8_t { ULF_NONE, ULF_LINK, ULF_GW, ULF_INET };
 
@@ -58,7 +58,7 @@ bool uplinksUse(const char *iface, String &err);
 bool uplinksFault(const char *iface, const char *mode, uint32_t secs, String &err);
 // netStatusJson, multi or probe-only mode: the engine's wan.* keys and the "uplinks" entries
 void uplinksStatusJson(cJSON *wan, cJSON *uplinks);
-// Serial `uplink [use <eth|halow|wifi|auto> | fault <if> <none|link|gw|inet> [secs]]` (args
+// Serial `uplink [use <eth|halow|wifi|usb|auto> | fault <if> <none|link|gw|inet> [secs]]` (args
 // after "uplink"): "OK <json>" or "ERR <reason>"
 String uplinksCommand(const char *args);
 #else

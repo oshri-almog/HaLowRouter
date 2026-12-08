@@ -8,7 +8,8 @@
 //   tcpip thread: usbTransmit() copies a frame into the TX queue and wakes the
 //     usbd task (usbd_defer_func, at most one wake-up queued).
 //   loop task: usbnetLoop() applies link changes to lwIP (tcpip_callback) and
-//     tells netmgr (DHCP server, NAPT); the console reads through UsbConsole.
+//     tells netmgr (DHCP server, NAPT; "wan" mode: the uplink's address changes);
+//     the console reads through UsbConsole.
 //
 // halow_if.h must come first: it sets LWIP_NETIF_LINK_CALLBACK before lwIP headers
 // so struct netif matches the precompiled libraries.
@@ -26,6 +27,7 @@
 #include <soc/usb_wrap_struct.h>
 #include <lwip/tcpip.h>
 #include <lwip/netif.h>
+#include <lwip/dhcp.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -37,6 +39,7 @@
 #include "config.h"
 #include "logbuf.h"
 #include "netmgr.h"
+#include "uplinks.h"
 
 // ---------------------------------------------------------------------------
 // USB identity
@@ -143,6 +146,8 @@ static volatile bool s_mounted = false, s_suspended = false;
 // host has re-enumerated; the link must not come back up on that stale state.
 static volatile bool s_awaitReenum = false;
 static bool s_linkApplied = false;           // loop task only
+static bool s_dhcpStarted = false;           // "wan" mode, DHCP: tcpip thread only
+static uint32_t s_ulIp = 0, s_ulGw = 0;      // "wan" mode: the uplink address last seen (loop task)
 
 static volatile uint32_t s_rxFrames, s_txFrames, s_rxDrops, s_txDrops, s_stallResets;
 
@@ -743,8 +748,16 @@ static bool macIn(const uint8_t m[6], const uint8_t (*list)[6], int n) {
   return false;
 }
 
-// Router-side MAC of the USB LAN: locally administered, unicast and different
-// from every other MAC of this unit and from the host side.
+// Host-side MAC (the one the host gives its USB network interface, NCM iMACAddress) and
+// router-side MAC: both stable per board, unicast, and different from every other MAC of this
+// unit and from each other.
+//  - "lan": the universal BT MAC, so Linux / Android name the interface eth*, not usb*.
+//  - "wan": the BT MAC made locally administered. Linux's usbnet names a point-to-point NCM
+//    device with a locally administered MAC usbN on every kernel, so Android's EthernetService
+//    (which claims eth\d) never takes the link over with its own DHCP client and default
+//    route: the phone app (SegAP) owns it. If it collides with one of our MACs, bits 2-7 of the
+//    first byte change (still locally administered, still unicast) until it does not.
+// The router side: locally administered, from the STA MAC.
 static void pickMacs() {
   uint8_t used[6][6];
   memset(used, 0, sizeof(used));
@@ -754,10 +767,16 @@ static void pickMacs() {
   esp_read_mac(used[3], ESP_MAC_BT);
   struct netif *hn = HLR_HALOW.netif();
   if (hn && hn->hwaddr_len == 6) memcpy(used[4], hn->hwaddr, 6);
-  memcpy(s_hostMac, used[3], 6);   // host side: the universal BT MAC (Linux/Android name it eth*, not usb*)
-  memcpy(used[5], s_hostMac, 6);
-  if (s_hostMac[0] & 0x02) logf("usb: note: host MAC %02X:%02X:%02X:%02X:%02X:%02X is locally administered",
-                                s_hostMac[0], s_hostMac[1], s_hostMac[2], s_hostMac[3], s_hostMac[4], s_hostMac[5]);
+  memcpy(s_hostMac, used[3], 6);
+  if (cfg.usb.mode == USB_WAN) {
+    uint8_t b0 = (uint8_t)((used[3][0] | 0x02) & 0xFE);
+    s_hostMac[0] = b0;
+    for (uint8_t k = 1; k < 64 && macIn(s_hostMac, used, 5); k++) s_hostMac[0] = (uint8_t)(b0 ^ (k << 2));
+  } else if (s_hostMac[0] & 0x02) {
+    logf("usb: note: host MAC %02X:%02X:%02X:%02X:%02X:%02X is locally administered", s_hostMac[0], s_hostMac[1],
+         s_hostMac[2], s_hostMac[3], s_hostMac[4], s_hostMac[5]);
+  }
+  memcpy(used[5], s_hostMac, 6);   // before the router side is picked: it must differ from it too
   memcpy(s_devMac, used[0], 6);
   for (uint8_t k = 4; k < 64; k++) {
     s_devMac[0] = (uint8_t)(((used[0][0] | 0x02) & 0xFE) ^ (k << 2));
@@ -766,9 +785,18 @@ static void pickMacs() {
   memcpy(tud_network_mac_address, s_hostMac, 6);
 }
 
+// "wan" mode: the netif is up from the start, so a static uplink address is ours (status, the
+// WAN address checks) like an Ethernet WAN's while no host is attached; its link stays down
+// until the host selects the NCM data interface (linkCb). tcpip thread.
+static void upCb(void *) {
+  struct netif *n = usbnetNetif();
+  if (n) netif_set_up(n);
+}
+
 void usbnetBegin() {
   if (s_prevFails) logf("usb: the last %u reset(s) were crashes", (unsigned)s_prevFails);
-  if (cfg.usb.mode != USB_LAN) return;
+  if (cfg.usb.mode == USB_OFF || !configUsbModeAllowed(cfg.usb.mode)) return;   // (validation refuses the latter)
+  bool wan = cfg.usb.mode == USB_WAN;
   if (s_paused) {
     if (!strcmp(s_paused, "maintenance"))
       logf("usb: maintenance boot: USB networking paused until the next reset; console and flashing on USB-Serial/JTAG");
@@ -805,22 +833,46 @@ void usbnetBegin() {
     return;
   }
 
-  // lwIP interface: Ethernet netstack, static router address, our own driver.
-  // No DHCP client and no IP events; it is brought up/down by usbnetLoop().
+  // lwIP interface: Ethernet netstack, our own driver, brought up/down by usbnetLoop().
+  //  - "lan": the static router address (gw = itself), no DHCP client.
+  //  - "wan": the static uplink address of wan.ifs.usb (gw = the USB host, our router), or
+  //    0.0.0.0 and lwIP's own DHCP client, started on the first link-up (linkCb). esp_netif's
+  //    DHCP client is not used: the netif has no IP events of its own and is driven by the
+  //    link of the USB host, not by esp_netif's connected / disconnected actions.
   static esp_netif_ip_info_t ipInfo;
-  ipInfo.ip.addr = (uint32_t)cfg.usb.lan.ip;
-  ipInfo.gw.addr = (uint32_t)cfg.usb.lan.ip;
-  ipInfo.netmask.addr = (uint32_t)cfg.usb.lan.mask;
+  const UlAddr &ua = cfg.ul.ifs[wanIdx(WAN_USB)];
+  if (!wan) {
+    ipInfo.ip.addr = (uint32_t)cfg.usb.lan.ip;
+    ipInfo.gw.addr = (uint32_t)cfg.usb.lan.ip;
+    ipInfo.netmask.addr = (uint32_t)cfg.usb.lan.mask;
+  } else if (!ua.dhcp) {
+    ipInfo.ip.addr = ua.ip;
+    ipInfo.gw.addr = ua.gw;
+    ipInfo.netmask.addr = ua.mask;
+  } else {
+    ipInfo.ip.addr = ipInfo.gw.addr = ipInfo.netmask.addr = 0;
+  }
   esp_netif_inherent_config_t base_cfg;
   memset(&base_cfg, 0, sizeof(base_cfg));
   base_cfg.flags = (esp_netif_flags_t)ESP_NETIF_DEFAULT_ARP_FLAGS;
   memcpy(base_cfg.mac, s_devMac, 6);
   base_cfg.ip_info = &ipInfo;
-  base_cfg.get_ip_event = 0;    // 0 = no event (as the Wi-Fi AP default config)
-  base_cfg.lost_ip_event = 0;
+  // IP events: esp_netif's lwIP status callback posts get_ip_event whenever the netif's IPv4
+  // address differs from what esp_netif recorded, with no check for 0. In "lan" mode the
+  // address never changes, so 0 (no event, as the Wi-Fi AP default config) never fires. In
+  // "wan" mode a DHCP lease does change it, and 0 is IP_EVENT_STA_GOT_IP: the Wi-Fi driver's
+  // default handler would take a USB lease for the Wi-Fi client's and tell the driver the
+  // station has an address. The PPP ids are never used otherwise (no PPP here), and Arduino's
+  // Network layer drops them for a netif it does not know.
+  base_cfg.get_ip_event = wan ? IP_EVENT_PPP_GOT_IP : 0;
+  base_cfg.lost_ip_event = wan ? IP_EVENT_PPP_LOST_IP : 0;
   base_cfg.if_key = "USB_NCM";
   base_cfg.if_desc = "usb";
-  base_cfg.route_prio = 5;
+  // esp_netif makes the up interface with the highest route_prio lwIP's default whenever one
+  // changes state (defaults: STA 100, ETH 50, PPP 20, AP 10). "lan": 5, never the default.
+  // "wan": 30, above the Wi-Fi AP (which would otherwise take the default when it starts) and
+  // below the other uplinks; the routing pass (netmgr applyRoutingCb, every 2 s) decides anyway.
+  base_cfg.route_prio = wan ? 30 : 5;
   esp_netif_driver_ifconfig_t drv;
   memset(&drv, 0, sizeof(drv));
   drv.handle = &s_drvTag;
@@ -840,10 +892,18 @@ void usbnetBegin() {
   }
   esp_netif_action_start(s_netif, nullptr, 0, nullptr);
 
-  logf("usb: LAN %s/%s, router MAC %02X:%02X:%02X:%02X:%02X:%02X, host MAC %02X:%02X:%02X:%02X:%02X:%02X",
-       cfg.usb.lan.ip.toString().c_str(), cfg.usb.lan.mask.toString().c_str(), s_devMac[0], s_devMac[1], s_devMac[2],
-       s_devMac[3], s_devMac[4], s_devMac[5], s_hostMac[0], s_hostMac[1], s_hostMac[2], s_hostMac[3], s_hostMac[4],
-       s_hostMac[5]);
+  char what[64];
+  if (!wan)
+    snprintf(what, sizeof(what), "LAN %s/%s", cfg.usb.lan.ip.toString().c_str(), cfg.usb.lan.mask.toString().c_str());
+  else if (!ua.dhcp)
+    snprintf(what, sizeof(what), "uplink %s/%s gw %s", IPAddress(ua.ip).toString().c_str(),
+             IPAddress(ua.mask).toString().c_str(), IPAddress(ua.gw).toString().c_str());
+  else
+    strlcpy(what, "uplink, DHCP client", sizeof(what));
+  logf("usb: %s, router MAC %02X:%02X:%02X:%02X:%02X:%02X, host MAC %02X:%02X:%02X:%02X:%02X:%02X", what, s_devMac[0],
+       s_devMac[1], s_devMac[2], s_devMac[3], s_devMac[4], s_devMac[5], s_hostMac[0], s_hostMac[1], s_hostMac[2],
+       s_hostMac[3], s_hostMac[4], s_hostMac[5]);
+  if (wan) tcpip_callback(upCb, nullptr);
   logf("usb: switching the USB port to OTG; console continues on the new USB serial port");
   delay(50);   // let the line above reach the USB-Serial/JTAG console
   if (xTaskCreatePinnedToCore(usbdTask, "usbd", 4096, nullptr, 10, &s_task, 1) != pdPASS) {
@@ -853,17 +913,44 @@ void usbnetBegin() {
   }
 }
 
-// lwIP link state, applied in the tcpip thread
+// lwIP link state, applied in the tcpip thread.
+// "wan" mode keeps the netif up when the host goes (only its link drops), so a static address,
+// or a DHCP lease still valid, survives an unplug or the stall watchdog's re-enumeration. The
+// DHCP client starts on the first link-up and stays: lwIP's netif_set_link_up then re-checks
+// the lease itself (dhcp_network_changed: a quick re-request of the old address).
 static void linkCb(void *arg) {
   struct netif *n = usbnetNetif();
   if (!n) return;
+  bool wan = cfg.usb.mode == USB_WAN;
   if (arg) {
     netif_set_up(n);
     netif_set_link_up(n);
+    if (wan && cfg.ul.ifs[wanIdx(WAN_USB)].dhcp && !s_dhcpStarted) {
+#if LWIP_NETIF_HOSTNAME
+      n->hostname = cfg.sys.hostname;   // DHCP option 12: the USB host lists us by name (cfg lives forever)
+#endif
+      err_t e = dhcp_start(n);
+      s_dhcpStarted = e == ERR_OK;
+      if (e != ERR_OK) logf("usb: uplink DHCP client did not start (lwIP error %d); retried at the next link-up", (int)e);
+    }
   } else {
     netif_set_link_down(n);
-    netif_set_down(n);
+    if (!wan) netif_set_down(n);
   }
+}
+
+// "wan" mode, loop task: a new or lost uplink address (DHCP lease, or the static one once the
+// netif is up). esp_netif posts no event the firmware listens to for this netif, so it is polled;
+// the routing pass moves the default route and the DNS, the uplink engine re-judges the uplink.
+static void uplinkAddrCheck() {
+  uint32_t ip, mask, gw;
+  if (!usbnetUplinkAddr(ip, mask, gw) || (ip == s_ulIp && gw == s_ulGw)) return;
+  s_ulIp = ip;
+  s_ulGw = gw;
+  if (ip) logf("usb: uplink got %s gw %s", IPAddress(ip).toString().c_str(), IPAddress(gw).toString().c_str());
+  else logf("usb: uplink lost address");
+  netScheduleRouting();
+  uplinksKick();
 }
 
 void usbnetLoop() {
@@ -873,15 +960,18 @@ void usbnetLoop() {
   }
   if (!s_netif) return;
   bool want = s_dataActive;
-  if (want == s_linkApplied) return;
-  s_linkApplied = want;
-  tcpip_callback(linkCb, want ? (void *)1 : nullptr);
-  logf("usb: host %s", want ? "connected, link up" : "gone, link down");
-  netUsbLinkChanged(want);
+  if (want != s_linkApplied) {
+    s_linkApplied = want;
+    tcpip_callback(linkCb, want ? (void *)1 : nullptr);
+    logf("usb: host %s", want ? "connected, link up" : "gone, link down");
+    netUsbLinkChanged(want);
+  }
+  if (cfg.usb.mode == USB_WAN) uplinkAddrCheck();
 }
 
 bool usbnetActive() { return s_otgActive; }
 const char *usbnetPaused() { return s_paused; }
+const char *usbnetError() { return s_error; }
 
 bool usbnetRequestFlashMode() {
   if (!s_running || !s_task) return false;
@@ -891,6 +981,17 @@ bool usbnetRequestFlashMode() {
 }
 bool usbnetLinkUp() { return s_linkApplied; }
 struct netif *usbnetNetif() { return s_netif ? (struct netif *)esp_netif_get_netif_impl(s_netif) : nullptr; }
+
+bool usbnetUplinkAddr(uint32_t &ip, uint32_t &mask, uint32_t &gw) {
+  ip = mask = gw = 0;
+  struct netif *n = usbnetNetif();
+  if (!n) return false;
+  if (netif_is_up(n) && (ip = ip4_addr_get_u32(netif_ip4_addr(n))) != 0) {
+    mask = ip4_addr_get_u32(netif_ip4_netmask(n));
+    gw = ip4_addr_get_u32(netif_ip4_gw(n));
+  }
+  return true;
+}
 
 bool usbnetHostMac(uint8_t mac[6]) {
   if (!s_netif) return false;

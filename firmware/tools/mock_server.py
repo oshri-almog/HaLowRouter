@@ -11,6 +11,7 @@
     python firmware/tools/mock_server.py --bignet       ->  several routers and devices in /api/clients
     python firmware/tools/mock_server.py --mesh gw      ->  numbered mesh gateway 1 of several
     python firmware/tools/mock_server.py --mesh point   ->  mesh point that follows several gateways
+    python firmware/tools/mock_server.py --usb-wan      ->  RC32 whose uplink is a phone on its USB port (SegAP)
 
 The sample data describes a "base" unit: Ethernet (W5500 hat) WAN to a home router, a 2.4 GHz
 Wi-Fi AP for phones and laptops, and a HaLow AP with one remote unit associated. The remote unit
@@ -54,6 +55,12 @@ describes a mesh point (Ethernet LAN + Wi-Fi AP) that follows the gateways: 1 (s
 from it), 2 (standby) and 3 (not heard for 55 s, stale); wan.gw and the DNS follow the selection.
 "Use" / "Auto" (POST /api/mesh/use?gw=<1-4|auto>) answer as on a unit. --mesh-conflict adds a
 conflict: gateway 3 announces number 1.
+
+--usb-wan describes an RC32 (Heltec backend) set up by SegAP with "Phone is the router": usb.mode
+"wan" with the static uplink address 10.48.1.2/24 via the phone at 10.48.1.1, Ethernet off (no hat),
+so the USB host is its one uplink. With --multiwan the USB uplink is added after HaLow and Wi-Fi.
+GET /api/config leaves an unused USB uplink out of wan.order / wan.ifs, as the firmware does
+(downgrade safety), so the UI's own fill-in is exercised in every world.
 """
 import argparse
 import copy
@@ -76,24 +83,27 @@ MULTIBASE = False   # --multibase
 BIGNET = False   # --bignet
 MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
+USB_WAN = False   # --usb-wan
+ADMIN_PASS = ["admin"]   # the running admin password (GET /api/config hides it): the factory one until changed
 FW = "1.5.0"
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {
     "rc32": {"halow_modes": ["off", "ap", "sta", "mesh_gw", "mesh_point"], "regions": None, "wifi": True,
-             "eth": True, "halow_scan": True, "max_uplinks": 3, "halow_bases": 4, "halow_scan_async": True,
-             "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021", "gps": True},
+             "eth": True, "halow_scan": True, "max_uplinks": 4, "halow_bases": 4, "halow_scan_async": True,
+             "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021", "gps": True, "usb_modes": ["off", "lan", "wan"]},
     "xiao": {"halow_modes": ["off", "sta"], "regions": ["US", "CA", "AU"], "wifi": False, "eth": False,
              "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True, "mesh_gw_max": 0,
-             "lora": True, "lora_chip": "SX1262", "gps": True},
+             "lora": True, "lora_chip": "SX1262", "gps": True, "usb_modes": ["off", "lan"]},
 }
 
 
 def caps():
-    """sys.caps of this board and HaLow backend: the Morse backend is a station only, with one uplink."""
+    """sys.caps of this board and HaLow backend: the Morse backend is a station only, with one uplink and no
+    USB uplink (configUsbModeAllowed)."""
     c = dict(CAPS[BOARD])
     if BACKEND == "morse":
-        c.update({"halow_modes": ["off", "sta"], "max_uplinks": 1, "mesh_gw_max": 0})
+        c.update({"halow_modes": ["off", "sta"], "max_uplinks": 1, "mesh_gw_max": 0, "usb_modes": ["off", "lan"]})
     return c
 
 
@@ -120,7 +130,7 @@ def usb_lan_default():
     return f"192.168.{usb_default_third(SAMPLE_MAC[BOARD])}.1"
 
 
-UL_ORDER = ["eth", "halow", "wifi"]   # the default wan.order
+UL_ORDER = ["eth", "halow", "wifi", "usb"]   # the default wan.order
 UL_KEYS = ("dhcp", "ip", "mask", "gw", "dns1", "dns2")   # one uplink's addressing
 WAN_ADDR = {"dhcp": True, "ip": "192.168.1.2", "mask": "255.255.255.0", "gw": "192.168.1.1", "dns1": "1.1.1.1",
             "dns2": "8.8.8.8"}
@@ -131,7 +141,7 @@ CFG = {
             "tz": "UTC0", "remote_admin": False, "dns_proxy": True, "dns1": "0.0.0.0", "dns2": "0.0.0.0",
             "wan_watchdog_min": 0, "mdns": True, "share_clients": True, "auto_update": False, "update_hour": 4},
     # the legacy keys mirror the primary uplink's block in "ifs"
-    "wan": {**WAN_ADDR, "order": list(UL_ORDER), "ifs": {k: dict(WAN_ADDR) for k in ("eth", "wifi", "halow")},
+    "wan": {**WAN_ADDR, "order": list(UL_ORDER), "ifs": {k: dict(WAN_ADDR) for k in ("eth", "wifi", "halow", "usb")},
             "inet_probe": "auto", "probe": ["1.1.1.1", "8.8.8.8"], "probe_s": 5, "fail_n": 3, "ok_n": 3,
             "failback_s": 60, "wifi_standby": "hot"},
     "eth": {"mode": "wan", "chip": "auto", "lan": lan(110),
@@ -147,8 +157,9 @@ CFG = {
               "fail_s": 40,
               # several gateways on one mesh: the only gateway; a mesh point follows them when several announce
               "mesh_gw_id": 0, "mesh_prio": 5, "mesh_select": "auto", "mesh_failback_s": 60},
-    # USB network adapter (CDC-NCM); set mode to "lan" to see the connected-host sample
-    "usb": {"mode": "off", "offer_gateway": True, "lan": lan(usb_default_third(SAMPLE_MAC["rc32"]))},
+    # USB network adapter (CDC-NCM); set mode to "lan" to see the connected-host sample, "wan" (or --usb-wan)
+    # for a phone as the uplink. wan_admin: the USB host itself may use the web UI in "wan" mode
+    "usb": {"mode": "off", "offer_gateway": True, "lan": lan(usb_default_third(SAMPLE_MAC["rc32"])), "wan_admin": True},
     # optional LoRa module (RC32: LR2021, XIAO: SX1262): set enabled to see the detected-module sample of the chosen mode
     "lora": {"enabled": False, "mode": "ping", "freq_khz": 0, "tx_dbm": 14, "sf": 9, "bw_khz": 125, "cr": 5, "sync_word": 18,
              "spi_mhz": 8, "irq_dio": 11,
@@ -183,25 +194,35 @@ def channels(region):
 
 
 USB_HOST_MAC = "02:00:5E:10:20:30"   # sample host-side MAC (iMACAddress)
+# usb.mode "wan": the host-side MAC is the unit's BT MAC made locally administered (the phone names it usbN)
+USB_WAN_HOST_MAC = "2A:84:85:9D:DD:C6"
 
 
 def usb_status():
-    if CFG.get("usb", {}).get("mode") != "lan":
+    mode = CFG.get("usb", {}).get("mode")
+    if mode not in ("lan", "wan"):
         return {"mode": "off", "started": False, "mounted": False, "suspended": False, "link": False,
                 "lan_default": usb_lan_default(),
                 "rx_frames": 0, "tx_frames": 0, "rx_drops": 0, "tx_drops": 0, "stall_resets": 0}
     up = int(time.time() - START)
-    return {"mode": "lan", "started": True, "mounted": True, "suspended": False, "link": True,
-            "lan_default": usb_lan_default(),
-            "mac": "2E:84:85:9D:DD:C4", "host_mac": USB_HOST_MAC, "ip": CFG["usb"]["lan"]["ip"],
-            "offer_gateway": CFG["usb"]["offer_gateway"], "rx_frames": 1200 + up, "tx_frames": 1500 + 2 * up,
-            "rx_drops": 0, "tx_drops": 3, "stall_resets": 0}
+    st = {"mode": mode, "started": True, "mounted": True, "suspended": False, "link": True,
+          "lan_default": usb_lan_default(),
+          "mac": "2E:84:85:9D:DD:C4", "host_mac": USB_HOST_MAC if mode == "lan" else USB_WAN_HOST_MAC}
+    if mode == "lan":
+        st.update({"ip": CFG["usb"]["lan"]["ip"], "offer_gateway": CFG["usb"]["offer_gateway"]})
+    else:   # the uplink's live address (uplinks_status fills it in), its protocol and the admin rule
+        st.update({"ip": "0.0.0.0", "mask": "0.0.0.0", "gw": "0.0.0.0", "dhcp": CFG["wan"]["ifs"]["usb"]["dhcp"],
+                   "wan_admin": CFG["usb"].get("wan_admin", True)})
+    st.update({"rx_frames": 1200 + up, "tx_frames": 1500 + 2 * up, "rx_drops": 0, "tx_drops": 3, "stall_resets": 0})
+    return st
 
 
 def status():
     s = rc32_status()
     s["sys"].update({"board": BOARD, "halow_backend": BACKEND,
-                     "image_tag": f"HLRBOARD={BOARD};HLRHALOW={BACKEND};", "caps": caps()})
+                     "image_tag": f"HLRBOARD={BOARD};HLRHALOW={BACKEND};", "caps": caps(),
+                     # the factory STA MAC (the unit's identity) and whether the password is still "admin"
+                     "mac": SAMPLE_MAC[BOARD], "default_pass": ADMIN_PASS[0] == "admin"})
     s["wifi"]["radio_init"] = BOARD != "xiao"
     if BOARD == "xiao":
         xiao_status(s)
@@ -224,7 +245,7 @@ def status():
     if hr and hr["on"]:   # the relay serves every authorized station (the --bignet ones too)
         hr["stas"] = sum(1 for c in s["halow"].get("clients", []) if c.get("state") == "authorized")
         hr["ucast"] = 0 if hr["stas"] < 2 else 40 + s["sys"]["uptime"] // 5
-    if NO_ETH:
+    if NO_ETH or CFG["eth"]["mode"] == "off":   # the driver is not started for "off" either
         s["eth"] = {"mode": CFG["eth"]["mode"], "present": False, "chip": "", "link_detect": True, "link": False}
     uplinks_status(s)
     base_status(s)
@@ -533,16 +554,17 @@ def merge(dst, src):
 
 def uplinks(c):
     """The configured uplinks in wan.order (configUplinks): every interface in a client role."""
-    roles = {"eth": ("wan",), "wifi": ("sta", "apsta"), "halow": ("sta", "mesh_point")}
+    roles = {"eth": ("wan",), "wifi": ("sta", "apsta"), "halow": ("sta", "mesh_point"), "usb": ("wan",)}
     return [w for w in c["wan"]["order"] if c[w]["mode"] in roles[w]]
 
 
 # Several uplinks (netmgr.cpp, uplinks.cpp). Runtime state, RAM only as on a unit: the "Use now" choice,
 # its switches, mock faults and whether the --multiwan drill runs.
 MW = {"pin": "", "fault": {}, "drill": True, "switches": 0, "last": None}
-UL_LEASE = {"eth": "192.168.1.57", "halow": "192.168.150.101", "wifi": "192.168.1.64"}   # by DHCP: /24, gw = DNS = .1
-UL_RTT = {"eth": (2, 21), "halow": (14, 61), "wifi": (4, 27)}   # probe round trips in ms: gateway, internet
-UL_LABEL = {"eth": "Ethernet", "wifi": "Wi-Fi client", "halow": "HaLow client"}   # wanIfLabel
+# by DHCP: /24, gw = DNS = .1 (usb: a phone's USB tethering subnet)
+UL_LEASE = {"eth": "192.168.1.57", "halow": "192.168.150.101", "wifi": "192.168.1.64", "usb": "10.48.1.2"}
+UL_RTT = {"eth": (2, 21), "halow": (14, 61), "wifi": (4, 27), "usb": (2, 41)}   # probe round trips in ms: gateway, internet
+UL_LABEL = {"eth": "Ethernet", "wifi": "Wi-Fi client", "halow": "HaLow client", "usb": "USB host (phone)"}   # wanIfLabel
 WIFI_CH = {"HomeWiFi": 6, "Neighbour-5G": 11, "CoffeeShop": 1}   # the 2.4 GHz scan sample: SSID -> channel
 TIER = {"healthy": 3, "checking": 2, "failed": 1}
 ZERO3 = ("0.0.0.0",) * 3
@@ -574,7 +596,8 @@ def uplink_model():
     their states and the active one."""
     c, w = CFG, CFG["wan"]
     ul = uplinks(c)
-    has = {"eth": caps()["eth"] and not NO_ETH, "wifi": caps()["wifi"], "halow": True}
+    # usb: the CDC-NCM function starts in "wan" mode and the sample phone is plugged in
+    has = {"eth": caps()["eth"] and not NO_ETH, "wifi": caps()["wifi"], "halow": True, "usb": "wan" in caps()["usb_modes"]}
     present = [x for x in ul if has[x]]
     multi = caps()["max_uplinks"] > 1 and len(present) >= 2
     # configMeshGwNumbered: a mesh gateway with a number (halow.mesh_gw_id 1-4), Heltec only
@@ -641,6 +664,8 @@ def uplinks_status(s):
             s["eth"]["ip"] = ip
         if x == "halow" and s["halow"]["started"]:
             s["halow"].update({"connected": m["linked"][x], "ip": ip})
+        if x == "usb" and s["usb"]["mode"] == "wan":
+            s["usb"].update(dict(zip(("ip", "mask", "gw"), addr(x))))
         if x == "wifi":
             wi = CFG["wifi"]
             s["wifi"].update({"mode": wi["mode"], "sta_ssid": wi["sta_ssid"], "sta_connected": m["linked"][x]})
@@ -712,7 +737,7 @@ def use_uplink(iface):
     """POST /api/uplink/use (webui.cpp, uplinksUse): (HTTP status, reply)."""
     i = iface.lower()
     if i != "auto" and i not in UL_ORDER:
-        return 400, {"ok": False, "error": f"unknown interface '{iface}' (eth, halow, wifi or auto)"}
+        return 400, {"ok": False, "error": f"unknown interface '{iface}' (eth, halow, wifi, usb or auto)"}
     if caps()["max_uplinks"] == 1:
         return 409, {"ok": False, "error": "not available on this firmware (one uplink only)"}
     m = uplink_model()
@@ -1616,6 +1641,18 @@ def apply_config(body):
     err = parse_mesh(body, new)
     if err:
         return err
+    ub = body.get("usb") if isinstance(body.get("usb"), dict) else {}
+    if "mode" in ub:   # usbModeFrom: case-insensitive
+        if not isinstance(ub["mode"], str):
+            return "usb.mode must be a string"
+        if ub["mode"].lower() not in ("off", "lan", "wan"):
+            return f"usb.mode: unknown value '{ub['mode']}' (off, lan or wan)"
+        new["usb"]["mode"] = ub["mode"].lower()
+    for k in ("offer_gateway", "wan_admin"):   # getBool: only a JSON boolean changes it
+        if not isinstance(ub.get(k, False), bool):
+            new["usb"][k] = CFG["usb"].get(k, True)
+    if new["usb"]["mode"] not in caps()["usb_modes"]:   # validate(): configUsbModeAllowed, before the uplink count
+        return "USB uplink needs the Heltec HaLow backend"
     hb = body.get("halow")
     if isinstance(new.get("halow"), dict) and isinstance(hb, dict) and not isinstance(hb.get("ap_isolate", False), bool):
         new["halow"]["ap_isolate"] = CFG["halow"]["ap_isolate"]   # getBool: only a JSON boolean changes it
@@ -1628,7 +1665,8 @@ def apply_config(body):
     if p and p not in ifs_given:
         if legacy_given:   # old tools: the legacy keys address the primary
             w["ifs"][p] = {k: w[k] for k in UL_KEYS}
-        elif p != (old[0] if old else None) and len(old) <= 1 and len(ul) == 1:   # a single WAN moved to another interface
+        # a single WAN moved to another interface; never onto USB (the phone's subnet is its own)
+        elif p != (old[0] if old else None) and len(old) <= 1 and len(ul) == 1 and p != "usb":
             w["ifs"][p] = {k: CFG["wan"][k] for k in UL_KEYS}
     elif p and legacy_given:
         # both given (a whole document): the legacy keys copy ifs[primary]. Against the running config,
@@ -1640,7 +1678,8 @@ def apply_config(body):
         u, uw = w["ifs"][p], CFG["wan"]["ifs"][p]
         if (p != (old[0] if old else None) and len(old) <= 1 and len(ul) == 1 and leg == was
                 and all(u[k] == uw[k] for k in UL_KEYS)):
-            w["ifs"][p] = dict(was)   # the one WAN moved, neither copy changed
+            if p != "usb":
+                w["ifs"][p] = dict(was)   # the one WAN moved, neither copy changed (USB keeps its own)
         elif leg != was and all(u[k] == uw[k] for k in UL_KEYS):
             w["ifs"][p] = leg   # only the copy changed
         elif leg != was:   # both changed
@@ -1653,7 +1692,8 @@ def apply_config(body):
                 u[k] = leg[k]
     if not p and legacy_given and not ifs_given:
         for x in UL_ORDER:
-            w["ifs"][x] = {k: w[k] for k in UL_KEYS}
+            if x != "usb":   # not for USB, as the move-along above
+                w["ifs"][x] = {k: w[k] for k in UL_KEYS}
     if p:
         w.update(w["ifs"][p])
     mx = caps()["max_uplinks"]
@@ -1673,9 +1713,27 @@ def apply_config(body):
     err = bases_rules(new) or mesh_rules(new)
     if err:
         return err
+    if isinstance(sb.get("admin_pass"), str) and sb["admin_pass"]:   # empty = unchanged
+        ADMIN_PASS[0] = sb["admin_pass"]
+    new["sys"]["admin_pass"] = ""
     CFG.clear()
     CFG.update(new)
     return ""
+
+
+USB_TEMPLATE = dict(WAN_ADDR)   # wanTemplate()
+
+
+def config_json():
+    """GET /api/config as configToJson() writes it: a USB uplink that was never used (USB not in "wan" mode,
+    last in wan.order, its address block the template) is left out of wan.order and wan.ifs, so that
+    firmware up to 1.5.0, which knows three uplinks, still reads a backup or a downgraded unit's config."""
+    c, w = copy.deepcopy(CFG), CFG["wan"]
+    if c["usb"]["mode"] != "wan" and w["order"][-1:] == ["usb"] and \
+            all(w["ifs"]["usb"].get(k) == v for k, v in USB_TEMPLATE.items()):
+        c["wan"]["order"] = [x for x in w["order"] if x != "usb"]
+        c["wan"]["ifs"].pop("usb")
+    return c
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -1717,7 +1775,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                          "snr": 11.25, "peer_rssi": -47, "peer_snr": 11.5} for i in range(n)],
                             "sent": n, "received": n, "avg_rtt_ms": 409})
         elif u.path == "/api/config":
-            self._json(CFG)
+            self._json(config_json())
         elif u.path == "/api/fwup":
             self._json(fwup_status())
         elif u.path == "/api/channels":
@@ -1843,12 +1901,17 @@ if __name__ == "__main__":
     ap.add_argument("--bignet", action="store_true", help="larger network in /api/clients (several routers, every link type)")
     ap.add_argument("--mesh", choices=["gw", "point"], help="several gateways on one mesh: numbered gateway 1, or a mesh point")
     ap.add_argument("--mesh-conflict", action="store_true", help="with --mesh: gateway 3 announces number 1")
+    ap.add_argument("--usb-wan", action="store_true",
+                    help="the uplink is a phone on the USB port (usb.mode wan, static 10.48.1.2/24), Ethernet off (rc32, heltec)")
     a = ap.parse_args()
     BOARD = a.board
     FWUP.update(mode=a.fwup, board=BOARD)
     BACKEND = "morse" if BOARD == "xiao" else a.backend
     MULTIWAN, NO_ETH, MULTIBASE, BIGNET = a.multiwan, a.no_eth, a.multibase, a.bignet
     MESH, MESH_CONFLICT = a.mesh, a.mesh_conflict
+    USB_WAN = a.usb_wan
+    if USB_WAN and BACKEND != "heltec":
+        ap.error("--usb-wan needs an rc32 with the heltec backend (USB uplink needs the Heltec HaLow backend)")
     if MESH and (BACKEND != "heltec" or MULTIWAN or MULTIBASE):
         ap.error("--mesh needs an rc32 with the heltec backend, without --multiwan / --multibase")
     if MESH_CONFLICT and not MESH:
@@ -1882,6 +1945,15 @@ if __name__ == "__main__":
         CFG["wifi"]["lan"] = {**lan(105), "dhcp_end": "192.168.105.150"}
         CFG["halow"].update({"mode": "mesh_point", "mesh_select": "auto"})
         CFG["port_forwards"] = []
+    if USB_WAN:   # SegAP "Phone is the router": USB is the uplink with the phone's static link address
+        if not MULTIWAN:
+            CFG["eth"]["mode"] = "off"
+        CFG["usb"].update({"mode": "wan", "wan_admin": True})
+        CFG["wan"]["ifs"]["usb"] = {**WAN_ADDR, "dhcp": False, "ip": "10.48.1.2", "mask": "255.255.255.0",
+                                    "gw": "10.48.1.1", "dns1": "10.48.1.1", "dns2": "8.8.8.8"}
+        if not MULTIWAN:   # the one uplink: the top-level wan keys are its copy
+            CFG["wan"].update(CFG["wan"]["ifs"]["usb"])
+        CFG["sys"]["dns_proxy"] = True
     if MULTIBASE:   # a HaLow client of House (ch 28) and Barn (ch 44), Ethernet as a LAN
         if BOARD == "rc32" and BACKEND == "heltec" and not MULTIWAN:
             CFG["eth"].update({"mode": "lan", "lan": lan(120)})

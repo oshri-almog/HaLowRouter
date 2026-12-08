@@ -42,8 +42,12 @@ static void scheduleReboot(uint32_t ms, uint8_t cause) {
 // With several uplinks a connection to an uplink's own address is refused as well: a
 // standby uplink's network may use a LAN's subnet (refused as an uplink, but still
 // connected until parked), and its hosts would pass the peer test.
+// The USB uplink (usb.mode "wan", usb.wan_admin on) is the one exception on the WAN side: the
+// USB host itself, the phone app that is our router, may manage the unit. Checked first (its
+// address is an uplink address), on both ends of the connection: see netUsbWanAdminPeer.
 static bool allowedSource() {
   if (cfg.sys.remoteAdmin) return true;
+  if (netUsbWanAdminPeer(server.client().localIP(), server.client().remoteIP())) return true;
   if (uplinksMulti() && netIsWanAddress(server.client().localIP())) return false;   // accepted on an uplink address
   return netIsLanClient(server.client().remoteIP());
 }
@@ -457,7 +461,7 @@ void webBegin() {
     String iface = server.arg("iface"), err;
     WanIf w = WAN_NONE;
     if (!iface.equalsIgnoreCase("auto") && !wanIfFrom(iface.c_str(), w)) {
-      sendErr("unknown interface '" + iface + "' (eth, halow, wifi or auto)", 400);
+      sendErr("unknown interface '" + iface + "' (eth, halow, wifi, usb or auto)", 400);
       return;
     }
     if (!uplinksUse(iface.c_str(), err)) {

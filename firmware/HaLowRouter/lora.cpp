@@ -512,6 +512,7 @@ static const char *wanName(uint8_t w) {
     case WAN_ETH: return "ethernet";
     case WAN_WIFI: return "wifi";
     case WAN_HALOW: return "halow";
+    case WAN_USB: return "usb";   // older units decode it as "none"
     default: return "none";
   }
 }

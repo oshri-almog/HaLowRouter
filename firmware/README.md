@@ -24,7 +24,7 @@ segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of 
 - **Quick Setup presets**: Base station, Second BASE station, Remote/client, Remote with Wi-Fi backup (builds with several uplinks), Wi-Fi uplink, Mesh gateway, Mesh point, USB HaLow adapter (XIAO)
 - **HaLow**: region (US/EU/AU/CA/GB/IN/JP/KR/NZ); a channel picker that reads the radio's regulatory DB; bandwidth 1/2/4/8 MHz; WPA3-SAE or open; max stations; beacon interval; DTIM; stations of the AP reach each other, or are isolated (see [HaLow AP: stations reaching each other](#halow-ap-stations-reaching-each-other)); mesh peer whitelist; scan; a remote that fails over between up to 4 BASEs (see [Several BASEs](#several-bases)); up to 4 gateways on one mesh (see [Mesh with several gateways](#mesh-with-several-gateways))
 - **Wi-Fi 2.4 GHz**: AP (SSID, WPA2 password, channel, hidden, max clients), client uplink with scan, TX power
-- **WAN / Uplinks**: DHCP client or static IP/gateway/DNS for each uplink; on the RC32, Ethernet, Wi-Fi and HaLow uplinks at the same time with a priority order, health probes, failover, failback and a hot or cold Wi-Fi standby (see [Several uplinks](#several-uplinks)); uplink watchdog (reboots if no uplink is up for a set time)
+- **WAN / Uplinks**: DHCP client or static IP/gateway/DNS for each uplink; on the RC32, Ethernet, Wi-Fi, HaLow and USB uplinks at the same time with a priority order, health probes, failover, failback and a hot or cold Wi-Fi standby (see [Several uplinks](#several-uplinks)); uplink watchdog (reboots if no uplink is up for a set time)
 - **Per-LAN**: router IP and netmask, DHCP server on/off, pool, lease time, NAT on/off
 - **NAPT** on each LAN, and **port forwarding** (up to 16 TCP/UDP rules). The Heltec core's lwIP is built
   without NAT port mapping, so forwards are relayed by the router: the LAN device sees the router's LAN
@@ -32,7 +32,9 @@ segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of 
 - **DNS proxy**: LAN clients use the router as their DNS server. It answers `router.lan` and `<hostname>.lan` itself, `<device>.lan` / `<unit>.lan` for the devices and routers reachable from this unit, and forwards everything else upstream. You can override the upstream servers.
 - **mDNS** (`http://<hostname>.local/`), **NTP** with a POSIX timezone
 - **Admin**: HTTP Basic auth, CSRF protection, optional remote admin from the WAN (off by default)
-- **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.N.1/24 by default, N = 170-249 and different per unit) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). See [USB network adapter](#usb-network-adapter).
+- **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.N.1/24 by default, N = 170-249 and different per unit) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). On the RC32 the USB host can instead be an uplink: a phone that
+  routes for the unit. See [USB network adapter](#usb-network-adapter) and
+  [USB uplink](#usb-uplink-phone-as-the-router).
 - **LoRa module** (optional, off by default): on the RC32 a Waveshare Core2021-HF-M (Semtech LR2021) on the SPI3 bus next to the Ethernet chip; on the XIAO a Seeed Wio-SX1262 on the B2B connector (only with HaLow off next to the Seeed HaLow module). One job at a time: a range test (`lora ping`), a backup link (FLRC or LoRa) that shows the other units' HaLow state and can reboot them when HaLow is down, or a MeshCore repeater bridged between units over the network. See [docs/LORA.md](../docs/LORA.md).
 - **Maintenance**: firmware upgrade from the web page (OTA, A/B partitions), online update from the GitHub releases with optional automatic updates (see [Online firmware update](#online-firmware-update)), config backup/restore as JSON, reboot, factory reset, ping, system log
 
@@ -182,8 +184,9 @@ and `mesh renew` (a point). `ping <host> [n]` pings from the unit.
 
 ## Several uplinks
 
-The default RC32 build (Heltec backend) can use Ethernet WAN, a 2.4 GHz Wi-Fi client and a HaLow
-client (or mesh point) as uplinks at the same time. One of them is active: the default route, the
+The default RC32 build (Heltec backend) can use Ethernet WAN, a 2.4 GHz Wi-Fi client, a HaLow
+client (or mesh point) and the USB host ([USB uplink](#usb-uplink-phone-as-the-router)) as uplinks at
+the same time. One of them is active: the default route, the
 router's DNS servers and the *WAN* status follow it, and the unit moves to another one when it fails.
 The Morse builds (XIAO, `-HalowBackend morse`) keep one uplink: a second one is refused when you save,
 and `sys.caps.max_uplinks` is 1.
@@ -191,11 +194,11 @@ and `sys.caps.max_uplinks` is 1.
 **Setup** (**Network → WAN / Uplinks**)
 
 1. Put each interface in a client role on its own page: Ethernet *WAN uplink*, Wi-Fi *Client* or
-   *Access point + client uplink*, HaLow *Client / station* or *Mesh point*. A Wi-Fi backup in AP +
-   client mode must be on the AP's channel.
-2. Each uplink has its own addressing block (`wan.ifs.eth`, `wan.ifs.halow`, `wan.ifs.wifi`: DHCP or
-   static IP, netmask, gateway, DNS) and a place in the priority order (`wan.order`, default Ethernet,
-   HaLow, Wi-Fi; interfaces left out are added in that order). The first present uplink in the order
+   *Access point + client uplink*, HaLow *Client / station* or *Mesh point*, USB *Uplink (WAN)*. A
+   Wi-Fi backup in AP + client mode must be on the AP's channel.
+2. Each uplink has its own addressing block (`wan.ifs.eth`, `wan.ifs.halow`, `wan.ifs.wifi`,
+   `wan.ifs.usb`: DHCP or static IP, netmask, gateway, DNS) and a place in the priority order
+   (`wan.order`, default Ethernet, HaLow, Wi-Fi, USB; interfaces left out are added in that order). The first present uplink in the order
    is the primary. Two uplinks may not use the same static address; the same subnet is allowed after a
    warning.
 3. Several uplinks need the DNS proxy (saving without it is refused): LAN devices ask the router, and
@@ -233,7 +236,7 @@ a few seconds longer.
 
 **Use now:** the overview's *Uplinks* card has a **Use now** button on a healthy (or checking) uplink
 that is not active. The unit then uses that uplink until **Back to automatic**, a restart, or the
-uplink stops being usable. `POST /api/uplink/use?iface=eth|halow|wifi|auto` does the same: 400 for an
+uplink stops being usable. `POST /api/uplink/use?iface=eth|halow|wifi|usb|auto` does the same: 400 for an
 unknown name, 409 on a unit that is not switching between uplinks or for an uplink that is not usable
 now.
 
@@ -254,9 +257,10 @@ per uplink in priority order: `state` (`off`, `absent`, `cold`, `down`, `checkin
 and DNS changes it held back.
 
 **Serial console** (test and diagnosis): `uplink` prints the uplink status; `uplink use
-<eth|halow|wifi|auto>` does what **Use now** does; `uplink fault <eth|halow|wifi> <none|link|gw|inet>
-[secs]` sets a test fault in RAM (default 300 s, at most 3600; `none` clears it). `link` takes the
-uplink's link down (HaLow station disabled, Wi-Fi client parked, Ethernet link down), `gw` drops every
+<eth|halow|wifi|usb|auto>` does what **Use now** does; `uplink fault <eth|halow|wifi|usb>
+<none|link|gw|inet> [secs]` sets a test fault in RAM (default 300 s, at most 3600; `none` clears it).
+`link` takes the uplink's link down (HaLow station disabled, Wi-Fi client parked, Ethernet link down,
+USB link held down in lwIP while the host stays attached), `gw` drops every
 reply on it (probes and data), `inet` only the replies from hosts outside its subnet. The data part of
 `gw` and `inet` needs the `tcpip_input` wrap.
 
@@ -267,7 +271,9 @@ in one place is taken from there, and a field changed differently in both is ref
 moved to another interface takes its block along. At boot `wan.ifs` wins.
 
 The uplink watchdog (*Reboot if no uplink is up for*, `sys.wan_watchdog_min`) counts the time with no
-uplink up. For the HaLow link watchdog with several uplinks see [Limitations](#limitations).
+uplink up. It pauses for a USB uplink that is the only way out (see
+[USB uplink](#usb-uplink-phone-as-the-router)). For the HaLow link watchdog with several uplinks see
+[Limitations](#limitations).
 
 ## Several BASEs
 
@@ -667,7 +673,8 @@ The Wi-Fi driver gets 16 transmit buffers instead of the Arduino library's 32 (`
 
 `usb.mode = "lan"` (default `off`, applied at boot) turns the ESP32-S3's USB-C port into a composite
 USB device: **CDC-NCM** (network) and **CDC-ACM** (console). The router treats it as one more LAN
-(`usb` in status, leases and the client list).
+(`usb` in status, leases and the client list). `usb.mode = "wan"` (RC32, Heltec backend) makes the
+USB host an uplink instead: see [USB uplink](#usb-uplink-phone-as-the-router).
 
 - **Address:** each unit has its own default USB subnet, 192.168.N.0/24 with the router at 192.168.N.1
   and DHCP from .100 to .199. N = 170 + (FNV-1a 32-bit hash of the 6 factory MAC bytes) % 80, so
@@ -708,9 +715,10 @@ USB device: **CDC-NCM** (network) and **CDC-ACM** (console). The router treats i
   OS 2.0 descriptor set that gives the NCM function the compatible ID `WINNCM` (Windows 10). VID
   `0x303A` with the **development PID `0x4071`**: request a dedicated PID from Espressif
   (github.com/espressif/usb-pids) before shipping devices. Product "HaLowRouter", serial = base MAC,
-  bcdDevice = firmware version (1.2.0 → 0x0120). The host side of the link uses the chip's universal BT
-  MAC (so Linux and Android name the interface `eth*`); the router side uses a locally administered
-  MAC that is checked at boot to differ from every other MAC of the unit.
+  bcdDevice = firmware version (1.2.0 → 0x0120). In `lan` mode the host side of the link uses the
+  chip's universal BT MAC (so Linux and Android name the interface `eth*`; `wan` mode differs, see
+  [USB uplink](#usb-uplink-phone-as-the-router)); the router side uses a locally administered MAC that
+  is checked at boot to differ from every other MAC of the unit.
 - **Data path:** an `esp_netif` with the Ethernet netstack and our own driver. Transmit (tcpip thread)
   copies each frame into a 24-entry queue (PSRAM preferred) and wakes the `usbd` task, which packs
   them into NTBs; full queue = drop and count. Receive copies each datagram into an internal-RAM
@@ -732,6 +740,67 @@ USB device: **CDC-NCM** (network) and **CDC-ACM** (console). The router treats i
   networking back. Three crashes in a row within 2 minutes of boot also keep USJ for one boot (safe mode).
 - **DHCP:** the raw lwIP DHCP server (shared with the Ethernet LAN). `usb.offer_gateway = false` clears
   the router option. mDNS does not run on the USB interface (`router.lan` via the DNS proxy does).
+
+### USB uplink (phone as the router)
+
+`usb.mode = "wan"` (**Network → USB network**, *Uplink (WAN)*) turns the roles around: the USB host,
+for example an Android phone running SegAP, is the router, and the unit gets its internet through it.
+The USB device is the same (NCM + console), but the USB interface is no longer a LAN: no DHCP server,
+no `usb` entry in `lans[]`, leases or the client list.
+
+- **Builds:** the default RC32 build (Heltec backend) only. The Morse builds (XIAO,
+  `-HalowBackend morse`) keep one uplink and refuse `wan` ("USB uplink needs the Heltec HaLow
+  backend"); `sys.caps.usb_modes` lists the modes a build accepts. A stored `wan` that the build
+  refuses (a config restored from an RC32) is repaired at boot to the board's default USB mode
+  (`lan` on the XIAO, `off` on the RC32 and on a XIAO staging build).
+- **Addressing:** `wan.ifs.usb` on **Network → WAN / Uplinks**, like every other uplink. Static (IP,
+  netmask, gateway = the USB host, DNS) is what SegAP sets up. With DHCP the unit runs lwIP's own DHCP
+  client on the USB interface, started when the host first selects the NCM data interface, and sends
+  the hostname (option 12). An unplug only takes the link down: a static address, or a lease still
+  valid, stays on the interface, and a lease is re-checked when the host comes back.
+- **Uplink engine:** `usb` is one more uplink (`wan.order`, default last). It is present when
+  `usb.mode` is `wan` and USB networking is neither paused (maintenance boot, safe mode) nor failed to
+  start (`usb.error`), and linked while the host has selected the NCM data interface and the interface
+  has an address. Health probes, failover, failback, **Use now** (`iface=usb`) and
+  `uplink fault usb ...` work as for the other uplinks.
+- **DNS:** a static block's `dns1` / `dns2`; with DHCP the servers of the USB host's lease, recorded by
+  the `dns_setserver` wrap also when USB is the only uplink.
+- **Admin from the USB host** (`usb.wan_admin`, default on): the web UI and API answer a connection
+  from the USB host itself (the uplink's gateway address) to the unit's USB address, also with
+  `sys.remote_admin` off. Hosts behind the phone (its Wi-Fi hotspot, say) keep their own source
+  address and still need remote admin. A USB uplink with `wan_admin` on counts as a management path
+  for the rule that a unit needs a LAN or a WAN with remote admin.
+- **Host MAC:** in `wan` mode the host side of the link gets the BT MAC made locally administered
+  (bit 0x02 of the first byte set; bits 2-7 change if that collides with another MAC of the unit).
+  Linux's usbnet names such a point-to-point NCM device `usbN` on every kernel, so Android's
+  EthernetService (which claims `eth*`) never takes the link over with its own DHCP client and
+  default route: the phone app owns it.
+- **Uplink watchdog:** paused while USB is the only present uplink, or, with several, while USB is the
+  active one and no other present uplink has a link. A reboot does not bring back an unplugged or
+  switched-off phone. The log says `wan: watchdog paused: the only uplink is USB` once; when the
+  pause ends the full `sys.wan_watchdog_min` starts again.
+- **Status** (`/api/status`): `usb.ip`, `usb.mask`, `usb.gw` (live, `0.0.0.0` without an address),
+  `usb.dhcp`, `usb.wan_admin`, `usb.mac`, `usb.host_mac`, `usb.error` and `usb.paused`; the uplink
+  itself in `uplinks[]` and `wan` (`iface` `usb`). `sys.mac` is the unit's factory MAC (the same 12 hex
+  digits as the USB serial number) and `sys.default_pass` is true while the admin password is
+  `admin`, for apps that pair with the unit over USB.
+- **Log:** `usb: uplink 10.48.1.2/255.255.255.0 gw 10.48.1.1, ...` or `usb: uplink, DHCP client, ...`
+  at boot, then `usb: uplink got 10.48.1.2 gw 10.48.1.1` and `usb: uplink lost address`.
+- **Downgrade:** firmware up to 1.5.x knows neither `usb.mode = "wan"` nor `usb` in `wan.order` /
+  `wan.ifs`, and its boot repair answers such a config by deleting the port forwards, Ethernet and every
+  LAN and WAN address. Only a config that does not use the USB uplink at all (mode not `wan`, `usb` last
+  in the order, its `wan.ifs.usb` block the factory one) is saved without `usb` in `wan.order` and
+  `wan.ifs` and loads on older firmware as it is. A unit that ever had the USB uplink, for example
+  from SegAP's *Phone is the router*, keeps its `wan.ifs.usb` address after the mode changes, so
+  before installing 1.5.x or older reset all three on the console:
+
+  ```
+  config set {"usb":{"mode":"off"},"wan":{"ifs":{"usb":{"dhcp":true,"ip":"192.168.1.2","mask":"255.255.255.0","gw":"192.168.1.1","dns1":"1.1.1.1","dns2":"8.8.8.8"}}}}
+  ```
+
+  (`"lan"` instead of `"off"` keeps the USB network.) If `usb` is not last in `wan.order`, also post
+  the order without `usb`, for example `"order":["eth","halow","wifi"]` inside `"wan"`: a name left
+  out goes last. Then check that `config` (or `GET /api/config`) no longer names `usb` under `wan`.
 
 ## Seeed XIAO ESP32S3 + Wi-Fi HaLow Module
 
@@ -836,7 +905,7 @@ is allowed.
 
 - **USB network adapter**: full speed only (12 Mbit/s bus, about 5 Mbit/s of IP traffic). With it on,
   the USB-Serial/JTAG port is gone until the next boot with it off, so flash through the 1200-baud
-  touch, web OTA or BOOT+RST. No USB WAN (tethering to a phone) yet. Windows 10's NCM driver has a
+  touch, web OTA or BOOT+RST. Windows 10's NCM driver has a
   known problem with host-to-device transfers that are an exact multiple of 64 bytes. Tested on
   Windows 11 and Android only; Linux, Windows 10 and macOS are not tested.
 - **This is an L3 router, not a bridge.** Each interface is its own subnet. Transparent L2 bridging

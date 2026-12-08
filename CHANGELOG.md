@@ -20,6 +20,21 @@
   chip ID (its MAC address) and writes it with the firmware. A license already on the board is never
   touched. If Heltec has none, or the site can't be reached, the install goes ahead and the page says
   how to enter the license by hand.
+- **USB uplink (RC32, Heltec backend)**: `usb.mode = "wan"` (*Uplink (WAN)* on Network → USB network)
+  makes the USB host, such as an Android phone running SegAP, the unit's router. The USB uplink is a
+  fourth uplink (`usb` in `wan.order`, default last, and `wan.ifs.usb` with a static address or a DHCP
+  client) with health probes, failover, **Use now** and `uplink fault usb`. With `usb.wan_admin` (on
+  by default) the USB host itself may open the web UI at the unit's USB address without remote admin.
+  The host side of the link gets a locally administered MAC, so Linux and Android name it `usbN` and
+  Android does not claim it as Ethernet. The uplink watchdog pauses while USB is the only uplink in
+  use. The XIAO and the RC32 Morse build refuse the mode ("USB uplink needs the Heltec HaLow
+  backend"); `sys.caps.usb_modes` lists the modes a build accepts. `/api/status` also has `sys.mac`,
+  `sys.default_pass` and, in `wan` mode, the uplink's `usb.ip` / `mask` / `gw` / `dhcp`. Before
+  downgrading to 1.5.x, set `usb.mode` to `off` or `lan`, put `usb` last in `wan.order` and reset
+  `wan.ifs.usb` to the factory block (the README's USB uplink section has the console command), then
+  check that the config no longer names `usb` under `wan`: only a config that does not use the USB
+  uplink at all is saved without it and loads on 1.5.x as it is. A unit SegAP ever set to *Phone is
+  the router* keeps its static `wan.ifs.usb` address and needs the reset.
 
 ### Fixed
 - **Web flasher erased the whole chip** on every install, deleting an RC32's Heltec HaLow license

@@ -18,7 +18,7 @@
  *   applyConfig(cfg, body, board, backend)  POST /api/config -> {ok:true, cfg} | {ok:false, status:400, error}
  *   configWarning(cfg, board, backend)      sys.config_warning a unit would show booting this config ('' if valid)
  *   loadSavedConfig(text, board, backend)   configLoad(): {cfg, warning} for a saved JSON text (repairs it)
- *   wanIf(cfg)                   the configured primary uplink: 'eth' | 'wifi' | 'halow' | 'none' (configWanIf)
+ *   wanIf(cfg)                   the configured primary uplink: 'eth' | 'wifi' | 'halow' | 'usb' | 'none' (configWanIf)
  *   uplinks(cfg)                 the configured uplinks in wan.order (configUplinks)
  *   halowBases(cfg)              how many BSSIDs halow.bases lists (configHalowBases)
  *   halowDefaultCreds(cfg)       the HaLow SSID or password is the factory one (configHalowDefaultCreds)
@@ -31,8 +31,8 @@
  *   loraRegion(code), loraMaxDbm(region, freqKhz, bwHz)  the LoRa frequency plan (lora.cpp kRegions)
  * LoRa validation (loraValidate) and its repair step are ported from lora.cpp: KEEP IN SYNC too.
  * board is 'rc32' (all features) or 'xiao' (HaLow off/sta, US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet,
- * USB LAN). backend is the HaLow backend: 'heltec' (default; up to 3 uplinks) or 'morse' (HaLow off/sta,
- * one uplink); the XIAO always runs 'morse'.
+ * USB LAN). backend is the HaLow backend: 'heltec' (default; up to 4 uplinks, USB uplink allowed) or 'morse'
+ * (HaLow off/sta, one uplink, no USB uplink); the XIAO always runs 'morse'.
  */
 (function () {
   'use strict';
@@ -67,7 +67,10 @@
   function boardOf(b) { return b === 'xiao' ? 'xiao' : 'rc32'; }
   function backendOf(board, backend) { return board === 'xiao' || backend === 'morse' ? 'morse' : 'heltec'; }
   function halowModeAllowed(backend, m) { return backend === 'morse' ? (m === 'off' || m === 'sta') : true; }
-  function maxUplinks(backend) { return backend === 'morse' ? 1 : 3; }   // configMaxUplinks
+  function maxUplinks(backend) { return backend === 'morse' ? 1 : 4; }   // configMaxUplinks (WAN_IF_COUNT on Heltec)
+  // configUsbModeAllowed: the USB uplink (usb.mode "wan") is a Heltec-backend feature. On Morse it would be a
+  // second uplink of one-uplink firmware (the XIAO's HaLow station) with nothing left to route to.
+  function usbModeAllowed(backend, m) { return m !== 'wan' || backend !== 'morse'; }
   function meshGwMax(backend) { return backend === 'morse' ? 0 : 4; }   // configMeshGwMax
   var XIAO_REGIONS = ['US', 'CA', 'AU'];
   function regionAllowed(board, r) { return board !== 'xiao' || XIAO_REGIONS.indexOf(r) >= 0; }
@@ -473,14 +476,15 @@
 
   // ---- uplinks (configIsUplink / configUplinks / configWanIf / configInetProbeOn / configMeshGwNumbered) ----
 
-  var UL_ORDER = ['eth', 'halow', 'wifi'];   // the default wan.order
-  var UL_LABEL = { eth: 'Ethernet', wifi: 'Wi-Fi client', halow: 'HaLow client' };   // wanIfLabel
+  var UL_ORDER = ['eth', 'halow', 'wifi', 'usb'];   // the default wan.order
+  var UL_LABEL = { eth: 'Ethernet', wifi: 'Wi-Fi client', halow: 'HaLow client', usb: 'USB host (phone)' };   // wanIfLabel
   var UL_KEYS = ['dhcp', 'ip', 'mask', 'gw', 'dns1', 'dns2'];   // one uplink's addressing (UlAddr)
   function wanIfFrom(s) { var l = asciiLower(s); return Object.prototype.hasOwnProperty.call(UL_LABEL, l) ? l : null; }
   function isUplink(c, w) {
     if (w === 'eth') return !!c.eth && c.eth.mode === 'wan';
     if (w === 'wifi') return !!c.wifi && (c.wifi.mode === 'sta' || c.wifi.mode === 'apsta');
     if (w === 'halow') return !!c.halow && (c.halow.mode === 'sta' || c.halow.mode === 'mesh_point');
+    if (w === 'usb') return !!c.usb && c.usb.mode === 'wan';
     return false;
   }
   function uplinksOf(c) {
@@ -547,11 +551,11 @@
   }
 
   // WAN: the legacy mirror of the primary uplink, and the template of every uplink
+  function wanTemplate() { return { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0', gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' }; }
   function wanDefaults() {
-    function t() { return { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0', gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' }; }
-    var w = t();
+    var t = wanTemplate, w = t();
     w.order = UL_ORDER.slice();
-    w.ifs = { eth: t(), wifi: t(), halow: t() };
+    w.ifs = { eth: t(), wifi: t(), halow: t(), usb: t() };
     w.inet_probe = 'auto'; w.probe = ['1.1.1.1', '8.8.8.8']; w.probe_s = 5; w.fail_n = 3; w.ok_n = 3;
     w.failback_s = 60; w.wifi_standby = 'hot';
     return w;
@@ -575,7 +579,8 @@
                bases: ['', '', '', ''], base_names: ['', '', '', ''], bases_only: false, failback: false, fail_s: 40,
                // several gateways on one mesh: the only gateway; a mesh point follows them when several announce
                mesh_gw_id: 0, mesh_prio: 5, mesh_select: 'auto', mesh_failback_s: 60 },
-      usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(usbDefaultThird(SAMPLE_MAC[board])) },
+      // wan_admin: the USB host itself (the phone) may use the web UI over the USB uplink (wan mode only)
+      usb: { mode: 'off', offer_gateway: true, wan_admin: true, lan: lanDefaults(usbDefaultThird(SAMPLE_MAC[board])) },
       lora: loraDefaults(board),
       gps: gpsDefaults(board),
       battery: batteryDefaults(board),
@@ -642,7 +647,20 @@
     (p === 'none' ? UL_ORDER : [p]).forEach(function (w) { c.wan.ifs[w] = dup(legacy); });
     return c;
   }
-  function canon(cfg, board) { var d = defaults(board); return fill(migrateWan(cfg ? dup(cfg) : null, d), d); }
+  // fill() leaves arrays alone: a stored wan.order from before the USB uplink lacks "usb", which the
+  // firmware's parse appends (the names left out, in the default order)
+  function fillOrder(c) {
+    if (c && c.wan && Array.isArray(c.wan.order))
+      UL_ORDER.forEach(function (w) { if (c.wan.order.indexOf(w) < 0) c.wan.order.push(w); });
+    return c;
+  }
+  function canon(cfg, board) { var d = defaults(board); return fillOrder(fill(migrateWan(cfg ? dup(cfg) : null, d), d)); }
+  // A running config as configToJson gives it may leave the unused USB uplink out (wanToJson): the
+  // firmware's RouterConfig always has all four, with the template block
+  function fullUplinks(c) {
+    if (c && c.wan && c.wan.ifs && !c.wan.ifs.usb) c.wan.ifs.usb = wanTemplate();
+    return fillOrder(c);
+  }
 
   // ---- serialization (configToJson) ----
 
@@ -652,8 +670,13 @@
   // the legacy keys keep addressing the primary uplink, for older tools and firmware
   function wanToJson(c) {
     var w = c.wan, p = primaryOf(c), o = addrToJson(p !== 'none' ? w.ifs[p] : w);
-    o.order = w.order.slice();
+    // Downgrade safety: firmware up to 1.5 rejects "usb" in wan.order / wan.ifs and its boot repair would
+    // then drop the whole wan section. A unit that does not use the USB uplink (usb.mode not "wan", usb
+    // last in the order, its block the untouched template) leaves it out; the parse appends it again.
+    var hideUsb = c.usb.mode !== 'wan' && w.order[w.order.length - 1] === 'usb' && sameAddr(w.ifs.usb, wanTemplate());
+    o.order = w.order.filter(function (x) { return !(hideUsb && x === 'usb'); });
     o.ifs = { eth: addrToJson(w.ifs.eth), wifi: addrToJson(w.ifs.wifi), halow: addrToJson(w.ifs.halow) };
+    if (!hideUsb) o.ifs.usb = addrToJson(w.ifs.usb);
     o.inet_probe = w.inet_probe;
     o.probe = [ipNorm(w.probe[0]), ipNorm(w.probe[1])];
     o.probe_s = w.probe_s; o.fail_n = w.fail_n; o.ok_n = w.ok_n; o.failback_s = w.failback_s;
@@ -692,7 +715,7 @@
                ap_isolate: !!h.ap_isolate, lan: lanToJson(h.lan), mesh_peers: peers, bases: bases, base_names: names, bases_only: !!h.bases_only,
                failback: !!h.failback, fail_s: h.fail_s, mesh_gw_id: h.mesh_gw_id, mesh_prio: h.mesh_prio,
                mesh_select: String(h.mesh_select), mesh_failback_s: h.mesh_failback_s },
-      usb: { mode: u.mode, offer_gateway: !!u.offer_gateway, lan: lanToJson(u.lan) },
+      usb: { mode: u.mode, offer_gateway: !!u.offer_gateway, lan: lanToJson(u.lan), wan_admin: !!u.wan_admin },
       lora: { enabled: !!lo.enabled, mode: lo.mode, freq_khz: lo.freq_khz, tx_dbm: lo.tx_dbm, sf: lo.sf, bw_khz: lo.bw_khz, cr: lo.cr,
               sync_word: lo.sync_word, spi_mhz: lo.spi_mhz, irq_dio: lo.irq_dio,
               pins: { nss: lo.pins.nss, rst: lo.pins.rst, busy: lo.pins.busy, irq: lo.pins.irq, sck: lo.pins.sck, mosi: lo.pins.mosi,
@@ -788,6 +811,7 @@
     blen = blen || {};
     function blenOf(k, v) { return blen[k] != null ? blen[k] : u8len(v); }
     if (!halowModeAllowed(backend, h.mode)) return "This firmware's HaLow backend (Morse) supports only Disabled or Client / station";
+    if (!usbModeAllowed(backend, u.mode)) return 'USB uplink needs the Heltec HaLow backend';
     if (h.mode !== 'off' && !regionAllowed(board, h.region))
       return 'HaLow region must be US, CA or AU on the XIAO (its module is certified for 902-928 MHz only)';
     if (!boardHasWifi(board) && f.mode !== 'off') return 'The XIAO build keeps the 2.4 GHz Wi-Fi radio off';
@@ -821,8 +845,9 @@
           return names[i] + (wans === 1 ? ' overlaps the WAN subnet' : ' overlaps the ' + UL_LABEL[ul[k]] + ' uplink subnet');
       }
     }
-    // Keep the web UI reachable: a LAN, or a WAN with remote admin on
-    if (n === 0 && !(wans && s.remote_admin))
+    // Keep the web UI reachable: a LAN, or a WAN with remote admin on, or the USB uplink with admin from
+    // the USB host (the phone) on
+    if (n === 0 && !(wans && s.remote_admin) && !(u.mode === 'wan' && u.wan_admin))
       return 'No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable';
     for (k = 0; k < wans; k++) {
       var a = w.ifs[ul[k]];
@@ -953,7 +978,7 @@
   var HALOW_MODES = ['off', 'ap', 'sta', 'mesh_gw', 'mesh_point'];
   var WIFI_MODES = ['off', 'ap', 'sta', 'apsta'];
   var ETH_MODES = ['off', 'wan', 'lan'];
-  var USB_MODES = ['off', 'lan'];
+  var USB_MODES = ['off', 'lan', 'wan'];
   var LORA_MODES = ['ping', 'link', 'meshcore'];
   var ETH_CHIPS = ['auto', 'w5500', 'w5100'];
   function modeFrom(list, s) { var l = asciiLower(s); return list.indexOf(l) >= 0 ? l : null; }
@@ -1030,6 +1055,7 @@
   // Every section of root on top of base: type and range checks only (parseInto), then -> {cfg, blen} | {err}.
   // posted: a user's change on top of the running config (POST /api/config), not a saved config.
   function parseInto(root, base, posted) {
+    base = fullUplinks(dup(base));
     var c = dup(base), err = '', ok = true, o, s, v, blen = {};
     var legacyGiven = false, ifsGiven = {};
     var msGiven = false, failSGiven = false;   // halow.mesh_select / halow.fail_s in this document
@@ -1108,7 +1134,7 @@
       }
       var ord = item(o, 'order', true);
       if (ord) {
-        var listErr = 'wan.order must be a list of interface names (eth, halow, wifi)', seq = [];
+        var listErr = 'wan.order must be a list of interface names (eth, halow, wifi, usb)', seq = [];
         if (ord.t !== 'a') { err = listErr; return false; }
         for (i = 0; i < ord.v.length; i++) {
           x = ord.v[i];
@@ -1245,9 +1271,10 @@
       if (ok && item(o, 'mode') && jstr(o, 'mode') === null) { err = 'usb.mode must be a string'; ok = false; }
       if (ok && (s = jstr(o, 'mode')) !== null) {
         if ((v = modeFrom(USB_MODES, s)) !== null) c.usb.mode = v;
-        else { err = "usb.mode: unknown value '" + s + "' (off or lan)"; ok = false; }
+        else { err = "usb.mode: unknown value '" + s + "' (off, lan or wan)"; ok = false; }
       }
       if (ok) getBool(o, 'offer_gateway', c.usb, 'offer_gateway');
+      if (ok) getBool(o, 'wan_admin', c.usb, 'wan_admin');
       ok = ok && lanFromJson(item(o, 'lan'), c.usb.lan);
     }
     if (ok && (o = item(root, 'lora'))) {
@@ -1348,8 +1375,9 @@
     if (ok && p !== 'none' && !ifsGiven[p]) {
       if (legacyGiven) c.wan.ifs[p] = addrOf(c.wan);
       // a single-WAN config moved to another interface: its one address block moves along (not
-      // when the old WAN stays on as a second uplink: it keeps that block)
-      else if (p !== primaryOf(base) && uplinksOf(base).length <= 1 && uplinksOf(c).length === 1) c.wan.ifs[p] = addrOf(base.wan);
+      // when the old WAN stays on as a second uplink: it keeps that block). Never onto the USB
+      // uplink: a static block left from another WAN would put it outside the USB host's subnet.
+      else if (p !== 'usb' && p !== primaryOf(base) && uplinksOf(base).length <= 1 && uplinksOf(c).length === 1) c.wan.ifs[p] = addrOf(base.wan);
     } else if (ok && p !== 'none' && legacyGiven && posted) {
       // Both given (a whole document): the legacy keys copy wan.ifs.<primary>. Compared with the
       // running config: a changed copy beside an unchanged wan.ifs.<primary> is the primary's new
@@ -1359,7 +1387,7 @@
       var u = c.wan.ifs[p], uw = base.wan.ifs[p];
       if (p !== primaryOf(base) && uplinksOf(base).length <= 1 && uplinksOf(c).length === 1 &&
           sameAddr(c.wan, base.wan) && sameAddr(u, uw)) {
-        c.wan.ifs[p] = addrOf(base.wan);   // the one WAN moved, neither copy changed
+        if (p !== 'usb') c.wan.ifs[p] = addrOf(base.wan);   // the one WAN moved, neither copy changed (USB keeps its own, as above)
       } else if (!sameAddr(c.wan, base.wan) && sameAddr(u, uw)) {
         c.wan.ifs[p] = addrOf(c.wan);   // only the copy changed
       } else if (!sameAddr(c.wan, base.wan)) {   // both changed
@@ -1374,8 +1402,8 @@
         }
       }
     }
-    if (ok && p === 'none' && legacyGiven && !ifsGiven.eth && !ifsGiven.wifi && !ifsGiven.halow)
-      UL_ORDER.forEach(function (w) { c.wan.ifs[w] = addrOf(c.wan); });   // no uplink yet: keep the block for later
+    if (ok && p === 'none' && legacyGiven && !ifsGiven.eth && !ifsGiven.wifi && !ifsGiven.halow && !ifsGiven.usb)
+      UL_ORDER.forEach(function (w) { if (w !== 'usb') c.wan.ifs[w] = addrOf(c.wan); });   // no uplink yet: keep the block for later (not for USB, as the move-along above)
     if (ok && p !== 'none') UL_KEYS.forEach(function (k) { c.wan[k] = c.wan.ifs[p][k]; });
     // A whole document from firmware without F3 (a 1.2 backup, a 1.2 saved config): every F3 key it
     // lacks takes its default, as a factory unit would have
@@ -1473,6 +1501,15 @@
           fixed += 'Wi-Fi AP channel ' + Math.trunc(ch.v) + ' changed to ' + WIFI_MAX_CHANNEL;
           replaceItem(w0, 'ap_channel', { t: 'n', v: WIFI_MAX_CHANNEL }, true);
         }
+        // A USB uplink this build does not run (a Heltec build's config on a Morse build): USB goes
+        // back to this board's default mode, the XIAO's USB LAN (its management path), else off
+        var us = item(root, 'usb'), um = isObj(us) ? jstr(us, 'mode') : null;
+        var umv = um !== null ? modeFrom(USB_MODES, um) : null;
+        if (umv !== null && !usbModeAllowed(backend, umv)) {
+          jsonSet(us, 'mode', { t: 's', v: def.usb.mode });
+          if (fixed) fixed += ', ';
+          fixed += 'USB set to ' + def.usb.mode + ' (the USB uplink needs the Heltec HaLow backend)';
+        }
         // uplink rules, judged on the parsed modes (a missing key means the default one)
         var t = parseInto(root, def).cfg;
         if (t) {
@@ -1481,8 +1518,8 @@
           // HaLow, else the first in wan.order.
           if (wans > maxUplinks(backend)) {
             var keep = isUplink(t, 'halow') ? 'halow' : ul[0];
-            ul.forEach(function (x) {
-              if (x !== keep) jsonSet(jsonSection(root, x), 'mode', { t: 's', v: x === 'wifi' ? 'ap' : 'off' });
+            ul.forEach(function (x) {   // Wi-Fi stays an AP, USB goes to this board's default (the XIAO's USB LAN), the rest off
+              if (x !== keep) jsonSet(jsonSection(root, x), 'mode', { t: 's', v: x === 'wifi' ? 'ap' : x === 'usb' ? def.usb.mode : 'off' });
             });
             wans = 1;
             if (fixed) fixed += ', ';

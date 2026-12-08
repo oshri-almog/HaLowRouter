@@ -160,6 +160,7 @@ static bool coldEffective() { return cfg.ul.wifiCold && uplinksPresent(WAN_WIFI)
 static void linkHold(WanIf w, bool on) {
   if (w == WAN_HALOW) netHalowHold(on);
   else if (w == WAN_WIFI) netWifiBlock(BLOCK_FAULT, on);
+  else if (w == WAN_USB) netUsbPark(on);   // the USB host stays attached; only lwIP's link is held down
   else netEthPark(PARK_FAULT, on);
 }
 
@@ -361,14 +362,17 @@ static void coldStandby(UlEngine *e, uint32_t now) {
 // ---------------------------------------------------------------------------
 
 // Before any interface starts: a DHCP lease can arrive on any of them from then on, and
-// the dns_setserver wrap must know which servers came from which uplink.
+// the dns_setserver wrap must know which servers came from which uplink. A USB uplink's are
+// always recorded, also when it is the only one: no GOT_IP event learns them for the single-
+// uplink path (netUpstreamDnsFor reads the recorded ones for USB).
 void uplinksInit() {
-  g_ulRecord = configUplinks(cfg) >= 2;
-  if (!g_ulRecord && !configMeshGwNumbered(cfg)) return;
+  bool several = configUplinks(cfg) >= 2;
+  g_ulRecord = several || configIsUplink(cfg, WAN_USB);
+  if (!several && !configMeshGwNumbered(cfg)) return;
   s_eng = (UlEngine *)(psramFound() ? heap_caps_calloc(1, sizeof(UlEngine), MALLOC_CAP_SPIRAM)
                                     : calloc(1, sizeof(UlEngine)));
   if (!s_eng) {
-    if (g_ulRecord) logf("uplinks: no memory for the uplink engine; only the first uplink will be used");
+    if (several) logf("uplinks: no memory for the uplink engine; only the first uplink will be used");
     else logf("uplinks: no memory for the uplink engine; the mesh gateway's internet is not probed");
     return;
   }
@@ -379,8 +383,9 @@ void uplinksInit() {
   s_eng->pin = WAN_NONE;
 }
 
-// All three interfaces have started (or failed to) by now. The first configured uplink in
-// wan.order whose interface started is the active one; with two or more present, the engine
+// The interfaces have started (or failed to) by now; USB, which starts last, counts by its
+// configuration (netUplinkPresent). The first configured uplink in wan.order whose interface
+// started is the active one; with two or more present, the engine
 // switches between them from now on (its probes too: without their state, one uplink).
 void uplinksDecide() {
   WanIf conf[WAN_IF_COUNT], pres[WAN_IF_COUNT];
@@ -402,7 +407,7 @@ void uplinksDecide() {
     s_eng->bootMs = now;
     s_eng->booting = true;
     s_eng->lastTick = now - 1000;   // first tick on the first netLoop pass
-    char order[20] = "";            // "eth>halow>wifi" at most
+    char order[32] = "";            // "eth>halow>wifi>usb" at most
     for (int i = 0; i < np; i++) {
       if (i) strlcat(order, ">", sizeof(order));
       strlcat(order, wanIfName(pres[i]), sizeof(order));
@@ -520,7 +525,7 @@ extern "C" void uplinksLoop(uint32_t now) {
 
 static bool parseUplink(const char *s, WanIf &w, String &err) {
   if (!wanIfFrom(s, w)) {
-    err = String("unknown interface '") + s + "' (eth, halow or wifi)";
+    err = String("unknown interface '") + s + "' (eth, halow, wifi or usb)";
     return false;
   }
   if (!configIsUplink(cfg, w)) {
@@ -624,7 +629,7 @@ String uplinksCommand(const char *args) {
     wanIfFrom(a[1], w);
     return String("OK {\"iface\":\"") + wanIfName(w) + "\",\"fault\":\"" + kFaultName[uplinksFaultOf(w)] + "\",\"secs\":" + secs + "}";
   }
-  return "ERR usage: uplink [use <eth|halow|wifi|auto> | fault <eth|halow|wifi> <none|link|gw|inet> [secs]]";
+  return "ERR usage: uplink [use <eth|halow|wifi|usb|auto> | fault <eth|halow|wifi|usb> <none|link|gw|inet> [secs]]";
 }
 
 static void addIp(cJSON *o, const char *k, uint32_t ip) { cJSON_AddStringToObject(o, k, IPAddress(ip).toString().c_str()); }

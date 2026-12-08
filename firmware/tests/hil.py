@@ -13,8 +13,8 @@ Topology:
   With more than one adb device, set ANDROID_SERIAL to the phone joined to BASE's AP.
 
   python tests/hil.py [group ...]
-  groups: api validate validate_morse net dns clients fwd e2e halow wifi sys ota stress usb multiwan multibase meshgw
-          relay (run only when named)
+  groups: api validate validate_morse net dns clients fwd e2e halow wifi sys ota stress usb usbwan multiwan multibase
+          meshgw relay (run only when named)
 
 Bench settings (environment):
   ANDROID_SERIAL    the phone, when more than one adb device is connected
@@ -43,6 +43,13 @@ usb.mode=lan and its USB-C port is plugged into the machine running this script.
                192.168.N.1 by default; else 192.168.170.1)
   HIL_USB_COM  the composite device's CDC-ACM serial port: console checks, and how the group finds
                the USB LAN address; without it (or HIL_USB_IP) a factory-default unit is not found
+
+USB uplink (group "usbwan", skipped unless HIL_USB_WAN=1): an RC32 on the Heltec backend in
+usb.mode=wan, its USB-C port plugged into this machine, which plays the phone: this machine's USB
+network adapter has the address the unit's uplink gateway is (for a static uplink set up as SegAP
+does, e.g. 10.48.1.1/24 with the unit at 10.48.1.2). The group reads the unit over its console
+(HIL_USB_COM, required) and, with usb.wan_admin on, over HTTP at its USB uplink address.
+  HIL_USB_WAN_GW  the gateway the unit must report for its USB uplink (default: not compared)
 
 Station relay (group "relay", run only when named; serial only, no phone): REMOTE pings another
 HaLow station of BASE over its console, with BASE's halow.ap_isolate off (answered) and on (not
@@ -597,8 +604,14 @@ def g_api():
                               and y["caps"].get("regions") is None and y["caps"].get("wifi") is True
                               and y["caps"].get("eth") is True and isinstance(s["wifi"].get("radio_init"), bool),
                               {k: y.get(k) for k in ("board", "halow_backend", "image_tag", "caps")}))(s["sys"]))
-    check("BASE status: up to 3 uplinks on the Heltec backend (caps.max_uplinks)",
-          lambda: (s["sys"].get("caps", {}).get("max_uplinks") == 3, s["sys"].get("caps", {}).get("max_uplinks")))
+    check("BASE status: up to 4 uplinks on the Heltec backend (caps.max_uplinks)",
+          lambda: (s["sys"].get("caps", {}).get("max_uplinks") == 4, s["sys"].get("caps", {}).get("max_uplinks")))
+    check("BASE status: USB may be off, a LAN or the uplink on the Heltec backend (caps.usb_modes)",
+          lambda: (s["sys"].get("caps", {}).get("usb_modes") == ["off", "lan", "wan"], s["sys"].get("caps", {}).get("usb_modes")))
+    check("BASE status: sys.mac (the factory STA MAC) and sys.default_pass",
+          lambda: (re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", s["sys"].get("mac") or "") is not None
+                   and isinstance(s["sys"].get("default_pass"), bool),
+                   {k: s["sys"].get(k) for k in ("mac", "default_pass")}))
     check("BASE status: up to 4 gateways on one mesh on the Heltec backend (caps.mesh_gw_max)",
           lambda: (s["sys"].get("caps", {}).get("mesh_gw_max") == 4, s["sys"].get("caps", {}).get("mesh_gw_max")))
     check("BASE status: uplinks, routing and sys.last_restart present",
@@ -610,9 +623,16 @@ def g_api():
                    and s.get("routing", {}).get("multi") is False and s["routing"].get("wraps") is True
                    and s["wan"].get("multi") is False,
                    {"uplinks": [(u.get("iface"), u.get("state")) for u in s.get("uplinks", [])], "routing": s.get("routing")}))
-    check("BASE config has a usb section (mode / offer_gateway / lan)",
-          lambda: (lambda u: (u.get("mode") in ("off", "lan") and isinstance(u.get("offer_gateway"), bool)
-                              and "ip" in u.get("lan", {}), u))(R.config().get("usb", {})))
+    cf = R.config()
+    check("BASE config has a usb section (mode / offer_gateway / wan_admin / lan)",
+          lambda: (lambda u: (u.get("mode") in ("off", "lan", "wan") and isinstance(u.get("offer_gateway"), bool)
+                              and isinstance(u.get("wan_admin"), bool) and "ip" in u.get("lan", {}), u))(cf.get("usb", {})))
+    # downgrade safety: a unit that never used the USB uplink leaves it out of both, so firmware up
+    # to 1.5.0 still reads the config; once it is used, both have it
+    check("BASE config: wan.order and wan.ifs name usb together, and do while usb.mode is wan",
+          lambda: (lambda w: (("usb" in w.get("order", [])) == ("usb" in w.get("ifs", {}))
+                              and (cf["usb"].get("mode") != "wan" or "usb" in w.get("order", [])),
+                              {"order": w.get("order"), "ifs": list(w.get("ifs", {})), "usb.mode": cf["usb"].get("mode")}))(cf.get("wan", {})))
     check("BASE auth: no credentials -> 401", lambda: R.get("/api/status", auth=False).status_code == 401)
     check("BASE auth: wrong password -> 401",
           lambda: requests.get(R.url + "/api/status", auth=("admin", "nope"), timeout=15).status_code == 401)
@@ -1606,6 +1626,81 @@ def g_usb():
     if U.com:
         check("CDC-ACM console answers 'status' with usb.link true",
               lambda: (lambda j: (j["usb"]["link"] is True, j["usb"]))(U.serial_json("status")))
+
+
+def g_usbwan():
+    """USB uplink (usb.mode wan): the unit gets its internet from the USB host, this machine here."""
+    if os.environ.get("HIL_USB_WAN") != "1":
+        record("usbwan group", "SKIP", "set HIL_USB_WAN=1 (and HIL_USB_COM) with an RC32 in usb.mode=wan plugged into this machine")
+        return
+    com = os.environ.get("HIL_USB_COM")
+    if not com:
+        record("usbwan group", "SKIP", "HIL_USB_COM is needed: the unit is read over its console")
+        return
+    U = Router("USBWAN", com, 0, "")
+    st, cf = U.serial_json("status"), U.serial_json("config")
+    sy, u = st.get("sys", {}), st.get("usb", {})
+    check("USB uplink: an RC32 on the Heltec backend (caps.usb_modes has wan)",
+          lambda: ("wan" in (sy.get("caps") or {}).get("usb_modes", []), {k: sy.get(k) for k in ("board", "halow_backend")}))
+    check("USB uplink: config usb.mode wan, usb in wan.order and wan.ifs",
+          lambda: (cf["usb"].get("mode") == "wan" and "usb" in cf["wan"].get("order", []) and "usb" in cf["wan"].get("ifs", {}),
+                   {"usb": cf.get("usb", {}).get("mode"), "order": cf["wan"].get("order")}))
+    if cf.get("usb", {}).get("mode") != "wan":
+        return
+
+    def up(s):
+        e = next((x for x in s.get("uplinks", []) if x.get("iface") == "usb"), {})
+        return s.get("usb", {}).get("link") and e.get("link") and s["usb"].get("ip", "0.0.0.0") != "0.0.0.0"
+    t0 = time.time()
+    while not up(st) and time.time() - t0 < 60:   # the host side may still be bringing its adapter up
+        time.sleep(2)
+        st = U.serial_json("status")
+    u = st.get("usb", {})
+    check("USB status: mode wan, started, mounted, link up",
+          lambda: (u.get("mode") == "wan" and u.get("started") and u.get("mounted") and u.get("link"), u))
+    check("USB status: the uplink's keys (ip, mask, gw, dhcp, wan_admin, mac, host_mac)",
+          lambda: (all(k in u for k in ("ip", "mask", "gw", "dhcp", "wan_admin", "mac", "host_mac"))
+                   and "offer_gateway" not in u, sorted(u)))
+    # the host-side MAC is made up (locally administered): the phone names the interface after it
+    check("USB status: host_mac locally administered, unlike mac",
+          lambda: ((int(u.get("host_mac", "00")[:2], 16) & 2) == 2 and u.get("host_mac") != u.get("mac"),
+                   {k: u.get(k) for k in ("mac", "host_mac")}))
+    e = next((x for x in st.get("uplinks", []) if x.get("iface") == "usb"), None)
+    check("USB uplink listed in uplinks[] with the same address, linked",
+          lambda: (e is not None and e.get("link") is True and e.get("ip") == u.get("ip") and e.get("gw") == u.get("gw")
+                   and e.get("proto") == ("dhcp" if u.get("dhcp") else "static"), e))
+    check("USB uplink: no USB LAN and no USB leases",
+          lambda: (not any(l.get("iface") == "usb" for l in st.get("lans", []))
+                   and not any(l.get("iface") == "usb" for l in st.get("leases", [])), [l.get("iface") for l in st.get("lans", [])]))
+    gw = os.environ.get("HIL_USB_WAN_GW")
+    if gw:
+        check("USB uplink gateway is this machine", lambda: (u.get("gw") == gw, {"gw": u.get("gw"), "want": gw}))
+    if st.get("wan", {}).get("iface") == "usb":
+        check("USB uplink in use: wan block names it", lambda: (st["wan"].get("up") and st["wan"].get("ip") == u.get("ip"), st["wan"]))
+    else:
+        record("USB uplink in use", "INFO", f"active uplink {st.get('wan', {}).get('iface')} (USB is {e and e.get('state')})")
+    rip = u.get("ip")
+    if not rip or rip == "0.0.0.0":
+        record("USB uplink over HTTP", "SKIP", "the uplink has no address")
+        return
+    flag = "-n" if sys.platform.startswith("win") else "-c"
+    out = subprocess.run(["ping", flag, "5", rip], capture_output=True, text=True, timeout=60).stdout
+    check("ping the unit's USB uplink address x5",
+          lambda: (("(0% loss)" in out) or (" 0% packet loss" in out), out.strip().splitlines()[-1] if out.strip() else out))
+    W = Router("USBWAN", com, 80, rip)
+    W.url = f"http://{rip}"
+    if u.get("wan_admin"):
+        check("web UI answers the USB host (usb.wan_admin on)",
+              lambda: (lambda r: (r.status_code == 200 and r.json().get("usb", {}).get("mode") == "wan", r.status_code))(W.get("/api/status")))
+    else:   # a WAN-side request without remote admin is refused, as on any uplink
+        def refused():
+            try:
+                r = W.get("/api/status", timeout=8)
+                return (r.status_code != 200, r.status_code)
+            except requests.RequestException as ex:
+                return (True, type(ex).__name__)
+        check("web UI refuses the USB host (usb.wan_admin off, remote admin off)",
+              refused if not cf["sys"].get("remote_admin") else lambda: ("SKIP", "remote admin is on"))
 
 
 # ---------------------------------------------------------------------------
@@ -6891,10 +6986,10 @@ def g_relay():
 
 ALL = {"api": g_api, "validate": g_validate, "validate_morse": g_validate_morse, "net": g_net, "dns": g_dns,
        "clients": g_clients, "fwd": g_fwd, "e2e": g_e2e, "halow": g_halow, "wifi": g_wifi, "sys": g_sys, "ota": g_ota,
-       "stress": g_stress, "usb": g_usb, "multiwan": g_multiwan, "multibase": g_multibase,
+       "stress": g_stress, "usb": g_usb, "usbwan": g_usbwan, "multiwan": g_multiwan, "multibase": g_multibase,
        "meshgw": g_meshgw, "relay": g_relay}
 # groups that never use the phone (adb, its relays): a run of only these skips the phone preflight
-PHONELESS = {"multibase", "relay"}
+PHONELESS = {"multibase", "relay", "usbwan"}
 # groups that run only when named (they change BASE's settings and need a second HaLow station)
 BY_NAME = {"relay"}
 

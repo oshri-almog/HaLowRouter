@@ -297,8 +297,8 @@ the admin page.
 
 ### Backup uplinks
 
-An RC32 (Heltec backend) can use a second or third interface as a backup uplink and switch to it
-when the first one fails. A remote that uses its HaLow link and falls back to a 2.4 GHz Wi-Fi
+An RC32 (Heltec backend) can use a second, third or fourth interface (Ethernet, HaLow, 2.4 GHz
+Wi-Fi, a phone on USB) as a backup uplink and switch to it when the first one fails. A remote that uses its HaLow link and falls back to a 2.4 GHz Wi-Fi
 network:
 
 1. Quick Setup → **Remote with Wi-Fi backup**, then set the HaLow region, SSID and password as for a
@@ -514,6 +514,17 @@ the original USB-Serial/JTAG port comes back, and you flash on that port as usua
 networking back on. Web OTA keeps working as usual. To turn USB networking off again, set Mode back to *Disabled*, or send
 `config set {"usb":{"mode":"off"}}` on the new serial port.
 
+**USB uplink (RC32 only):** Mode *Uplink (WAN)* turns the roles around: the USB host, for example an
+Android phone running SegAP, is the router and gives the unit internet. The unit then has no USB LAN
+(no DHCP server on USB). Set the uplink's address on **WAN / Uplinks** (*USB*): static, as SegAP
+sets it up, with the phone as the gateway, or DHCP. With **Allow admin from the USB host** on (the
+default) the phone itself can open the web UI at the unit's USB address, also with remote admin off;
+other devices behind the phone need remote admin. The USB uplink takes part in failover like the other
+uplinks, and the uplink watchdog pauses while it is the only one, so an unplugged phone does not
+reboot the unit again and again. The XIAO and the RC32 Morse build do not offer this mode. See
+[USB uplink](../firmware/README.md#usb-uplink-phone-as-the-router) in the firmware README, also for
+going back to firmware 1.5.x or older.
+
 ### LoRa
 
 Shown on every board (RC32: LR2021, XIAO: SX1262). The **LoRa radio** switch and the **Job** (applied at boot), TX power, and the
@@ -542,8 +553,9 @@ it). See [GPS hat and battery](#gps-hat-and-battery-optional).
 
 - **Uplinks**: every interface in a client role, each with its own DHCP or static address and DNS
   servers. With several uplinks (RC32, Heltec backend), the arrows set the order (default Ethernet,
-  HaLow, Wi-Fi): traffic uses the first healthy uplink, and the default route and DNS servers follow
-  it. On the XIAO and the RC32 Morse build there is one uplink.
+  HaLow, Wi-Fi, USB): traffic uses the first healthy uplink, and the default route and DNS servers follow
+  it. On the XIAO and the RC32 Morse build there is one uplink. The *USB* uplink appears when **USB
+  network** is in *Uplink (WAN)* mode.
 - **Health check** (with several uplinks, BASEs listed, or as a numbered mesh gateway): **Internet
   probe** (*Automatic* = on with two or more uplinks or as a numbered mesh gateway) pings the **Probe
   hosts** (default 1.1.1.1 and 8.8.8.8) through every uplink, every 5 s by default. An uplink counts as
@@ -553,6 +565,7 @@ it). See [GPS hat and battery](#gps-hat-and-battery-optional).
   slower.
 - **Use now** on the Overview picks an uplink by hand until the next restart.
 - **Uplink watchdog**: reboots the unit if no uplink is up for the set number of minutes (0 = off).
+  Paused while a USB uplink is the only one in use (a reboot does not bring back the phone).
 
 ### DHCP & DNS
 

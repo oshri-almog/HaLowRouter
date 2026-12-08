@@ -24,6 +24,9 @@ IPAddress netUpstreamDnsT(uint8_t idx);  // tcpip: of g_ulActive, the active upl
 bool netIsLanAddress(IPAddress addr);
 bool netIsWanAddress(IPAddress addr);
 bool netIsLanClient(IPAddress peer);   // peer is a host in one of our LAN subnets
+// usb.mode "wan" with usb.wan_admin: local is our USB uplink address and peer its gateway (the
+// USB host itself), so admin is allowed without sys.remote_admin (webui.cpp)
+bool netUsbWanAdminPeer(IPAddress local, IPAddress peer);
 bool netInLanSubnet(uint32_t addr);    // addr (network order) is inside an active LAN's subnet
 
 // Interface lookups for the client registry (clients.cpp)
@@ -36,7 +39,8 @@ bool netWanMac(uint8_t mac[6]);             // MAC address of the WAN interface
 
 // Uplinks (uplinks.cpp, uplink_wrap.cpp). The WAN functions above follow the active uplink.
 struct netif *netUplinkNetif(WanIf w);      // that interface's uplink netif, nullptr if not started
-bool netUplinkPresent(WanIf w);             // that interface started (no Ethernet chip: false)
+bool netUplinkPresent(WanIf w);             // that interface started (no Ethernet chip: false;
+                                            // USB: "wan" mode and USB networking not paused / failed)
 bool netUplinkLinked(WanIf w);              // connected with an address (netWanUp() per uplink)
 bool netIsUplinkNetifT(const struct netif *n);   // tcpip: n is a configured uplink's netif (g_ulNif)
 void netSetActiveWan(WanIf w);              // loop task: the uplink routing and the WAN functions use
@@ -55,6 +59,7 @@ uint8_t netWifiBlocked();                   // any task: the BLOCK_* reasons set
 String netWifiStaReason();                  // why the Wi-Fi client is not connected ("" if not known)
 enum : uint8_t { PARK_DEAD = 1, PARK_FAULT = 2 };   // a W5100 without frames, a link test fault
 void netEthPark(uint8_t reason, bool on);
+void netUsbPark(bool on);                   // the USB uplink's lwIP link held down (a link test fault)
 bool netParkedByUs(WanIf w);                // any task: its link is down only because we parked it
 void netHalowHold(bool hold);               // Heltec backend: the HaLow station off for a link test fault
 // The LAN (LanIdx, -1 none) whose subnet overlaps ip/mask (network order), and its label
@@ -62,7 +67,7 @@ void netHalowHold(bool hold);               // Heltec backend: the HaLow station
 int netLanOverlap(uint32_t ip, uint32_t mask);
 const char *netLanLabel(int lan);
 
-// USB network adapter (usbnet.cpp): host attached / gone
+// USB network adapter (usbnet.cpp): host attached / gone ("lan": our DHCP server; "wan": the uplink)
 void netUsbLinkChanged(bool up);
 
 // Restart the router, recording why (status sys.last_restart after the restart)

@@ -430,7 +430,7 @@
         }
         case '/api/usb/flashmode':
           if (PROV) return r(err('not available before flashing', 409));
-          if (!(cfg.usb && cfg.usb.mode === 'lan'))
+          if (!(cfg.usb && (cfg.usb.mode === 'lan' || cfg.usb.mode === 'wan')))   // usbnetActive(): LAN or uplink
             return r(err('USB networking is not running; the USB port is already the USB-Serial/JTAG port', 409));
           if (st.usbPaused)
             return r(err('USB networking is not running; the USB port is already the USB-Serial/JTAG port', 409));

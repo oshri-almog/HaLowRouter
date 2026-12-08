@@ -56,7 +56,7 @@ const char *ethChipName(EthChip c) {
   }
 }
 
-const char *usbModeName(UsbMode m) { return m == USB_LAN ? "lan" : "off"; }
+const char *usbModeName(UsbMode m) { return m == USB_LAN ? "lan" : m == USB_WAN ? "wan" : "off"; }
 const char *loraModeName(LoraMode m) { return m == LORA_LINK ? "link" : m == LORA_MESHCORE ? "meshcore" : "ping"; }
 
 // ---- board / HaLow backend capabilities (validation, defaults and /api/status caps) ----
@@ -66,6 +66,17 @@ bool configHalowModeAllowed(HalowMode m) {
   return m == HALOW_OFF || m == HALOW_STA;   // the Morse backend is a station only
 #else
   return m <= HALOW_MESH_POINT;
+#endif
+}
+
+// USB as an uplink needs the multi-uplink engine and its per-uplink DNS (uplinks.cpp,
+// uplink_wrap.cpp), which the Morse backend does not run: there HaLow is the one uplink, and
+// on the XIAO "wan" would leave no LAN at all (no Wi-Fi, no Ethernet, no HaLow AP).
+bool configUsbModeAllowed(UsbMode m) {
+#if HLR_HALOW_MORSE
+  return m == USB_OFF || m == USB_LAN;
+#else
+  return m <= USB_WAN;
 #endif
 }
 
@@ -132,6 +143,7 @@ static bool ethModeFrom(const char *s, EthMode &out) {
 static bool usbModeFrom(const char *s, UsbMode &out) {
   if (!strcasecmp(s, "off")) out = USB_OFF;
   else if (!strcasecmp(s, "lan")) out = USB_LAN;
+  else if (!strcasecmp(s, "wan")) out = USB_WAN;
   else return false;
   return true;
 }
@@ -157,6 +169,7 @@ const char *wanIfName(WanIf w) {
     case WAN_ETH: return "eth";
     case WAN_WIFI: return "wifi";
     case WAN_HALOW: return "halow";
+    case WAN_USB: return "usb";
     default: return "none";
   }
 }
@@ -165,6 +178,7 @@ bool wanIfFrom(const char *s, WanIf &out) {
   if (!strcasecmp(s, "eth")) out = WAN_ETH;
   else if (!strcasecmp(s, "wifi")) out = WAN_WIFI;
   else if (!strcasecmp(s, "halow")) out = WAN_HALOW;
+  else if (!strcasecmp(s, "usb")) out = WAN_USB;
   else return false;
   return true;
 }
@@ -173,6 +187,7 @@ const char *wanIfLabel(WanIf w) {
     case WAN_ETH: return "Ethernet";
     case WAN_WIFI: return "Wi-Fi client";
     case WAN_HALOW: return "HaLow client";
+    case WAN_USB: return "USB host (phone)";
     default: return "none";
   }
 }
@@ -182,6 +197,7 @@ bool configIsUplink(const RouterConfig &c, WanIf w) {
     case WAN_ETH: return c.eth.mode == ETH_WAN;
     case WAN_WIFI: return c.wifi.mode == WIFI_STA_M || c.wifi.mode == WIFI_APSTA_M;
     case WAN_HALOW: return c.halow.mode == HALOW_STA || c.halow.mode == HALOW_MESH_POINT;
+    case WAN_USB: return c.usb.mode == USB_WAN;
     default: return false;
   }
 }
@@ -261,6 +277,34 @@ WanCfg configUplinkWan(const RouterConfig &c, WanIf w) {
   WanCfg v;
   ulToWan(v, c.ul.ifs[wanIdx(w)]);
   return v;
+}
+
+static bool ulSame(const UlAddr &a, const UlAddr &b) {
+  return a.dhcp == b.dhcp && a.ip == b.ip && a.mask == b.mask && a.gw == b.gw && a.dns1 == b.dns1 && a.dns2 == b.dns2;
+}
+
+// The factory WAN block: the legacy keys' default and the block every uplink starts from (a DHCP
+// client, with a static template filled in for the UI)
+static void wanTemplate(WanCfg &w) {
+  w.dhcp = true;
+  w.ip = IPAddress(192, 168, 1, 2);
+  w.mask = IPAddress(255, 255, 255, 0);
+  w.gw = IPAddress(192, 168, 1, 1);
+  w.dns1 = IPAddress(1, 1, 1, 1);
+  w.dns2 = IPAddress(8, 8, 8, 8);
+}
+
+// Downgrade safety: firmware up to 1.5.0 knows three uplinks and refuses a config naming "usb" in
+// wan.order or wan.ifs (its boot repair would then reset port forwards, Ethernet and every LAN
+// and WAN address). A unit that never used the USB uplink therefore saves none of it: USB not
+// in "wan" mode, still last in wan.order and its block still the factory one. Parsing appends a
+// missing name and keeps the default block, so nothing is lost by leaving them out.
+static bool usbUplinkUnused(const RouterConfig &c) {
+  WanCfg t;
+  wanTemplate(t);
+  UlAddr a;
+  ulFromWan(a, t);
+  return c.usb.mode != USB_WAN && c.ul.order[WAN_IF_COUNT - 1] == WAN_USB && ulSame(c.ul.ifs[wanIdx(WAN_USB)], a);
 }
 
 // ---- several BASEs (a HaLow client pinned to one of the BASEs it lists) ----------
@@ -360,18 +404,15 @@ void configDefaults(RouterConfig &c) {
   c.sys.updateHour = 4;
 
   // WAN: the legacy mirror of the primary uplink, and the template of every uplink below
-  c.wan.dhcp = true;
-  c.wan.ip = IPAddress(192, 168, 1, 2);
-  c.wan.mask = IPAddress(255, 255, 255, 0);
-  c.wan.gw = IPAddress(192, 168, 1, 1);
-  c.wan.dns1 = IPAddress(1, 1, 1, 1);
-  c.wan.dns2 = IPAddress(8, 8, 8, 8);
+  wanTemplate(c.wan);
 
-  // Uplinks: each starts from the same template; Ethernet first, then HaLow, then Wi-Fi
+  // Uplinks: each starts from the same template; Ethernet first, then HaLow, then Wi-Fi, then
+  // USB (last: older firmware has no "usb" uplink, see usbUplinkUnused)
   for (int i = 0; i < WAN_IF_COUNT; i++) ulFromWan(c.ul.ifs[i], c.wan);
   c.ul.order[0] = WAN_ETH;
   c.ul.order[1] = WAN_HALOW;
   c.ul.order[2] = WAN_WIFI;
+  c.ul.order[3] = WAN_USB;
   c.ul.inetProbe = INET_PROBE_AUTO;
   c.ul.probe[0] = (uint32_t)IPAddress(1, 1, 1, 1);
   c.ul.probe[1] = (uint32_t)IPAddress(8, 8, 8, 8);
@@ -432,6 +473,7 @@ void configDefaults(RouterConfig &c) {
   c.usb.mode = USB_OFF;
   c.usb.offerGateway = true;
   lanDefaults(c.usb.lan, configUsbDefaultThird());
+  c.usb.wanAdmin = true;   // "wan" mode: the USB host may open the web UI (a phone app manages the unit)
 
   // LoRa (Core2021-HF-M on the SPI3 bus beside the W5500 hat): off. Pins: see docs/SETUP.md
   c.lora.enabled = false;
@@ -574,10 +616,13 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON *wan = cJSON_AddObjectToObject(root, "wan");
   WanIf prim = configWanIf(c);
   wanToJson(wan, prim != WAN_NONE ? configUplinkWan(c, prim) : c.wan);
+  bool noUsb = usbUplinkUnused(c);   // left out, so that older firmware still reads the config
   cJSON *order = cJSON_AddArrayToObject(wan, "order");
-  for (int i = 0; i < WAN_IF_COUNT; i++) cJSON_AddItemToArray(order, cJSON_CreateString(wanIfName(c.ul.order[i])));
+  for (int i = 0; i < WAN_IF_COUNT; i++)
+    if (!(noUsb && c.ul.order[i] == WAN_USB)) cJSON_AddItemToArray(order, cJSON_CreateString(wanIfName(c.ul.order[i])));
   cJSON *ifs = cJSON_AddObjectToObject(wan, "ifs");
-  for (WanIf w : {WAN_ETH, WAN_WIFI, WAN_HALOW}) wanToJson(cJSON_AddObjectToObject(ifs, wanIfName(w)), configUplinkWan(c, w));
+  for (WanIf w : {WAN_ETH, WAN_WIFI, WAN_HALOW, WAN_USB})
+    if (!(noUsb && w == WAN_USB)) wanToJson(cJSON_AddObjectToObject(ifs, wanIfName(w)), configUplinkWan(c, w));
   static const char *const probeNames[] = {"auto", "on", "off"};
   cJSON_AddStringToObject(wan, "inet_probe", probeNames[c.ul.inetProbe]);
   cJSON *probe = cJSON_AddArrayToObject(wan, "probe");
@@ -653,6 +698,7 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddStringToObject(usb, "mode", usbModeName(c.usb.mode));
   cJSON_AddBoolToObject(usb, "offer_gateway", c.usb.offerGateway);
   cJSON_AddItemToObject(usb, "lan", lanToJson(c.usb.lan));
+  cJSON_AddBoolToObject(usb, "wan_admin", c.usb.wanAdmin);   // older firmware ignores the key
 
   cJSON *lo = cJSON_AddObjectToObject(root, "lora");
   cJSON_AddBoolToObject(lo, "enabled", c.lora.enabled);
@@ -911,6 +957,7 @@ static bool validate(const RouterConfig &c, String &err) {
     err = "This firmware's HaLow backend (Morse) supports only Disabled or Client / station";
     return false;
   }
+  if (!configUsbModeAllowed(c.usb.mode)) { err = "USB uplink needs the Heltec HaLow backend"; return false; }
   if (c.halow.mode != HALOW_OFF && !regionAllowed(c.halow.region)) {
     err = "HaLow region must be US, CA or AU on the XIAO (its module is certified for 902-928 MHz only)";
     return false;
@@ -957,8 +1004,9 @@ static bool validate(const RouterConfig &c, String &err) {
       }
     }
   }
-  // Keep the web UI reachable: a LAN, or a WAN with remote admin on
-  if (n == 0 && !(wans && c.sys.remoteAdmin)) {
+  // Keep the web UI reachable: a LAN, or a WAN with remote admin on, or the USB uplink with admin
+  // from the USB host (usb.wan_admin: the phone that is this unit's router manages it)
+  if (n == 0 && !(wans && c.sys.remoteAdmin) && !(c.usb.mode == USB_WAN && c.usb.wanAdmin)) {
     err = "No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable";
     return false;
   }
@@ -1133,7 +1181,7 @@ static bool uplinksFromJson(cJSON *o, UplinkCfg &u, bool ifsGiven[WAN_IF_COUNT],
 
   cJSON *ord = cJSON_GetObjectItemCaseSensitive(o, "order");
   if (ord) {
-    static const char *const listErr = "wan.order must be a list of interface names (eth, halow, wifi)";
+    static const char *const listErr = "wan.order must be a list of interface names (eth, halow, wifi, usb)";
     if (!cJSON_IsArray(ord)) { err = listErr; return false; }
     WanIf seq[WAN_IF_COUNT];
     int n = 0;
@@ -1143,9 +1191,11 @@ static bool uplinksFromJson(cJSON *o, UplinkCfg &u, bool ifsGiven[WAN_IF_COUNT],
       if (!wanIfFrom(m->valuestring, w)) { err = String("wan.order: unknown interface '") + m->valuestring + "'"; return false; }
       for (int i = 0; i < n; i++)
         if (seq[i] == w) { err = String("wan.order: '") + m->valuestring + "' listed twice"; return false; }
-      seq[n++] = w;   // three names, no repeats: n never passes WAN_IF_COUNT
+      seq[n++] = w;   // known names, no repeats: n never passes WAN_IF_COUNT
     }
-    for (WanIf w : {WAN_ETH, WAN_HALOW, WAN_WIFI}) {   // the ones left out, in the default order
+    // the ones left out, in the default order (an order saved by older firmware, or by this one
+    // for a unit that never used the USB uplink, has no "usb": it goes last)
+    for (WanIf w : {WAN_ETH, WAN_HALOW, WAN_WIFI, WAN_USB}) {
       bool listed = false;
       for (int i = 0; i < n; i++) listed |= seq[i] == w;
       if (!listed) seq[n++] = w;
@@ -1186,10 +1236,6 @@ static bool uplinksFromJson(cJSON *o, UplinkCfg &u, bool ifsGiven[WAN_IF_COUNT],
     else { err = String("wan.wifi_standby: unknown value '") + s + "' (hot or cold)"; return false; }
   }
   return true;
-}
-
-static bool ulSame(const UlAddr &a, const UlAddr &b) {
-  return a.dhcp == b.dhcp && a.ip == b.ip && a.mask == b.mask && a.gw == b.gw && a.dns1 == b.dns1 && a.dns2 == b.dns2;
 }
 
 // One addressing field given both as a legacy wan key and in wan.ifs.<primary>, each compared
@@ -1337,8 +1383,9 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
   if (ok && (o = cJSON_GetObjectItem(root, "usb"))) {
     if (!cJSON_IsObject(o)) { err = "usb must be an object"; ok = false; }
     if (ok && cJSON_GetObjectItem(o, "mode") && !jstr(o, "mode")) { err = "usb.mode must be a string"; ok = false; }
-    if (ok && (s = jstr(o, "mode")) && !usbModeFrom(s, c->usb.mode)) { err = String("usb.mode: unknown value '") + s + "' (off or lan)"; ok = false; }
+    if (ok && (s = jstr(o, "mode")) && !usbModeFrom(s, c->usb.mode)) { err = String("usb.mode: unknown value '") + s + "' (off, lan or wan)"; ok = false; }
     if (ok) getBool(o, "offer_gateway", c->usb.offerGateway);
+    if (ok) getBool(o, "wan_admin", c->usb.wanAdmin);
     ok = ok && lanFromJson(cJSON_GetObjectItem(o, "lan"), c->usb.lan, err);
   }
   if (ok && (o = cJSON_GetObjectItem(root, "lora"))) {
@@ -1438,8 +1485,11 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     if (legacyGiven) ulFromWan(c->ul.ifs[wanIdx(p)], c->wan);
     // a single-WAN config moved to another interface: its one address block moves along (not
     // when the old WAN stays on as a second uplink: it keeps that block, and two uplinks with
-    // the same static address would be refused)
-    else if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1)
+    // the same static address would be refused). Never onto the USB uplink: its network is the
+    // USB host's own (a phone's link subnet), never the one an Ethernet / Wi-Fi / HaLow WAN was
+    // on, so an old static block would only keep it off the air. A tool that makes USB the
+    // uplink (SegAP) sends wan.ifs.usb along; without it USB keeps its own block.
+    else if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1 && p != WAN_USB)
       ulFromWan(c->ul.ifs[wanIdx(p)], base.wan);
   } else if (ok && p != WAN_NONE && legacyGiven && posted) {
     // Both given: a whole document (GET /api/config, a backup, the `config` output) carries the
@@ -1459,7 +1509,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     const UlAddr &uw = base.ul.ifs[wanIdx(p)];
     if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1 && ulSame(l, lw) &&
         ulSame(u, uw)) {
-      u = lw;   // the one WAN moved, neither copy changed
+      if (p != WAN_USB) u = lw;   // the one WAN moved, neither copy changed (USB keeps its own, as above)
     } else if (!ulSame(l, lw) && ulSame(u, uw)) {
       u = l;   // only the copy changed
     } else if (!ulSame(l, lw)) {   // both changed
@@ -1476,8 +1526,11 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
       }
     }
   }
-  if (ok && p == WAN_NONE && legacyGiven && !ifsGiven[0] && !ifsGiven[1] && !ifsGiven[2])
-    for (UlAddr &a : c->ul.ifs) ulFromWan(a, c->wan);   // no uplink yet: keep the block for later
+  bool anyIfs = false;
+  for (bool g : ifsGiven) anyIfs |= g;
+  if (ok && p == WAN_NONE && legacyGiven && !anyIfs)   // no uplink yet: keep the block for later
+    for (int k = 0; k < WAN_IF_COUNT; k++)
+      if (k != wanIdx(WAN_USB)) ulFromWan(c->ul.ifs[k], c->wan);   // not for USB, as the move-along above
   if (ok && p != WAN_NONE) ulToWan(c->wan, c->ul.ifs[wanIdx(p)]);
   // A whole document from firmware without F3 (a 1.2 backup posted to /api/config, or a 1.2 NVS blob):
   // every F3 key it lacks takes its default, as a factory unit would have
@@ -1594,7 +1647,8 @@ static void addFix(String &fixed, const char *what) {
 // Boot-time repair of a saved config that no longer validates. Each step keeps
 // as much as possible and re-validates:
 //   0) targeted fixes, only where they apply: turn client-list sharing off if UDP 5356
-//      is port-forwarded; move a Wi-Fi AP channel of 12 or 13 to 11; keep one uplink
+//      is port-forwarded; move a Wi-Fi AP channel of 12 or 13 to 11; put a USB uplink this
+//      firmware cannot run back to the board's default USB mode; keep one uplink
 //      on one-uplink firmware; turn the DNS proxy on when there are several uplinks or
 //      BASEs; raise a WAN watchdog that is too short for a move between BASEs; give a numbered
 //      mesh gateway its address, pool and the DNS proxy and disable a UDP 5357 forward on it;
@@ -1627,6 +1681,15 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
         fixed += "Wi-Fi AP channel " + String((int)ch->valuedouble) + " changed to " + String(WIFI_MAX_CHANNEL);
         cJSON_ReplaceItemInObjectCaseSensitive(w, "ap_channel", cJSON_CreateNumber(WIFI_MAX_CHANNEL));
       }
+      // A USB uplink this firmware does not run (a Heltec build's config on a Morse build): USB
+      // goes back to this board's default mode, the XIAO's USB LAN (its management path), else off
+      cJSON *us = cJSON_GetObjectItem(root, "usb");
+      const char *um = cJSON_IsObject(us) ? jstr(us, "mode") : nullptr;
+      UsbMode umv;
+      if (um && usbModeFrom(um, umv) && !configUsbModeAllowed(umv)) {
+        jsonSet(us, "mode", cJSON_CreateString(usbModeName(def.usb.mode)));
+        addFix(fixed, (String("USB set to ") + usbModeName(def.usb.mode) + " (the USB uplink needs the Heltec HaLow backend)").c_str());
+      }
       // Uplink rules, judged on the parsed modes (a missing key means the default one)
       RouterConfig *t = new RouterConfig(def);
       String e0;
@@ -1634,13 +1697,15 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
         WanIf ul[WAN_IF_COUNT];
         int wans = configUplinks(*t, ul);
         // More uplinks than this firmware runs, e.g. a multi-uplink config after a switch to
-        // the Morse backend. Only one-uplink (Morse) firmware gets here, as there are three
+        // the Morse backend. Only one-uplink (Morse) firmware gets here, as there are four
         // interfaces: keep HaLow, the reason to run that backend, else the first in wan.order.
+        // Wi-Fi stays an AP, USB goes to this board's default (the XIAO's USB LAN), the rest off.
         if (wans > configMaxUplinks()) {
           WanIf keep = configIsUplink(*t, WAN_HALOW) ? WAN_HALOW : ul[0];
           for (int u = 0; u < wans; u++) {
             if (ul[u] != keep)   // the interface names are the section names
-              jsonSet(jsonSection(root, wanIfName(ul[u])), "mode", cJSON_CreateString(ul[u] == WAN_WIFI ? "ap" : "off"));
+              jsonSet(jsonSection(root, wanIfName(ul[u])), "mode",
+                      cJSON_CreateString(ul[u] == WAN_WIFI ? "ap" : ul[u] == WAN_USB ? usbModeName(def.usb.mode) : "off"));
           }
           wans = 1;
           if (fixed.length()) fixed += ", ";

@@ -9,6 +9,7 @@
 #include <esp_netif.h>
 #include <esp_netif_net_stack.h>
 #include <esp_wifi.h>
+#include <esp_mac.h>
 #include <lwip/tcpip.h>
 #include <lwip/netif.h>
 #include <lwip/udp.h>
@@ -124,6 +125,13 @@ static volatile uint8_t s_staBlock = 0;
 static volatile uint8_t s_ethPark = 0;
 static volatile bool s_ethParkedApplied = false;
 static volatile uint32_t s_ethReparks = 0;
+// The same for the USB uplink (a link test fault): parked by the loop task, applied by the
+// routing pass (tcpip), which also re-asserts it: usbnetLoop raises the lwIP link again whenever
+// the host (re)selects the NCM data interface.
+static volatile bool s_usbPark = false;
+static volatile bool s_usbParkedApplied = false;
+// WAN watchdog: when its clock started (WAN down and the watchdog not paused), 0 = WAN up
+static uint32_t s_wdSince = 0;
 
 // Raw lwIP DHCP servers for the ETH and USB LANs (the Wi-Fi AP uses esp_netif's,
 // HaLow has its own). Only touched from the tcpip thread.
@@ -220,15 +228,20 @@ struct netif *netUplinkNetif(WanIf w) {
     case WAN_ETH: return s_ethStarted ? implOf(ETH.netif()) : nullptr;
     case WAN_WIFI: return s_wifiStarted ? implOf(WiFi.STA.netif()) : nullptr;
     case WAN_HALOW: return s_halowStarted ? HLR_HALOW.netif() : nullptr;
+    case WAN_USB: return cfg.usb.mode == USB_WAN ? usbnetNetif() : nullptr;
     default: return nullptr;
   }
 }
 
+// USB: by the configuration, as uplinksDecide() runs before usbnetBegin() (USB takes the port
+// over last). An unplugged host is a down uplink, not an absent one; a boot with USB networking
+// paused (maintenance, safe mode) or one where it failed to start has no USB netif: absent.
 bool netUplinkPresent(WanIf w) {
   switch (w) {
     case WAN_ETH: return s_ethStarted;
     case WAN_WIFI: return s_wifiStarted;
     case WAN_HALOW: return s_halowStarted;
+    case WAN_USB: return cfg.usb.mode == USB_WAN && !usbnetPaused() && !usbnetError();
     default: return false;
   }
 }
@@ -243,7 +256,7 @@ static uint32_t netifIp(struct netif *n) {
   return ip4_addr_get_u32(netif_ip4_addr(n));
 }
 
-bool netParkedByUs(WanIf w) { return w == WAN_ETH && s_ethParkedApplied; }
+bool netParkedByUs(WanIf w) { return (w == WAN_ETH && s_ethParkedApplied) || (w == WAN_USB && s_usbParkedApplied); }
 
 // Linked only while the uplink is really connected. A static address stays on the
 // netif when the link drops, so the address alone is not enough. An Ethernet uplink we
@@ -256,6 +269,7 @@ bool netUplinkLinked(WanIf w) {
     case WAN_HALOW: return HLR_HALOW.status() == WL_CONNECTED;
     case WAN_WIFI: return WiFi.STA.connected();
     case WAN_ETH: return ETH.linkUp() && s_ethWanRx;   // W5100: linkUp() is not cable state
+    case WAN_USB: return usbnetLinkUp();                // the host is attached and selected the NCM data interface
     default: return false;
   }
 }
@@ -280,9 +294,14 @@ IPAddress netUpstreamDnsFor(int u, uint8_t idx) {
     uint32_t g = meshgwDns(idx);
     if (g) return IPAddress(g);
   }
+  // The USB uplink's DHCP servers are always recorded by the dns_setserver wrap (uplinksInit):
+  // no GOT_IP event learns them for learnWanDns, and the routing pass would otherwise replace
+  // the lease's servers with the public fallback, also with USB as the only uplink in use.
+  uint32_t d;
   if (uplinksMulti()) {
-    uint32_t d;
     if (ulDnsGet(u, idx, &d)) return IPAddress(d);
+  } else if (u == wanIdx(WAN_USB) && ulDnsGet(u, idx, &d)) {
+    return IPAddress(d);
   } else if ((uint32_t)s_wanDns[idx]) {
     return s_wanDns[idx];
   }
@@ -343,9 +362,22 @@ const char *netLanLabel(int lan) {
 bool netIsWanAddress(IPAddress addr) {
   uint32_t a = (uint32_t)addr;
   if (!a) return false;
-  for (WanIf w : {WAN_ETH, WAN_WIFI, WAN_HALOW})
+  for (WanIf w : {WAN_ETH, WAN_WIFI, WAN_HALOW, WAN_USB})
     if (configIsUplink(cfg, w) && netifIp(netUplinkNetif(w)) == a) return true;
   return false;
+}
+
+// "wan" mode with usb.wan_admin: a connection from the USB host itself to our USB uplink address.
+// Both are checked: lwIP accepts packets for any of our addresses on any interface, so the
+// local address alone would let any host that can route to it in, and the peer alone could be
+// spoofed from another interface. The peer must be the uplink's gateway (the phone, our router),
+// not any host in its subnet: traffic the phone forwards from its other networks keeps its own
+// source address and stays refused (unless sys.remote_admin is on).
+bool netUsbWanAdminPeer(IPAddress local, IPAddress peer) {
+  if (cfg.usb.mode != USB_WAN || !cfg.usb.wanAdmin) return false;
+  uint32_t ip, mask, gw;
+  if (!usbnetUplinkAddr(ip, mask, gw) || !ip || !gw) return false;
+  return (uint32_t)local == ip && (uint32_t)peer == gw;
 }
 
 int netLanOfNetif(const struct netif *n) {
@@ -505,6 +537,19 @@ static void applyRoutingCb(void *) {
       if (n) netif_set_link_up(n);
       s_ethParkedApplied = false;
     }
+    // the USB uplink the same way; let go, its link comes back only while the host is attached
+    struct netif *u = netUplinkNetif(WAN_USB);
+    if (s_usbPark && netifIp(u) && netif_is_link_up(u)) {
+      netif_set_link_down(u);
+      s_usbParkedApplied = true;
+    } else if (!s_usbPark && s_usbParkedApplied) {
+      if (u && usbnetLinkUp()) netif_set_link_up(u);
+      s_usbParkedApplied = false;
+    }
+  } else if (s_usbParkedApplied) {   // multi mode ended (cannot at runtime): never leave it held
+    struct netif *u = netUplinkNetif(WAN_USB);
+    if (u && usbnetLinkUp()) netif_set_link_up(u);
+    s_usbParkedApplied = false;
   }
 }
 
@@ -528,6 +573,12 @@ void netEthPark(uint8_t reason, bool on) {
   uint8_t m = on ? (s_ethPark | reason) : (s_ethPark & ~reason);
   if (m == s_ethPark) return;
   s_ethPark = m;
+  scheduleRouting();
+}
+
+void netUsbPark(bool on) {
+  if (on == s_usbPark) return;
+  s_usbPark = on;
   scheduleRouting();
 }
 
@@ -1656,7 +1707,7 @@ void netBegin() {
   {
     WanIf ul[WAN_IF_COUNT];
     int n = configUplinks(cfg, ul);
-    char order[20] = "";   // "eth>halow>wifi" at most
+    char order[32] = "";   // "eth>halow>wifi>usb" at most
     for (int i = 0; i < n; i++) {
       if (i) strlcat(order, ">", sizeof(order));
       strlcat(order, wanIfName(ul[i]), sizeof(order));
@@ -1682,7 +1733,7 @@ void netBegin() {
   HEAPWATCH("after wifiBegin");
   ethBegin();
   HEAPWATCH("after ethBegin");
-  uplinksDecide();   // all three interfaces started (or failed to): the active uplink
+  uplinksDecide();   // the interfaces started (or failed to; USB by its configuration): the active uplink
   if (!uplinksMulti()) logf("net: WAN=%s", wanIfName(activeWan()));
   usbnetBegin();
   HEAPWATCH("after usbnetBegin");
@@ -1703,10 +1754,29 @@ void netBegin() {
   scheduleRouting();
 }
 
-// usbnetLoop(): the USB host attached (NCM data interface selected) or left
+// usbnetLoop(): the USB host attached (NCM data interface selected) or left. "lan": our DHCP
+// server for it. "wan": an uplink linked or gone (no DHCP server: the host is the router).
 void netUsbLinkChanged(bool up) {
-  if (up) tcpip_callback(lanDhcpStartCb, (void *)(uintptr_t)LAN_USB);
+  if (cfg.usb.mode == USB_WAN) uplinksKick();
+  else if (up) tcpip_callback(lanDhcpStartCb, (void *)(uintptr_t)LAN_USB);
   scheduleRouting();
+}
+
+// The WAN watchdog reboots after sys.wan_watchdog_min without the WAN. That cannot bring back a
+// USB host that was unplugged or is switched off, and it would restart the unit again and again
+// meanwhile. Paused while every present uplink is USB (the RC32's factory Ethernet WAN without
+// the hat is configured but absent, so the configuration is the wrong test), and with several
+// in use while USB is the active one and no other present uplink is linked.
+static bool wanWatchdogUsbOnly() {
+  if (!uplinksPresent(WAN_USB)) return false;
+  bool otherPresent = false, otherLinked = false;
+  for (int k = 0; k < WAN_IF_COUNT; k++) {
+    WanIf w = (WanIf)(k + 1);   // inverse of wanIdx()
+    if (w == WAN_USB || !uplinksPresent(w)) continue;
+    otherPresent = true;
+    otherLinked |= netUplinkLinked(w);
+  }
+  return !otherPresent || (uplinksMulti() && activeWan() == WAN_USB && !otherLinked);
 }
 
 void netLoop() {
@@ -1827,14 +1897,23 @@ void netLoop() {
   static uint8_t n = 0;
   if (++n >= 2) { n = 0; scheduleRouting(); }
 
-  // WAN watchdog
+  // WAN watchdog. Its own clock restarts while it is paused for the USB uplink, so a pause that
+  // ends (another uplink linked) gives the full wan_watchdog_min again.
   if (configWanIf(cfg) != WAN_NONE) {
     if (netWanUp()) {
       if (s_wanLostSince) logf("wan: up (%s)", netWanIp().toString().c_str());
       s_wanLostSince = 0;
+      s_wdSince = 0;
     } else {
       if (!s_wanLostSince) s_wanLostSince = now ? now : 1;
-      if (cfg.sys.wanWatchdogMin && now - s_wanLostSince > (uint32_t)cfg.sys.wanWatchdogMin * 60000UL) {
+      bool paused = cfg.sys.wanWatchdogMin && wanWatchdogUsbOnly();
+      static bool pausedLogged = false;
+      if (paused && !pausedLogged) {
+        pausedLogged = true;
+        logf("wan: watchdog paused: the only uplink is USB");
+      }
+      if (paused || !s_wdSince) s_wdSince = now ? now : 1;
+      if (cfg.sys.wanWatchdogMin && now - s_wdSince > (uint32_t)cfg.sys.wanWatchdogMin * 60000UL) {
         logf(uplinksMulti() ? "wan: no uplink up for %u min, rebooting (watchdog)" : "wan: down for %u min, rebooting (watchdog)",
              cfg.sys.wanWatchdogMin);
         netRestart(RST_WAN_WD);
@@ -2000,6 +2079,13 @@ String netStatusJson() {
     else cJSON_AddNullToObject(lr, "uptime_s");
   }
   if (configWarning.length()) cJSON_AddStringToObject(sys, "config_warning", configWarning.c_str());
+  {
+    // the factory STA MAC: the unit's identity (the USB serial number is the same 12 hex digits)
+    uint8_t m[6] = {0};
+    esp_read_mac(m, ESP_MAC_WIFI_STA);
+    cJSON_AddStringToObject(sys, "mac", macStr(m).c_str());
+  }
+  cJSON_AddBoolToObject(sys, "default_pass", !strcmp(cfg.sys.adminPass, "admin"));   // apps ask for a new one
   cJSON_AddNumberToObject(sys, "temp_c", temperatureRead());
   time_t t = time(nullptr);
   cJSON_AddNumberToObject(sys, "time", t > 1700000000 ? (double)t : 0);
@@ -2026,6 +2112,9 @@ String netStatusJson() {
     cJSON_AddBoolToObject(caps, "lora", loraBoardHas());               // optional LoRa module (lora.cpp)
   cJSON_AddStringToObject(caps, "lora_chip", loraChip());            // LR2021 (RC32) / SX1262 (XIAO)
     cJSON_AddBoolToObject(caps, "gps", gpsBoardHas());                 // optional GPS receiver (gps.cpp)
+    cJSON *um = cJSON_AddArrayToObject(caps, "usb_modes");             // "wan" (USB uplink): Heltec backend only
+    for (int m = USB_OFF; m <= USB_WAN; m++)
+      if (configUsbModeAllowed((UsbMode)m)) cJSON_AddItemToArray(um, cJSON_CreateString(usbModeName((UsbMode)m)));
   }
 
   addUplinkStatus(root);
@@ -2236,13 +2325,23 @@ String netStatusJson() {
     cJSON_AddBoolToObject(u, "suspended", st.suspended);
     cJSON_AddBoolToObject(u, "link", st.linkUp);
     addIp(u, "lan_default", configUsbDefaultIp());   // this unit's own subnet (.1), whatever the mode
-    if (cfg.usb.mode == USB_LAN) {
+    if (cfg.usb.mode != USB_OFF) {
       if (!st.paused) {   // the MACs are picked when USB networking starts
         cJSON_AddStringToObject(u, "mac", macStr(st.mac).c_str());
         cJSON_AddStringToObject(u, "host_mac", macStr(st.hostMac).c_str());
       }
-      addIp(u, "ip", cfg.usb.lan.ip);
-      cJSON_AddBoolToObject(u, "offer_gateway", cfg.usb.offerGateway);
+      if (cfg.usb.mode == USB_LAN) {
+        addIp(u, "ip", cfg.usb.lan.ip);
+        cJSON_AddBoolToObject(u, "offer_gateway", cfg.usb.offerGateway);
+      } else {   // the uplink: its live address ("0.0.0.0" without one; also in uplinks[])
+        uint32_t ip, mask, gw;
+        usbnetUplinkAddr(ip, mask, gw);
+        addIp(u, "ip", IPAddress(ip));
+        addIp(u, "mask", IPAddress(mask));
+        addIp(u, "gw", IPAddress(gw));
+        cJSON_AddBoolToObject(u, "dhcp", cfg.ul.ifs[wanIdx(WAN_USB)].dhcp);
+        cJSON_AddBoolToObject(u, "wan_admin", cfg.usb.wanAdmin);
+      }
       if (st.error) cJSON_AddStringToObject(u, "error", st.error);
       if (st.paused) cJSON_AddStringToObject(u, "paused", st.paused);
     }

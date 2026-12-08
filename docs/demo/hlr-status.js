@@ -23,8 +23,8 @@
  *                                    rt.lora = what demo.js's pings, commands and adverts added since boot
  *                                    status.gps (gps.cpp): the demo world's receiver at a made-up spot
  *
- *   board: "rc32" (Heltec HaLow backend, every feature, up to 3 uplinks) or "xiao" (Morse backend:
- *          HaLow off/sta, regions US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet, one uplink)
+ *   board: "rc32" (Heltec HaLow backend, every feature, up to 4 uplinks) or "xiao" (Morse backend:
+ *          HaLow off/sta, regions US/CA/AU, no 2.4 GHz Wi-Fi, no Ethernet, one uplink, no USB uplink)
  *   rt:    { uptimeS, nowS, resetReason, configWarning, tick, usbPaused,
  *            pin, hold, holdUntilS, switches, lastSwitch, lastRestart,
  *            basePin, baseManual, baseMoveAt, baseBl, baseMoves, lastBaseMove,
@@ -55,6 +55,9 @@
  *   - sample XIAO "halow-xiao-3f10": a second HaLow station of a unit's HaLow AP (max_stas 2 or
  *     more), sharing "field-laptop" on its USB network
  *   - LAN devices: phone and laptop on Wi-Fi, a printer on an Ethernet LAN, "usb-pc" on USB.
+ *   - with usb.mode "wan" the USB host is a phone running SegAP that routes for the unit: 10.48.1.1,
+ *     which writes the static uplink address 10.48.1.2/24 into the unit (and leases that address to
+ *     a unit whose USB uplink is a DHCP client)
  *     A unit with a HaLow uplink plays the remote role: tablet on Wi-Fi, camera and nas on
  *     Ethernet.
  * Links come up only when the configuration would really work (matching SSID / password /
@@ -75,12 +78,12 @@
 
   // ------------------------------------------------------------------ uplinks (config.h, uplinks.cpp)
 
-  var UL_ORDER = ['eth', 'halow', 'wifi'];   // the default wan.order
+  var UL_ORDER = ['eth', 'halow', 'wifi', 'usb'];   // the default wan.order
   var UL_KEYS = ['dhcp', 'ip', 'mask', 'gw', 'dns1', 'dns2'];   // one uplink's addressing
-  var UL_LABEL = { eth: 'Ethernet', wifi: 'Wi-Fi client', halow: 'HaLow client' };   // wanIfLabel
+  var UL_LABEL = { eth: 'Ethernet', wifi: 'Wi-Fi client', halow: 'HaLow client', usb: 'USB host (phone)' };   // wanIfLabel
   var LAN_LABEL = { eth: 'Ethernet LAN', wifi: 'Wi-Fi AP LAN', halow: 'HaLow LAN', usb: 'USB LAN' };   // netLanLabel
   var TIER = { healthy: 3, checking: 2, failed: 1 };   // tierOf(): the other states are not usable
-  var UL_RTT = { eth: [2, 24], wifi: [6, 36], halow: [17, 63] };   // probe round trips (ms): gateway, internet
+  var UL_RTT = { eth: [2, 24], wifi: [6, 36], halow: [17, 63], usb: [2, 41] };   // probe round trips (ms): gateway, internet
   var LINK_S = 3;            // start -> an uplink's link is up with its address (several uplinks)
   var ANTIFLAP_S = 10;       // automatic switches at least this far apart
   var BOOT_FAILBACK_S = 90;  // failback without the wan.failback_s hold this long after the start
@@ -88,6 +91,7 @@
   function isUplink(c, k) {   // configIsUplink(): the interface is in a client role
     if (k === 'eth') return c.eth.mode === 'wan';
     if (k === 'wifi') return c.wifi.mode === 'sta' || c.wifi.mode === 'apsta';
+    if (k === 'usb') return c.usb.mode === 'wan';
     return k === 'halow' && (c.halow.mode === 'sta' || c.halow.mode === 'mesh_point');
   }
 
@@ -119,10 +123,20 @@
   var HAT_PINS = { cs: 42, sck: 41, mosi: 40, miso: 38 };
   var USB_HOST_MAC = '02:00:5E:10:20:30';   // sample host-side MAC of the USB network adapter
   var USB_VIDPID = '303A:4071';
+  // usb.mode "wan": the host-side MAC is the unit's BT MAC (factory STA MAC + 2) made locally
+  // administered (byte 0 |= 0x02), so the phone names the interface usbN on every kernel
+  function usbWanHostMac(B) {
+    var b = B.mac.sta.split(':').map(function (x) { return parseInt(x, 16); });
+    b[5] = (b[5] + 2) & 255;
+    b[0] |= 2;
+    return b.map(function (x) { return ('0' + x.toString(16).toUpperCase()).slice(-2); }).join(':');
+  }
 
   // ------------------------------------------------------------------ the simulated world
 
   var HOME = { gw: '192.168.1.1', mask: '255.255.255.0', ip: '192.168.1.57', dns: '192.168.1.1' };
+  // the phone on the USB port in "wan" mode (SegAP: the phone is the router of the USB link)
+  var USB_PHONE = { gw: '10.48.1.1', mask: '255.255.255.0', ip: '10.48.1.2', dns: '10.48.1.1' };
 
   var WIFI_NETS = [
     { ssid: 'HomeWiFi', bssid: 'CE:F5:74:95:F2:BB', rssi: -52, channel: 6, open: false,
@@ -331,7 +345,7 @@
   function wanDefaults() {
     var w = addrDefaults();
     w.order = UL_ORDER.slice();
-    w.ifs = { eth: addrDefaults(), wifi: addrDefaults(), halow: addrDefaults() };
+    w.ifs = { eth: addrDefaults(), wifi: addrDefaults(), halow: addrDefaults(), usb: addrDefaults() };
     w.inet_probe = 'auto'; w.probe = ['1.1.1.1', '8.8.8.8']; w.probe_s = 5; w.fail_n = 3; w.ok_n = 3;
     w.failback_s = 60; w.wifi_standby = 'hot';
     return w;
@@ -350,7 +364,7 @@
               ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0 },
       halow: { mode: 'ap', region: 'US', ssid: 'HaLowRouter', pass: 'halowrouter', channel: 28, bw: 8, max_stas: 8,
                tx_power_dbm: 0, beacon_tu: 0, dtim: 0, lan: lanDefaults(150), mesh_peers: ['', '', '', ''] },
-      usb: { mode: 'off', offer_gateway: true, lan: lanDefaults(HLR.usbDefaultThird(B.mac.sta)) },   // this unit's own subnet
+      usb: { mode: 'off', offer_gateway: true, wan_admin: true, lan: lanDefaults(HLR.usbDefaultThird(B.mac.sta)) },   // this unit's own subnet
       port_forwards: []
     };
     if (B.morse) {
@@ -368,6 +382,10 @@
     if (!(cfg && isObj(cfg.wan) && isObj(cfg.wan.ifs))) {
       UL_ORDER.forEach(function (k) { UL_KEYS.forEach(function (f) { c.wan.ifs[k][f] = c.wan[f]; }); });
     }
+    // merge() replaces arrays: a wan.order without "usb" (left out while the USB uplink is unused, or
+    // from before it) gets it appended, as the firmware's parse does
+    if (!Array.isArray(c.wan.order)) c.wan.order = UL_ORDER.slice();
+    UL_ORDER.forEach(function (k) { if (!has(c.wan.order, k)) c.wan.order.push(k); });
     c.halow.region = String(c.halow.region || '').toUpperCase();
     ['eth', 'wifi', 'halow', 'usb'].forEach(function (k) { c[k].mode = lc(c[k].mode); });
     if (!Array.isArray(c.port_forwards)) c.port_forwards = [];
@@ -420,7 +438,7 @@
     var M = model0(cfgIn, boardIn, rt);
     var min = Math.floor(Number(M.c.sys.wan_watchdog_min) || 0);
     M.wdRebooted = false;
-    if (min > 0 && M.active !== 'none' && !M.wan.up) {
+    if (min > 0 && M.active !== 'none' && !M.wan.up && !M.wdUsbPaused) {
       var period = WD_BOOT_S + min * 60 + 1;   // "> min * 60000 ms" down, then restart
       if (M.up >= period) {
         var rt2 = {};
@@ -531,7 +549,9 @@
     // rt.usbPaused ("maintenance" after POST /api/usb/flashmode, or "safe_mode"): usbnetBegin()
     // returns early for this boot, so the adapter never starts and no host can attach
     var paused = rt.usbPaused === 'maintenance' || rt.usbPaused === 'safe_mode' ? rt.usbPaused : null;
-    M.usb = { on: c.usb.mode === 'lan' };
+    // on: USB networking runs (lan: the unit is the USB host's router; wan: the USB host, a phone, is the
+    // unit's uplink); lan / wan: the mode
+    M.usb = { on: c.usb.mode === 'lan' || c.usb.mode === 'wan', lan: c.usb.mode === 'lan', wan: c.usb.mode === 'wan' };
     M.usb.paused = M.usb.on ? paused : null;
     M.usb.started = M.usb.on && !M.usb.paused;
     M.usb.link = M.usb.started && up >= LOCAL.usb.join;
@@ -545,7 +565,7 @@
     addLan('eth', c.eth.lan, c.eth.mode === 'lan', e.present);
     addLan('wifi', c.wifi.lan, c.wifi.mode === 'ap' || c.wifi.mode === 'apsta', w.ap);
     addLan('halow', c.halow.lan, c.halow.mode === 'ap' || c.halow.mode === 'mesh_gw', h.lan && h.started);
-    addLan('usb', c.usb.lan, M.usb.on, M.usb.link);
+    addLan('usb', c.usb.lan, M.usb.lan, M.usb.link);   // not in "wan" mode: then USB is an uplink
     M.lan = {};
     M.lans.forEach(function (x) { M.lan[x.iface] = x; });
     // netLanOverlap(): the LAN a subnet overlaps (compared with the shorter of the two masks)
@@ -561,8 +581,11 @@
 
     // ---- uplinks: every interface in a client role (uplinksDecide, the engine in uplinks.cpp)
     // The network each one joins: the home router on the Ethernet port, a 2.4 GHz or a HaLow network.
-    var reach = { eth: e.present ? HOME : null, wifi: w.connected ? w.net : null, halow: h.connected ? h.net : null };
-    var started = { eth: e.present, wifi: w.started, halow: h.started };
+    // USB: present = configured and not paused (netUplinkPresent), so a phone not plugged in yet is
+    // "down", not "absent"; the phone answers once the host has attached (LOCAL.usb.join)
+    var reach = { eth: e.present ? HOME : null, wifi: w.connected ? w.net : null, halow: h.connected ? h.net : null,
+                  usb: M.usb.wan && M.usb.started ? USB_PHONE : null };
+    var started = { eth: e.present, wifi: w.started, halow: h.started, usb: M.usb.wan && M.usb.started };
     var L = {};
     M.order.forEach(function (k, i) {
       L[k] = { k: k, prio: i + 1, a: c.wan.ifs[k], present: !!started[k], net: reach[k],
@@ -588,6 +611,7 @@
       var x = L[k], a = x.a, n = x.net;
       x.parkedUntil = k === 'wifi' && M.coldEff ? (others ? Infinity : COLD_BOOT_S) : 0;
       x.linkAt = n && x.present && x.parkedUntil !== Infinity ? x.parkedUntil + (M.multi ? LINK_S : 0) : null;
+      if (k === 'usb' && x.linkAt != null) x.linkAt = Math.max(x.linkAt, LOCAL.usb.join);   // the host attaches first
       x.addr = a.dhcp ? (n ? [n.ip, n.mask, n.gw] : [ZERO, ZERO, ZERO]) : [norm(a.ip), norm(a.mask), norm(a.gw)];
       var linked = x.linkAt != null && up >= x.linkAt;
       // A lease inside a LAN's subnet is refused; the Wi-Fi client is parked for it, which
@@ -651,6 +675,11 @@
     wan.dns = dnsFor(M, M.active);
     wan.downS = M.active !== 'none' && !wan.up ? Math.max(0, up - WD_BOOT_S) : 0;
     M.wan = wan;
+    // The WAN watchdog does not restart a unit whose only uplink is USB (no phone plugged in is not a
+    // fault a restart fixes; the RC32's factory Ethernet WAN without the hat is absent, not present),
+    // nor, with several, one running on USB with no other present uplink linked
+    M.wdUsbPaused = (M.present.length > 0 && M.present.every(function (k) { return k === 'usb'; })) ||
+      (M.multi && M.active === 'usb' && !M.present.some(function (k) { return k !== 'usb' && L[k].link; }));
     // the upstream side: a HaLowRouter base (shares its network list) reachable as our gateway
     M.upBase = null;
     if (M.active === 'halow' && wan.up && h.net && h.net.base &&
@@ -684,7 +713,7 @@
     place('wifi', wl);
     if (h.dd60) place('halow', [{ mac: REMOTE.mac, host: REMOTE.name, rssi: REMOTE.rssi, dhcp: true, join: LOCAL.dd60Join }]
       .concat(h.xiao ? [{ mac: XIAO.mac, host: XIAO.name, rssi: XIAO.rssi, dhcp: true, join: XIAO.join }] : []));
-    if (M.usb.started) place('usb', [LOCAL.usb]);
+    if (M.usb.started && M.usb.lan) place('usb', [LOCAL.usb]);
     devs.forEach(function (d, i) {
       d.seed = i + 1;
       if (d.iface === 'wifi') { d.state = 1; d.rssi = d.rssi + wob(d.seed, t, 2); }
@@ -892,8 +921,9 @@
 
   function caps(B) {
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
-             eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 3, halow_bases: 4, halow_scan_async: true,
-             mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name), gps: true };
+             eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 4, halow_bases: 4, halow_scan_async: true,
+             mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name), gps: true,
+             usb_modes: B.morse ? ['off', 'lan'] : ['off', 'lan', 'wan'] };   // configUsbModeAllowed
   }
 
   // ------------------------------------------------------------------ GPS (gps.cpp fill)
@@ -1103,6 +1133,8 @@
     sys.board = B.name;
     sys.halow_backend = B.backend;
     sys.image_tag = 'HLRBOARD=' + B.name + ';HLRHALOW=' + B.backend + ';';
+    sys.mac = B.mac.sta;   // the factory STA MAC, also the USB serial number (12 hex digits)
+    sys.default_pass = c.sys.admin_pass === 'admin';   // still the factory admin password
     sys.caps = caps(B);
 
     var out = { sys: sys, mem: memObj(M, heap) };
@@ -1295,15 +1327,22 @@
     out.halow = ho;
 
     // USB network adapter (usbnetGetStatus)
-    var uo = { mode: M.usb.on ? 'lan' : 'off', started: M.usb.started, mounted: M.usb.started, suspended: false, link: M.usb.link,
-               lan_default: '192.168.' + HLR.usbDefaultThird(B.mac.sta) + '.1' };   // this unit's own subnet, whatever the mode
+    var uo = { mode: M.usb.lan ? 'lan' : M.usb.wan ? 'wan' : 'off', started: M.usb.started, mounted: M.usb.started, suspended: false,
+               link: M.usb.link, lan_default: '192.168.' + HLR.usbDefaultThird(B.mac.sta) + '.1' };   // this unit's own subnet, whatever the mode
     if (M.usb.on) {
       if (!M.usb.paused) {   // the MACs are picked when USB networking starts
         uo.mac = B.mac.usb;
-        uo.host_mac = USB_HOST_MAC;
+        uo.host_mac = M.usb.wan ? usbWanHostMac(B) : USB_HOST_MAC;
       }
-      uo.ip = norm(c.usb.lan.ip);
-      uo.offer_gateway = c.usb.offer_gateway !== false;
+      if (M.usb.lan) {
+        uo.ip = norm(c.usb.lan.ip);
+        uo.offer_gateway = c.usb.offer_gateway !== false;
+      } else {   // the uplink's address as the netif has it (none while paused: no netif)
+        var ux = M.ul.usb;
+        uo.ip = ux.ip; uo.mask = ux.mask; uo.gw = ux.gw;
+        uo.dhcp = !!c.wan.ifs.usb.dhcp;
+        uo.wan_admin = c.usb.wan_admin !== false;
+      }
       if (M.usb.paused) uo.paused = M.usb.paused;
     }
     var us = M.usb.link ? Math.max(0, M.up - LOCAL.usb.join) : 0;
@@ -1536,8 +1575,8 @@
     // Who answers, and how fast (ms)
     var lat = null, ipn = ipToInt(ip);
     var own = [wan.up || nz(wan.ip) ? wan.ip : null].concat(M.lans.filter(function (x) { return x.up; }).map(function (x) { return norm(x.l.ip); }));
-    var wanLat = { eth: [1, 3], wifi: [3, 9], halow: [11, 24], none: [1, 3] }[wan.iface];
-    var netLat = { eth: [18, 31], wifi: [24, 48], halow: [42, 85], none: [18, 31] }[wan.iface];
+    var wanLat = { eth: [1, 3], wifi: [3, 9], halow: [11, 24], usb: [1, 3], none: [1, 3] }[wan.iface];
+    var netLat = { eth: [18, 31], wifi: [24, 48], halow: [42, 85], usb: [30, 62], none: [18, 31] }[wan.iface];
     if (ipn !== 0 && own.indexOf(ip) >= 0) lat = [0, 1];
     if (!lat) {
       M.devs.forEach(function (d) {
@@ -1595,7 +1634,7 @@
 
     // netBegin()
     log('net: uplinks=' + (M.order.length ? M.order.join('>') : 'none') + ' eth=' + c.eth.mode + ' wifi=' + c.wifi.mode +
-        ' halow=' + c.halow.mode + ' usb=' + (M.usb.on ? 'lan' : 'off'));
+        ' halow=' + c.halow.mode + ' usb=' + (M.usb.lan ? 'lan' : M.usb.wan ? 'wan' : 'off'));
     function dhcpWord(k) { return c.wan.ifs[k].dhcp ? 'DHCP' : 'static'; }   // the uplink's own addressing
     // wifiBegin parks a cold standby behind another uplink by the configuration (uplinksWifiWantedAtBoot)
     var coldAtBoot = w.sta && c.wan.wifi_standby === 'cold' && M.order.length >= 2 && M.order[0] !== 'wifi';
@@ -1674,6 +1713,12 @@
     } else if (M.usb.paused) {
       log('usb: the last 3 reset(s) were crashes');
       log('usb: safe mode: 3 crashes in a row, USB networking paused until the next reset; console on USB-Serial/JTAG');
+    } else if (M.usb.wan) {
+      var ua = c.wan.ifs.usb;
+      log('usb: uplink' + (ua.dhcp ? ', DHCP client' : ' ' + norm(ua.ip) + '/' + norm(ua.mask) + ' gw ' + norm(ua.gw)) +
+          ', router MAC ' + B.mac.usb + ', host MAC ' + usbWanHostMac(B));
+      log('usb: switching the USB port to OTG; console continues on the new USB serial port');
+      log('usb: OTG device started (' + USB_VIDPID + '), console moved to the new USB serial port');
     } else if (M.usb.on) {
       log('usb: note: host MAC ' + USB_HOST_MAC + ' is locally administered');
       log('usb: LAN ' + norm(c.usb.lan.ip) + '/' + norm(c.usb.lan.mask) + ', router MAC ' + B.mac.usb + ', host MAC ' + USB_HOST_MAC);
@@ -1705,7 +1750,11 @@
       log('halow: MESH_START');
       if (h.dd60) log('halow: MESH_PEER_CONNECTED');
     }
-    if (M.usb.link) {
+    if (M.usb.link && M.usb.wan) {
+      log('usb: host connected, link up');
+      var uu = M.ul.usb;
+      if (nz(uu.ip)) log('usb: uplink got ' + uu.ip + ' gw ' + uu.gw);
+    } else if (M.usb.link) {
       log('usb: host connected, link up');
       var ul = c.usb.lan;
       if (ul.dhcp) log('usb: DHCP server ' + norm(ul.dhcp_start) + ' - ' + norm(ul.dhcp_end) + (c.usb.offer_gateway === false ? ' (no gateway offered)' : ''));
@@ -1749,6 +1798,7 @@
       });
       if (M.bootSwitch) log('wan: switched ' + M.bootSwitch.from + ' -> ' + M.bootSwitch.to + ' (' + M.bootSwitch.reason + ')');
     }
+    if (M.wdUsbPaused && Number(c.sys.wan_watchdog_min) > 0) log('wan: watchdog paused: the only uplink is USB');
     if (wan.up) {
       log('wan: up (' + wan.ip + ')');
       if (c.sys.ntp) log('ntp: syncing with ' + c.sys.ntp);
@@ -1797,7 +1847,7 @@
     rt = rt || {};
     var M = model(cfg, board, rt), name = String(iface == null ? '' : iface), k = lc(name);
     function no(status, error) { return { ok: false, status: status, error: error }; }
-    if (k !== 'auto' && !has(UL_ORDER, k)) return no(400, "unknown interface '" + name + "' (eth, halow, wifi or auto)");
+    if (k !== 'auto' && !has(UL_ORDER, k)) return no(400, "unknown interface '" + name + "' (eth, halow, wifi, usb or auto)");
     if (M.B.morse) return no(409, 'not available on this firmware (one uplink only)');
     if (!M.multi) return no(409, M.order.length >= 2 ? 'only one of the configured uplinks started' : 'only one uplink is configured');
     var x = k === 'auto' ? null : M.ul[k];
