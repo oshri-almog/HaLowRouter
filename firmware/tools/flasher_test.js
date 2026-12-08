@@ -124,10 +124,27 @@ const vm0 = { name: 'HaLowRouter', version: '1.3.0', new_install_prompt_erase: t
   builds: [{ chipFamily: 'ESP32-S3', parts: [{ path: '../bootloader.bin', offset: 0 }, { path: '../partitions.bin', offset: 32768 },
     { path: '../boot_app0.bin', offset: 57344 }, { path: 'firmware.bin', offset: 65536 }] }] };
 const m = F.buildManifest(vm0, 'https://example.org/flasher/xiao/manifest.json', 'blob:https://example.org/abc', 'settings');
-ok(m.new_install_prompt_erase === false, 'manifest: never a full-chip erase');
+ok(m.new_install_prompt_erase === true, 'manifest: without the guard ESP Web Tools asks (box unticked) instead of erasing');
+ok(vm0.new_install_prompt_erase === true, 'manifest: input not modified');
 ok(m.builds[0].parts[0].path === 'https://example.org/flasher/bootloader.bin', 'manifest: absolute shared part', m.builds[0].parts[0]);
 ok(m.builds[0].parts.map(p => p.offset).join() === '0,32768,36864,57344,65536', 'manifest: NVS part in offset order');
-ok(vm0.new_install_prompt_erase === true, 'manifest: input not modified');
+
+// --- the erase guard on a stand-in of ESP Web Tools' install dialog
+const guardDone = (async () => {
+  const seen = [];
+  class Dlg { _startInstall(erase) { seen.push(erase); } }
+  const ce = { whenDefined: () => Promise.resolve(), get: () => Dlg };
+  ok(await F.guardErase(ce) === true && F.eraseGuarded(), 'guard: in place');
+  new Dlg()._startInstall(true); new Dlg()._startInstall(false);
+  ok(seen.join() === 'false,false', 'guard: an install never erases', seen);
+  ok(await F.guardErase(ce) === true, 'guard: applying it twice is harmless');
+  new Dlg()._startInstall(true);
+  ok(seen.join() === 'false,false,false', 'guard: not stacked', seen);
+  const m2 = F.buildManifest(vm0, 'https://example.org/flasher/xiao/manifest.json', null, '');
+  ok(m2.new_install_prompt_erase === false, 'manifest: with the guard the erase question is skipped');
+  ok(await F.guardErase({ whenDefined: () => Promise.resolve(), get: () => class {} }) === false && !F.eraseGuarded(),
+     'guard: a dialog without _startInstall is reported');
+})();
 
 // --- a real board's NVS dump
 const dump = process.argv[2];
@@ -146,5 +163,60 @@ if (dump) {
   }
 }
 
-console.log((fails ? 'FAILED ' : 'ok ') + (n - fails) + '/' + n);
-process.exit(fails ? 1 : 0);
+// --- RC32 HaLow license: checked before the install writes, fetched from Heltec when blank
+// (made-up chip ID and license, in Heltec's result format)
+const licDone = guardDone.then(async () => {
+  const MAC = '66:55:44:33:22:11', ID = '112233445566';
+  const HTML = '<table class="result"><tr><td>Type</td><td>id</td><td>license</td></tr><tr><td>ESP32</td><td>' + ID +
+               '</td><td>0x01234567,0x89ABCDEF,0xDEADBEEF,0x0BADF00D</td><td>Chengdu</td></tr></table>';
+  const WANT = [0x67, 0x45, 0x23, 0x01, 0xEF, 0xCD, 0xAB, 0x89, 0xEF, 0xBE, 0xAD, 0xDE, 0x0D, 0xF0, 0xAD, 0x0B];
+  ok(F.chipIdFromMac(MAC.toUpperCase()) === ID, 'license: chip ID is the MAC reversed');
+  const lic = F.parseLicense(HTML, ID);
+  ok(lic && Array.from(lic).join() === WANT.join(), 'license: parsed little-endian', lic && Array.from(lic));
+  ok(F.parseLicense(HTML, '665544332211') === null && F.parseLicense('<p>no result</p>', ID) === null, 'license: other ID / no row gives none');
+  ok(F.licenseMissing(new Uint8Array(16).fill(0xFF)) && F.licenseMissing(new Uint8Array(16)) && !F.licenseMissing(lic), 'license: blank detection');
+  const img = F.keyImage(lic);
+  ok(img.length === 4096 && img[0] === 0x67 && img[15] === 0x0B && img[16] === 0xFF && img[4095] === 0xFF, 'license: key_data image');
+
+  function loader(keyData) {
+    const l = { chip: { CHIP_NAME: 'ESP32-S3', readMac: async () => MAC }, reads: 0, wrote: null,
+                readFlash: async (a, n) => { l.reads++; return a === F.KEY_OFFSET && n === 16 ? keyData : null; },
+                writeFlash: async function (o) { l.wrote = o.fileArray.map(f => f.address); return 'written'; } };
+    return l;
+  }
+  async function install(keyData, { enabled = true, page = HTML, status = 200, chip } = {}) {
+    const win = { fetch: null }, reports = [], posts = [];
+    const fetch = async (url, o) => { posts.push({ url, o }); if (status === 0) throw new Error('offline'); return { ok: status === 200, status, text: async () => page }; };
+    ok(F.hookLicense(win, { enabled: () => enabled, report: r => reports.push(r), fetch }) && F.licenseHooked(), 'license: hook set');
+    const l = loader(keyData);
+    if (chip) l.chip.CHIP_NAME = chip;
+    win.esploader = l;   // what ESP Web Tools' flash() does
+    ok(win.esploader === l, 'license: the hook keeps the loader');
+    const files = [{ address: 0x10000, data: new Uint8Array(4) }];
+    const res = await win.esploader.writeFlash({ fileArray: files });
+    return { l, reports, posts, files, res };
+  }
+  let r = await install(new Uint8Array(16).fill(0xFF));
+  ok(r.res === 'written' && r.l.wrote.join() === [0x10000, F.KEY_OFFSET].join(), 'license: blank board gets the license part', r.l.wrote);
+  ok(r.reports.length === 1 && r.reports[0].state === 'added' && r.reports[0].chipId === ID, 'license: reported added', r.reports);
+  ok(r.posts.length === 1 && r.posts[0].url === 'https://resource.heltec.cn/search' && r.posts[0].o.method === 'POST' &&
+     r.posts[0].o.body.indexOf('theId=' + ID) === 0, 'license: Heltec queried by chip ID', r.posts.map(p => p.o.body));
+  ok(Array.from(r.files[1].data.slice(0, 16)).join() === WANT.join(), 'license: the written bytes');
+  r = await install(lic);
+  ok(r.l.wrote.join() === '65536' && r.posts.length === 0 && r.reports[0].state === 'present', 'license: one on the board is left alone');
+  r = await install(new Uint8Array(16).fill(0xFF), { page: '<p>nothing</p>' });
+  ok(r.l.wrote.join() === '65536' && r.reports[0].state === 'not_found' && r.reports[0].chipId === ID, 'license: not at Heltec: installs anyway, reported');
+  r = await install(new Uint8Array(16).fill(0xFF), { status: 0 });
+  ok(r.res === 'written' && r.reports[0].state === 'failed' && /offline/.test(r.reports[0].error), 'license: offline: installs anyway, reported', r.reports);
+  r = await install(new Uint8Array(16).fill(0xFF), { status: 500 });
+  ok(r.reports[0].state === 'failed' && /500/.test(r.reports[0].error), 'license: HTTP error reported');
+  r = await install(new Uint8Array(16).fill(0xFF), { enabled: false });
+  ok(r.l.reads === 0 && r.posts.length === 0 && r.reports.length === 0, 'license: not checked for a XIAO image');
+  r = await install(new Uint8Array(16).fill(0xFF), { chip: 'ESP32-C3' });
+  ok(r.l.reads === 0, 'license: not checked on another chip');
+});
+
+licDone.then(() => {
+  console.log((fails ? 'FAILED ' : 'ok ') + (n - fails) + '/' + n);
+  process.exit(fails ? 1 : 0);
+});

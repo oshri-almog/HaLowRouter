@@ -6,6 +6,9 @@
 <title>HaLowRouter Web Flasher</title>
 <meta name="description" content="Flash the HaLowRouter firmware onto a Heltec RC32 or a Seeed XIAO ESP32S3 HaLow adapter from your browser, with your settings.">
 <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
+<!-- the install dialog the button loads on its first click, loaded now so flasher.js can stop it from erasing the chip
+     (the same URL as the button's own import: one module) -->
+<script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-dialog-im156JnI.js?module"></script>
 <style>
 :root{--bg:#f3f5f8;--card:#fff;--fg:#1d2430;--mut:#5f6b7c;--line:#dde2e9;--acc:#1f6feb;--side:#1d2430;--warn:#9a6700;--warnbg:#fff8e1}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#12161d;--card:#1a1f28;--fg:#e4e8ee;--mut:#8b95a5;--line:#2a313d;--acc:#4c9be8;--side:#0d1117;--warn:#e0a443;--warnbg:#2a2210}}
@@ -85,6 +88,7 @@ a{color:var(--acc)}
     <span slot="not-allowed">Serial access needs HTTPS. Open the github.io address of this page.</span>
    </esp-web-install-button>
    <p class="mut" id="instWhat"></p>
+   <p class="note" id="licNote" style="display:none"></p>
   </div>
   <ol>
    <li>Connect the board to this computer with a USB-C data cable.</li>
@@ -95,6 +99,7 @@ a{color:var(--acc)}
  <div class="note" data-hw="rc32">If the port doesn't appear or connecting times out, put the RC32 in download mode: hold <b>BOOT</b>, tap <b>RST</b>, release <b>BOOT</b>, then try again. Press <b>RST</b> once after flashing in that case.</div>
  <div class="note" data-hw="xiao">A XIAO with its USB network on (the default) shows up as a network adapter with a USB serial port. Press <b>Reboot for flashing</b> on its <b>USB network</b> page (or type <code>dfu</code> on that serial port) first: it restarts once with the USB network paused, and its flashing port appears. Then click <b>Connect &amp; install</b> and pick that port. A new XIAO, or one without HaLowRouter, is flashed directly.</div>
  <div class="note">This page never erases the whole flash. That would also erase the RC32's Heltec HaLow license, and the board's HaLow radio would no longer start.</div>
+ <div class="note" data-hw="rc32">Before writing, the page checks that the RC32 still has its HaLow license. If it was erased (by another flashing tool, for example), the page looks the license up on <a href="https://resource.heltec.cn/search">Heltec's license site</a> by the board's chip ID (its MAC address) and writes it back with the firmware.</div>
 </div>
 
 <div class="card">

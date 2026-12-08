@@ -158,7 +158,7 @@
       label = 'factory settings';
     }
     // the button's manifest, rebuilt only when something changed
-    var key = cur && cur.ok ? cur.id + '|' + mode + '|' + (bytes ? F.crc32(bytes) : '-') : '';
+    var key = cur && cur.ok ? cur.id + '|' + mode + '|' + (bytes ? F.crc32(bytes) : '-') + '|' + F.eraseGuarded() : '';
     if (key && key !== lastKey && !why) {
       lastKey = key;
       setNvs(bytes);
@@ -197,6 +197,22 @@
     update();
   }
 
+  // ---------------------------------------------------------------- RC32 license (flasher.js hookLicense)
+  function licenseReport(r) {
+    var n = $('#licNote'), id = r.chipId ? r.chipId.toUpperCase() : '';
+    var how = 'HaLow, 2.4 GHz Wi-Fi and the USB network will not start until it has one. Look up chip ID <code>' + esc(id) +
+      '</code> on <a href="https://resource.heltec.cn/search">Heltec&rsquo;s license site</a> (or ask support@heltec.cn), then type ' +
+      '<code>AT+CDKEY=</code> and the license&rsquo;s 32 hex digits (no <code>0x</code> or commas) on the board&rsquo;s serial console (115200 baud).';
+    var msg = r.state === 'added' ? 'This RC32 had no HaLow license (it had been erased). Its license (chip ID <code>' + esc(id) +
+        '</code>) was fetched from Heltec and written with the firmware.'
+      : r.state === 'not_found' ? '<b>This RC32 has no HaLow license</b>, and Heltec&rsquo;s site has none for chip ID <code>' + esc(id) + '</code>. ' + how
+      : r.state === 'failed' ? '<b>This RC32 may have no HaLow license</b>: it could not be checked or fetched (' + esc(r.error) + '). ' + (id ? how : '')
+      : '';
+    if (window.console) console.log('HaLow license:', r.state, id, r.error || '');
+    n.innerHTML = msg;
+    n.style.display = msg ? '' : 'none';
+  }
+
   // ---------------------------------------------------------------- start
   document.addEventListener('DOMContentLoaded', function () {
     if (!F || !HLR) { failed('The flasher scripts did not load. Reload the page.'); return; }
@@ -211,6 +227,10 @@
     $('#edWrap').style.display = m === 'mine' ? '' : 'none';
     mode = m;
     loadVariants().then(renderHw).catch(function () { failed('The firmware list could not be loaded. Reload the page.'); });
+    // ESP Web Tools would erase the whole chip (and an RC32's HaLow license): see flasher.js
+    F.guardErase().then(update, update);
+    // an RC32 without its HaLow license gets it back from Heltec on install
+    F.hookLicense(window, { enabled: function () { $('#licNote').style.display = 'none'; return !!cur && cur.backend === 'heltec'; }, report: licenseReport });
     // unsaved edits in the editor hold the install button back
     setInterval(function () { if (mode === 'mine') update(); }, 700);
   });

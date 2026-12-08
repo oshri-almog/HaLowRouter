@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Web flasher restores a lost RC32 HaLow license**: before writing, it reads the board's license
+  area (0x7D0000). When that is blank, it looks the license up on Heltec's license site by the board's
+  chip ID (its MAC address) and writes it with the firmware. A license already on the board is never
+  touched. If Heltec has none, or the site can't be reached, the install goes ahead and the page says
+  how to enter the license by hand.
+
+### Fixed
+- **Web flasher erased the whole chip** on every install, deleting an RC32's Heltec HaLow license
+  (the board then stops at "Please provide a correct license!"): ESP Web Tools erases a board without
+  Improv Serial when the manifest has `new_install_prompt_erase: false`, the setting the page used to
+  mean "never erase". The page now loads ESP Web Tools' install dialog up front and makes it never
+  erase; if that cannot be applied, the manifests ask (erase unticked) instead of erasing. The
+  setup guide's troubleshooting table shows how to write a lost license back.
+
 ## v1.5.0 (2026-12-07)
 
 ### Added

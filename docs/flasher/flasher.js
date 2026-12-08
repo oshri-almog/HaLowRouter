@@ -10,6 +10,13 @@
 // Never a full-chip erase: an RC32 keeps its Heltec HaLow license in flash (key_data at
 // 0x7D0000), and erasing it stops the HaLow driver for good. "Factory settings" writes an
 // empty NVS partition instead (all 0xFF: NVS treats it as blank).
+// ESP Web Tools erases the whole chip on every install of a board without Improv Serial (ours)
+// unless the manifest says new_install_prompt_erase: true, and then only when the user ticks
+// "Erase device". guardErase() makes its install dialog never erase (its _startInstall(erase) is
+// the one place that sets the flag); while that guard is in place the manifest skips the question,
+// otherwise it asks, with the box unticked.
+// An RC32 whose license was erased anyway (another tool, or this page before the guard) gets it
+// back on install: hookLicense() fetches it from Heltec's site by chip ID and writes it too.
 //
 // Works in the browser (window.HLRFlash) and in Node (module.exports) for the tests in
 // firmware/tools/flasher_test.js.
@@ -299,12 +306,124 @@
     return lines;
   }
 
+  // ------------------------------------------------------------------ ESP Web Tools erase guard
+  // Patches ESP Web Tools' install dialog (ewt-install-dialog, 10.4.0) so an install never erases
+  // the chip. ce: the customElements registry (a stand-in in the tests). Returns a promise of
+  // whether the guard is in place.
+  var guarded = false;
+  function guardErase(ce) {
+    ce = ce || (typeof customElements !== 'undefined' ? customElements : null);
+    if (!ce) return Promise.resolve(false);
+    return ce.whenDefined('ewt-install-dialog').then(function () {
+      var C = ce.get('ewt-install-dialog'), p = C && C.prototype;
+      if (!p || typeof p._startInstall !== 'function') return (guarded = false);
+      if (!p.__hlrNoErase) {
+        var start = p._startInstall;
+        p._startInstall = function () { return start.call(this, false); };
+        p.__hlrNoErase = true;
+      }
+      return (guarded = true);
+    });
+  }
+
+  // ------------------------------------------------------------------ RC32 HaLow license
+  // The Heltec HaLow library halts at boot ("Please provide a correct license!") when key_data
+  // holds no license, before Wi-Fi, HaLow or the USB network start. Heltec publishes each board's
+  // license by chip ID (the MAC, bytes reversed) at resource.heltec.cn/search, which answers
+  // cross-origin form posts. On flash the license is 4 words, little-endian, at 0x7D0000.
+  //
+  // hookLicense() catches the loader ESP Web Tools makes for each install (its flash() sets
+  // window.esploader before connecting) and wraps its writeFlash: when the board's key_data is
+  // blank, the license is fetched and written with the firmware. A license already there is
+  // never touched.
+  var KEY_OFFSET = 0x7D0000, KEY_LEN = 16, HELTEC_SEARCH = 'https://resource.heltec.cn/search';
+
+  function chipIdFromMac(mac) { return String(mac).toLowerCase().split(':').reverse().join(''); }
+
+  function licenseMissing(b) {   // erased (FF) or zeroed
+    var ff = true, zero = true;
+    for (var i = 0; i < KEY_LEN; i++) { if (b[i] !== 0xFF) ff = false; if (b[i] !== 0) zero = false; }
+    return ff || zero;
+  }
+
+  // Heltec's result row: <td>112233445566</td><td>0x01234567,0x89ABCDEF,0xDEADBEEF,0x0BADF00D</td> (made up)
+  function parseLicense(html, chipId) {
+    var w = '\\s*0x([0-9a-f]{8})\\s*';
+    var m = new RegExp('<td>\\s*' + chipId + '\\s*</td>\\s*<td>' + [w, w, w, w].join(','), 'i').exec(html);
+    if (!m) return null;
+    var lic = new Uint8Array(KEY_LEN);
+    for (var k = 0; k < 4; k++) u32(lic, 4 * k, parseInt(m[k + 1], 16));
+    return lic;
+  }
+
+  function keyImage(lic) { var b = new Uint8Array(PAGE).fill(0xFF); b.set(lic, 0); return b; }
+
+  function fetchLicense(chipId, fetchFn) {
+    return fetchFn(HELTEC_SEARCH, {   // a form post: no CORS preflight
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'theId=' + encodeURIComponent(chipId) + '&select_sure=Confirm'
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).then(function (html) { return parseLicense(html, chipId); });
+  }
+
+  // Before the install writes: check key_data, add the fetched license to the parts if it's blank.
+  // opts: enabled() (an RC32 image is being installed), report({state, chipId, error}), fetch.
+  // states: present, added, not_found, failed. Never stops the install.
+  function ensureLicense(loader, files, opts) {
+    var chipId = null;
+    if (files.some(function (f) { return f.address === KEY_OFFSET; })) return Promise.resolve();
+    return loader.readFlash(KEY_OFFSET, KEY_LEN).then(function (cur) {
+      if (!licenseMissing(cur)) return opts.report({ state: 'present' });
+      return loader.chip.readMac(loader).then(function (mac) {
+        chipId = chipIdFromMac(mac);
+        return fetchLicense(chipId, opts.fetch);
+      }).then(function (lic) {
+        if (!lic) return opts.report({ state: 'not_found', chipId: chipId });
+        files.push({ data: keyImage(lic), address: KEY_OFFSET });
+        opts.report({ state: 'added', chipId: chipId });
+      });
+    }).catch(function (e) {
+      opts.report({ state: 'failed', chipId: chipId, error: e && e.message || String(e) });
+    });
+  }
+
+  function wrapLoader(loader, opts) {
+    if (!loader || typeof loader.writeFlash !== 'function' || loader.__hlrLicense) return;
+    var write = loader.writeFlash;
+    loader.__hlrLicense = true;
+    loader.writeFlash = function (o) {
+      var self = this, args = arguments;
+      var s3 = loader.chip && /ESP32-S3/i.test(loader.chip.CHIP_NAME || '');
+      var check = opts.enabled() && s3 && o && o.fileArray ? ensureLicense(loader, o.fileArray, opts) : Promise.resolve();
+      return check.then(function () { return write.apply(self, args); });
+    };
+  }
+
+  var licenseHooked = false;
+  function hookLicense(win, opts) {
+    var d = Object.getOwnPropertyDescriptor(win, 'esploader');
+    if (d && !d.configurable) return (licenseHooked = false);
+    opts = { enabled: opts.enabled, report: opts.report || function () {}, fetch: opts.fetch || win.fetch.bind(win) };
+    var v = d ? d.value : undefined;
+    Object.defineProperty(win, 'esploader', {
+      configurable: true,
+      get: function () { return v; },
+      set: function (x) { v = x; wrapLoader(x, opts); }
+    });
+    return (licenseHooked = true);
+  }
+
   // ------------------------------------------------------------------ ESP Web Tools manifest
   // The variant's manifest with absolute part URLs (a blob: manifest has no base for relative
   // ones), never a full-chip erase, and the NVS part when settings are written.
   function buildManifest(variantManifest, manifestUrl, nvsUrl, label) {
     var m = JSON.parse(JSON.stringify(variantManifest));
-    m.new_install_prompt_erase = false;
+    // false would make ESP Web Tools erase without asking: only with the guard (which then
+    // ignores the flag) is the question skipped
+    m.new_install_prompt_erase = !guarded;
     m.new_install_improv_wait_time = 0;
     if (label) m.name = m.name + ' (' + label + ')';
     m.builds.forEach(function (b) {
@@ -318,7 +437,11 @@
   }
 
   var api = { crc32: crc32, nvsImage: nvsImage, blankNvs: blankNvs, nvsRead: nvsRead, settingsPatch: settingsPatch, usbSafe: usbSafe,
-              checkPatch: checkPatch, describe: describe, buildManifest: buildManifest,
+              checkPatch: checkPatch, describe: describe, buildManifest: buildManifest, guardErase: guardErase,
+              eraseGuarded: function () { return guarded; },
+              hookLicense: hookLicense, licenseHooked: function () { return licenseHooked; },
+              chipIdFromMac: chipIdFromMac, licenseMissing: licenseMissing, parseLicense: parseLicense,
+              keyImage: keyImage, ensureLicense: ensureLicense, wrapLoader: wrapLoader, KEY_OFFSET: KEY_OFFSET,
               NVS_OFFSET: NVS_OFFSET, NVS_SIZE: NVS_SIZE };
   root.HLRFlash = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

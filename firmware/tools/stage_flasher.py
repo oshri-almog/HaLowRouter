@@ -60,7 +60,7 @@ def manifest(version, shared_prefix):
     return {
         "name": "HaLowRouter",
         "version": version,
-        "new_install_prompt_erase": False,   # never a full-chip erase: the RC32's HaLow license lives in flash
+        "new_install_prompt_erase": True,   # False makes ESP Web Tools erase the whole chip (and the RC32 HaLow license) without asking
         "builds": [{"chipFamily": "ESP32-S3", "parts": [
             {"path": shared_prefix + "bootloader.bin", "offset": 0},
             {"path": shared_prefix + "partitions.bin", "offset": 32768},
