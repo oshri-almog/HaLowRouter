@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.7.0 (2026-12-09)
 
 ### Added
 - **Link status on the Clients map**: each link shows its ping time and, for wireless links, the

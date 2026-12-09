@@ -212,17 +212,17 @@ image use Option B.
 Download `HaLowRouter-vX.Y.Z-merged.bin` from the
 [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) and write it at `0x0`. On a
 XIAO use `HaLowRouter-xiao-vX.Y.Z-merged.bin` (Seeed HaLow module) or
-`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.6.0:
+`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.7.0:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.6.0-merged.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.7.0-merged.bin
 ```
 
 The merged image also covers the settings partition, so it resets the configuration. To update and keep
 your settings, flash the separate parts from the release instead:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.6.0.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.7.0.bin
 ```
 
 ### Option C: build from source

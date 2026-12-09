@@ -54,8 +54,10 @@ settings, save and watch it reboot, scan, ping, upload firmware. Nothing leaves 
   Android hotspot app (root), drives RC32s over USB in both directions: the phone as the RC32's
   router, or the RC32 as an internet source and a way into its HaLow network. It manages the RC32
   and lists the devices of its HaLow network.
-- **Network-wide client list:** every unit lists every device in the network (HaLow, Wi-Fi, Ethernet)
-  with its hostname and the router it is connected through; the units share their lists over UDP.
+- **Network-wide client list and map:** every unit lists every device in the network (HaLow, Wi-Fi,
+  Ethernet, USB) with its hostname and the router it is connected through; the units share their lists
+  over UDP. While the Clients page is open, the map shows each link's ping time and, on wireless
+  links, the signal from both ends.
 - **Router services:** port forwarding (16 TCP/UDP rules), DNS proxy with local names (`router.lan`,
   `<device>.lan`), mDNS, NTP, uplink watchdog, HaLow link watchdog.
 - **Admin:** Basic auth, CSRF and DNS-rebinding protection, remote admin off by default, OTA firmware
@@ -117,6 +119,7 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | USB uplink (v1.6.0) | RC32, Heltec backend. Tested on two RC32s with a Galaxy S10 (Android 12, root) running SegAP: *RC32 is the router* (USB LAN, also with an RC32 still on 1.5.0), the switch to *Phone is the router* from the app (static 10.48.2.2/24, link up about 4 s after the RC32 enumerated, ping about 2 ms), the USB uplink healthy with internet as backup behind a Wi-Fi client uplink, and the RC32's admin API answering the phone over USB through `usb.wan_admin`. The boot loop with Wi-Fi off found there is fixed; the fixed build ran past 170 s with Wi-Fi off. **Not tested:** a DHCP client on the USB uplink, a PC as the USB host, failover onto USB on hardware, two RC32s on a hub. Details in [docs/USB.md](docs/USB.md#hardware-test-status). |
 | Location (GPS) and battery (v1.6.0) | Optional; GPS on by default on the RC32. **No recorded hardware test yet** of the GPS hat or the battery measurement. |
 | Web flasher license restore (v1.6.0) | Checked by `firmware/tools/flasher_test.js`. **No recorded run yet** on a board with an erased license. |
+| Link status on the Clients map (v1.7.0) | Tested on two RC32s (Heltec backend, one HaLow AP and one station) running pre-release builds of 1.7.0 (the same code), with a XIAO on 1.6.0 as a second station: both signal readings and the ping time on the RC32-to-RC32 HaLow link (the XIAO showed the AP's side only), the ping to USB hosts (a PC, a Galaxy S10, a Galaxy Tab S8 Ultra), no reply shown for an uplink gateway that was not there, and one viewer's watch reaching the other RC32. The page was checked in Edge on a PC and on the tablet, and with SegAP's map on the S10. **Not tested:** the release images themselves on a board, mesh links, a Wi-Fi client uplink, Ethernet links, the XIAO and Morse builds running 1.7.0, a 1.5.x unit in the network, many devices at once, `hil.py`. Details in the [test report](firmware/tests/TEST_REPORT.md#v170-runs-2026-12-09). |
 | W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
 
 ## Repository layout

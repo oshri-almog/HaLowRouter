@@ -342,6 +342,33 @@ entries in results.jsonl).
   USB uplink, two RC32s on one phone at once, the XIAO boards, `hil.py` (its `usbwan` group needs
   `HIL_USB_WAN=1` and a USB host acting as the gateway), the web UI against a real unit in a browser.
 
+## v1.7.0 runs (2026-12-09)
+
+Link status, with two RC32s (Heltec backend): DD60 as the HaLow AP and DDC4 as its station, and a XIAO (Seeed HaLow
+module) still on 1.6.0 as a second station. Pre-release builds of 1.7.0 on both RC32s (the same code, version
+string 1.6.0). USB hosts: a Windows 11 PC, a Galaxy S10 (Android 12, root) running a pre-release build of SegAP 1.4,
+a Galaxy Tab S8 Ultra (Android 16, no root) and a Galaxy S24 Ultra (Android 17, no root). Bench runs, not the
+hardware-in-the-loop suite (no entries in results.jsonl).
+
+| Test | Result |
+|---|---|
+| Update over v1.6.0 over USB (`dfu`, then the app at `0x10000`) | Both RC32s: settings kept, back on the HaLow link within about 15 s |
+| `GET /api/clients?watch=1` on DDC4 (USB LAN to the PC) | Within 12 s: DDC4's `up_rssi` -5, `up_rtt_ms` 22, `up_loss` 0; DD60's reading of DDC4 `rssi` -8, `rtt_ms` 37; the PC on USB `rtt_ms` 2. DD60's uplink was USB to a host that did not answer on its gateway address: `up_loss` 100, `up_rtt_ms` null |
+| Clients page on DDC4 (Microsoft Edge on the PC) | HaLow link "-5/-7 dBm, 16 ms"; the PC "7 ms"; DD60's uplink dashed with "no reply"; the *Signal (both sides)* and *Ping* columns filled |
+| DD60 on the S10's USB (USB uplink), SegAP's map open | DD60's uplink 2 ms, 0 % loss (DD60 pinging the phone); the phone's own ping of DD60 2.2 ms, 0 % loss |
+| Watch passed on: only DD60 polled (by SegAP), DDC4 on the tablet's USB | DDC4 measured without being asked: `up_rssi` -3, `up_rtt_ms` 15, `up_age_s` 2; DD60's reading of DDC4 -5 dBm, 95 ms; the tablet on DDC4's USB 4 ms |
+| XIAO on 1.6.0 in the same network | Shown with DD60's side only: "—/-26 dBm, 6 ms" (the XIAO sends no `up_rssi`); its USB host (the S24) without a ping time, as expected from 1.6.0 |
+| Clients page on DDC4 in Edge on the tablet (Android 16), over the tablet's USB | Map: "-4/-3 dBm, 11 ms" to DDC4, "—/-26 dBm, 6 ms" to the XIAO, the tablet 4 ms; 5 devices in the table |
+| Android and a unit's USB LAN | The tablet and the S24 sent the browser's traffic over Wi-Fi until Android had checked the USB link's internet: at first the units had none (not yet on the HaLow network), and Android checked again about 10 minutes later. Requests bound to `eth0` reached the units meanwhile. Not a firmware issue |
+| Builds | rc32-heltec, rc32-morse, xiao-morse and xiao-elecrow compile (release images: `-Clean`); `check_validate_parity.js` 155/155; `flasher_test.js` 92/92; `clients_table_test.js` passed |
+| Web UI against the mock server (Microsoft Edge, Playwright) | `ui_smoke.py` 24/24, including the link labels, the legend and the new columns |
+
+- Round trips over HaLow were not symmetric: DD60 (the AP) measured 37 to 95 ms to DDC4 while DDC4 measured 11 to
+  22 ms to DD60.
+- **Not tested:** the release images themselves on a board (the units ran the same code built before the version
+  bump), mesh links (a mesh point's `up_rssi`), a Wi-Fi client uplink, Ethernet links, the XIAO and the RC32 Morse
+  build running 1.7.0, a 1.5.x unit in the network, many devices at once (the 10-a-second limit), `hil.py`.
+
 ## Files
 
 - `tests/hil.py`: the hardware test suite (18 groups). `tests/stall.py`: AP-reboot recovery test.
