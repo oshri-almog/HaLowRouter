@@ -462,54 +462,70 @@ def rc32_status():
 
 
 def dev(mac, ip, iface, host, unit, rssi=None, noise=None, state=None, aid=None, kind="client", dhcp=True,
-        seen=0, lease=None, local=False):
+        seen=0, lease=None, local=False, rtt=None, loss=None):
     return {"mac": mac, "ip": ip, "iface": iface, "host": host, "rssi": rssi, "noise": noise, "state": state,
             "aid": aid, "unit": unit, "kind": kind, "dhcp": dhcp, "active": True, "last_seen_s": seen,
-            "lease_s": lease, "local": local}
+            "lease_s": lease, "local": local, "rtt_ms": rtt, "loss": loss}
+
+
+def link_now():
+    """Link status that changes every second, so the UI's 4 s refresh patches the map: (rtt of a healthy HaLow
+    link 4-10 ms, of a Wi-Fi client 3-8 ms, of a wired device 1-2 ms, the weak XIAO's (rtt, loss): clean,
+    20 % lost, or no reply (no time))."""
+    t = int(time.time())
+    xl = 100 if t % 5 == 0 else 20 if t % 3 == 0 else 0
+    return 4 + t % 7, 3 + t % 6, 1 + t % 2, (None if xl == 100 else 30 + (t % 8) * 4, xl)
+
+
+def up_link(rssi, rtt, loss, age):
+    """A unit's own readings of the link to its parent (/api/clients units[] up_*)."""
+    return {"up_rssi": rssi, "up_rtt_ms": rtt, "up_loss": loss, "up_age_s": age}
 
 
 def clients():
     """/api/clients: this unit (base) plus the remote unit's devices, as shared over UDP 5356."""
     me, rem = CFG["sys"]["hostname"], "halow-router-dd60"
     share = CFG["sys"].get("share_clients", True)
+    hl, wf, wd, (xr, xl) = link_now()   # this unit is the top of the network: no up_* fields
     units = [{"name": me, "ip": "192.168.1.57", "mac": "2A:84:85:9D:DD:C7", "parent": "", "gw": "192.168.1.1",
               "fw": FW, "self": True, "age_s": 0}]
     devices = [
         dev("78:72:64:ED:DD:60", "192.168.150.100", "halow", rem, me, -58, -91, "authorized", 1, kind="router",
-            lease=2519, local=True),
-        dev("DA:64:0C:CC:51:6F", "192.168.4.100", "wifi", "phone", me, -41, lease=2055, local=True),
-        dev("3C:22:FB:10:7A:02", "192.168.4.101", "wifi", "laptop", me, -63, lease=611, local=True),
+            lease=2519, local=True, rtt=hl + 1, loss=0),
+        dev("DA:64:0C:CC:51:6F", "192.168.4.100", "wifi", "phone", me, -41, lease=2055, local=True, rtt=wf, loss=0),
+        dev("3C:22:FB:10:7A:02", "192.168.4.101", "wifi", "laptop", me, -63, lease=611, local=True, rtt=wf + 1, loss=0),
     ]
     if CFG.get("usb", {}).get("mode") == "lan":
         devices.append(dev(USB_HOST_MAC, CFG["usb"]["lan"]["dhcp_start"], "usb", "usb-pc", me, state="associated", lease=95,
-                           local=True))
+                           local=True, rtt=wd, loss=0))
     if share:
         units.append({"name": rem, "ip": "192.168.150.100", "mac": "78:72:64:ED:DD:60", "parent": me,
-                      "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 4})
+                      "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 4, **up_link(-61, hl, 0, 7)})
         devices += [
-            dev("02:1A:7D:30:44:10", "192.168.120.100", "eth", "camera", rem, seen=6),
-            dev("02:1A:7D:30:44:11", "192.168.120.20", "eth", "nas", rem, dhcp=False, seen=4),
-            dev("5E:21:9A:0B:C3:77", "192.168.105.100", "wifi", "tablet", rem, -55, seen=4),
+            dev("02:1A:7D:30:44:10", "192.168.120.100", "eth", "camera", rem, seen=6, rtt=wd, loss=0),
+            dev("02:1A:7D:30:44:11", "192.168.120.20", "eth", "nas", rem, dhcp=False, seen=4, rtt=1, loss=0),
+            dev("5E:21:9A:0B:C3:77", "192.168.105.100", "wifi", "tablet", rem, -55, seen=4, rtt=wf + 2, loss=0),
         ]
     if BIGNET:   # --bignet: a XIAO and a sensor on our HaLow AP, a third router behind the remote unit
         xiao, a1b2 = "halow-xiao-3f10", "halow-router-a1b2"
         devices += [
             dev("7A:72:64:ED:3F:10", "192.168.150.101", "halow", xiao, me, -66, -92, "authorized", 2, kind="router",
-                lease=1280, local=True),
+                lease=1280, local=True, rtt=xr and xr + 2, loss=xl),
             dev("7A:72:64:ED:51:0E", "192.168.150.102", "halow", "soil-sensor", me, -74, -92, "authorized", 3,
-                lease=402, local=True),
-            dev("3C:22:FB:10:7A:09", "192.168.4.102", "wifi", "Living Room TV", me, -70, lease=1500, local=True),
+                lease=402, local=True, rtt=hl + 6, loss=0),
+            dev("3C:22:FB:10:7A:09", "192.168.4.102", "wifi", "Living Room TV", me, -70, lease=1500, local=True,
+                rtt=wf + 3, loss=0),
         ]
-        if share:
+        if share:   # a1b2 runs 1.2.0: its readings and pings are not sent (no up_*, no rtt_ms on its devices)
             units += [{"name": xiao, "ip": "192.168.150.101", "mac": "7A:72:64:ED:3F:10", "parent": me,
-                       "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 3},
+                       "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 3, **up_link(-82, xr, xl, 5)},
                       {"name": a1b2, "ip": "192.168.120.101", "mac": "02:1A:7D:30:A1:B2", "parent": rem,
                        "gw": "192.168.120.1", "fw": "1.2.0", "self": False, "age_s": 7}]
             devices += [
                 dev("02:5C:11:0A:00:01", f"192.168.{usb_default_third('7A:72:64:ED:3F:10')}.100", "usb", "field-laptop", xiao,
-                    state="associated", seen=3),   # the XIAO's own USB subnet (.191)
-                dev("02:1A:7D:30:A1:B2", "192.168.120.101", "eth", a1b2, rem, kind="router", seen=5),
-                dev("5E:21:9A:0B:C3:80", "192.168.105.101", "wifi", "doorbell", rem, -61, seen=5),
+                    state="associated", seen=3, rtt=wd, loss=0),   # the XIAO's own USB subnet (.191)
+                dev("02:1A:7D:30:A1:B2", "192.168.120.101", "eth", a1b2, rem, kind="router", seen=5, rtt=2, loss=0),
+                dev("5E:21:9A:0B:C3:80", "192.168.105.101", "wifi", "doorbell", rem, -61, seen=5, rtt=wf + 1, loss=0),
                 dev("AE:10:22:33:44:01", "192.168.106.100", "wifi", "thermostat", a1b2, -48, seen=8),
                 dev("AE:10:22:33:44:02", "192.168.106.101", "wifi", "barn-cam", a1b2, -67, seen=8),
                 dev("AE:10:22:33:44:03", "192.168.106.102", "wifi", "", a1b2, -80, dhcp=False, seen=9),

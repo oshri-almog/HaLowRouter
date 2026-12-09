@@ -397,6 +397,46 @@ bool netIsUplinkNetifT(const struct netif *n) {
 
 bool netLanUp(int lan) { return lan >= 0 && lan < LAN_COUNT && netifIp(lanNetif(lan)) != 0; }
 
+struct netif *netLanNetif(int lan) { return lan >= 0 && lan < LAN_COUNT ? lanNetif(lan) : nullptr; }
+
+int8_t netUplinkRssi(const uint8_t *gwMac) {
+  int v = 0;
+  switch (activeWan()) {
+    case WAN_WIFI:
+      if (s_wifiStarted && WiFi.isConnected()) v = WiFi.RSSI();
+      break;
+    case WAN_HALOW:
+      if (!s_halowStarted) break;
+#if HLR_HALOW_MORSE
+      // the halow task's snapshot: no driver call from here
+      if (HalowM.status() == WL_CONNECTED) {
+        int16_t rssi;
+        int8_t noise;
+        uint8_t bw;
+        uint32_t freqHz;
+        v = HalowM.linkStats(rssi, noise, bw, freqHz) ? rssi : HalowM.RSSI();
+      }
+      (void)gwMac;
+#else
+      // the loop task owns the HaLow station's driver calls on this backend
+      if (cfg.halow.mode == HALOW_STA) {
+        uint8_t b[6];
+        struct mmipal_sta_rssi r;
+        v = halowStaBssid(b) && mmipal_get_sta_rssi(b, &r) == MMIPAL_SUCCESS ? r.rssi : halowStaRssi();
+      } else if (cfg.halow.mode == HALOW_MESH_POINT && gwMac) {
+        struct mmwlan_mesh_link_stats ls[MMWLAN_MESH_LINK_STATS_MAX];
+        size_t cnt = HaLow.meshGetLinkStats(ls, MMWLAN_MESH_LINK_STATS_MAX);
+        for (size_t i = 0; i < cnt && i < MMWLAN_MESH_LINK_STATS_MAX; i++)
+          if (!memcmp(ls[i].peer, gwMac, 6)) { v = ls[i].rssi_avg; break; }
+      }
+#endif
+      break;
+    default:   // Ethernet, USB: wired
+      break;
+  }
+  return v >= 0 ? 0 : v < -127 ? -127 : (int8_t)v;
+}
+
 uint32_t netWanGateway() {
   if (!netWanUp()) return 0;
   struct netif *w = wanNetif();

@@ -415,7 +415,8 @@ void webBegin() {
     if (gpsProbe()) sendJson("{\"ok\":true}");
     else sendErr("GPS is off (gps.enabled)", 409);
   });
-  server.on("/api/clients", HTTP_GET, [] { if (checkAuth()) sendJson(clientsJson()); });
+  // watch=1: a viewer (the Clients page, a map) that wants the link probes running
+  server.on("/api/clients", HTTP_GET, [] { if (checkAuth()) sendJson(clientsJson(server.arg("watch") == "1")); });
   server.on("/api/config", HTTP_GET, handleConfigGet);
   server.on("/api/config", HTTP_POST, handleConfigPost);
   server.on("/api/channels", HTTP_GET, [] { if (checkAuth()) sendJson(netChannelsJson(server.arg("region").c_str())); });

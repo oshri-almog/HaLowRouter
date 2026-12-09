@@ -4,7 +4,8 @@
  * the hostname check that makes .lan links, the All devices sort (IPs by octets, numbers, text
  * case-insensitively, blanks last) and filter (excluded values, contains search) and the network
  * map layout (topo: tree order, a link loop, pseudo parents) and the rows built from /api/clients (devRows:
- * parents from the unit records, a mesh point's own mesh links).
+ * parents from the unit records, a mesh point's own mesh links) and the link status (lnk: both signal sides
+ * and the ping on the map, values that change without rebuilding it, older firmware drawn as before).
  *
  *     node firmware/tools/clients_table_test.js
  *
@@ -25,8 +26,8 @@ function block(re) {
 }
 const code = [line(/^const esc=/), line(/^const ifName=/), line(/^const HOST_RE=/), line(/^function hostLink\(/),
   line(/^function ipNum\(/), block(/^function cmpV\(/), line(/^function sortRows\(/), line(/^function rowOk\(/),
-  line(/^const MC=/), block(/^function topo\(/), block(/^function devRows\(/)].join('\n') +
-  '\nthis.T={HOST_RE,hostLink,ipNum,cmpV,sortRows,rowOk,topo,devRows};';
+  line(/^const MC=/), block(/^function lnk\(/), block(/^function topo\(/), block(/^function devRows\(/)].join('\n') +
+  '\nthis.T={HOST_RE,hostLink,ipNum,cmpV,sortRows,rowOk,lnk,topo,devRows};';
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(code, ctx);
@@ -129,6 +130,79 @@ ok('rows from /api/clients', () => {
   ({ rows } = T.devRows(k, [], false, 'eth')); r = by(rows);
   assert.deepStrictEqual([...rows].map(x => x.host), ['BASE', 'R']);
   assert.strictEqual(r.R.rssi, -44); assert.strictEqual(r.R.conn, 'HaLow'); assert.strictEqual(r.R.thru, 'BASE'); assert.strictEqual(r.BASE.conn, 'Ethernet');
+});
+
+ok('link status', () => {
+  const U = (name, parent, mac, self, x) => Object.assign({ name, parent, mac, ip: '', fw: '1.3.0', self: !!self, age_s: self ? 0 : 3 }, x || {});
+  const D = (unit, iface, mac, host, kind, x) => Object.assign({ unit, iface, mac, host, kind: kind || 'client', ip: '10.0.0.9', rssi: null, noise: null, state: null, aid: null, dhcp: false, active: true, last_seen_s: 1, lease_s: null }, x || {});
+  const by = rows => Object.fromEntries(rows.map(r => [r.host || r.mac, r]));
+  const up = (r, t, l, a) => ({ up_rssi: r, up_rtt_ms: t, up_loss: l, up_age_s: a });
+  // base (this unit) with a healthy HaLow child dd60, a weak one xiao that lost every ping, a phone and dd60's camera
+  const k = { self: 'base', units: [U('base', '', 'aa', 1), U('dd60', 'base', 'bb', 0, up(-61, 4, 0, 3)), U('xiao', 'base', 'cc', 0, up(-82, null, 100, 2))],
+    devices: [D('base', 'halow', 'bb', 'dd60', 'router', { rssi: -58, rtt_ms: 6, loss: 0 }), D('base', 'halow', 'cc', 'xiao', 'router', { rssi: -79, rtt_ms: null, loss: 100 }),
+      D('base', 'wifi', 'ee', 'phone', 0, { rssi: -41, rtt_ms: 5, loss: 0 }), D('dd60', 'eth', 'ff', 'camera', 0, { rtt_ms: 1, loss: 20 })] };
+  let { rows } = T.devRows(k, [], false, 'eth'), r = by(rows);
+  assert.deepStrictEqual([r.dd60.lr, r.dd60.ra, r.dd60.rtt, r.dd60.loss], [-61, -58, 4, 0], 'dd60: own reading / the AP\'s, its own ping first');
+  assert.deepStrictEqual([...r.dd60.pg].map(p => [...p]), [['dd60', 'base', 4, 0, 3], ['base', 'dd60', 6, 0, null]]);
+  assert.deepStrictEqual([r.phone.lr, r.phone.ra, r.phone.rtt], [null, -41, 5]);
+  assert.strictEqual(r.base.lk, false, 'the top unit sent no up_* fields');
+  const L = T.lnk(r.dd60);
+  assert.deepStrictEqual([L.s, L.q, L.c], ['-61/-58 dBm', '4 ms', '']);
+  assert.ok(L.tip.includes('Signal -61/-58 dBm: dd60 hears base at -61, base hears dd60 at -58'), L.tip);
+  assert.ok(L.tip.includes('Ping from dd60 to base: 4 ms, 0% loss, 3 s ago') && L.tip.includes('Ping from base to dd60: 6 ms, 0% loss'), L.tip);
+  assert.deepStrictEqual([T.lnk(r.xiao).q, T.lnk(r.xiao).c], ['no reply', 'bad']);
+  assert.deepStrictEqual([T.lnk(r.camera).t, T.lnk(r.camera).c], ['1 ms · 20% loss', 'warn']);
+  assert.strictEqual(T.lnk(r.base), null);
+  // an end device: one value, the AP's reading of it, bare
+  assert.deepStrictEqual([T.lnk(r.phone).s, T.lnk(r.phone).t], ['-41 dBm', '-41 dBm · 5 ms']);
+  assert.ok(T.lnk(r.phone).tip.startsWith('Signal: base hears phone at -41 dBm\n'),T.lnk(r.phone).tip);
+  let t = T.topo(rows);
+  assert.ok(t.svg.includes('>HaLow<tspan class="lq" data-v="s"> · -61/-58 dBm</tspan>'), 'signal after the connection name');
+  assert.ok(t.svg.includes('data-v="q">4 ms<') && t.svg.includes('<g class="lk bad"') && t.svg.includes('>no reply<'));
+  assert.ok(t.svg.includes('data-v="t">-41 dBm · 5 ms<'), 'an end device: the fourth line of its box');
+  assert.ok(t.svg.includes('class="s lq warn"'), 'lost pings colour the camera\'s line');
+  assert.strictEqual((t.svg.match(/data-rk=/g) || []).length, rows.length, 'links carry no data-rk');
+  assert.ok(t.svg.includes('>Ethernet<'), 'the WAN link label');
+  assert.ok(t.lv.length > 0 && !t.key.includes('dBm') && !t.key.includes('lk bad'), 'the key leaves the values out');
+  // box heights: the Internet box and the units as without link status, end devices one line taller
+  const hOf = name => { const m = t.svg.match(new RegExp('<rect width="\\d+" height="(\\d+)" rx="6"/><text x="8" y="15" class="b">' + name + '<')); assert.ok(m, name); return +m[1]; };
+  assert.deepStrictEqual(['Internet', 'base', 'dd60', 'phone', 'camera'].map(hOf), [46, 46, 46, 58, 58]);
+  assert.ok(!/<text[^>]*class="b">Internet<\/text>(?:(?!<\/g>).)*data-v="t"/.test(t.svg), 'no fourth line in the Internet box');
+  // only the values change: same key (patched in place), another map
+  k.units[1].up_rssi = -63; k.units[1].up_rtt_ms = 9; k.units[2].up_loss = 20; k.units[2].up_rtt_ms = 41; k.devices[2].rtt_ms = 7;
+  const t2 = T.topo(T.devRows(k, [], false, 'eth').rows);
+  assert.strictEqual(t2.key, t.key);
+  assert.ok(t2.svg !== t.svg && t2.svg.includes('-63/-58 dBm') && t2.svg.includes('41 ms · 20% loss') && t2.lv.length === t.lv.length);
+  // a child that sends no reading of its own (older child firmware, or not known yet): the AP side keeps its slot
+  const k3 = JSON.parse(JSON.stringify(k));
+  k3.units[1].up_rssi = null;
+  const r3 = by(T.devRows(k3, [], false, 'eth').rows), L3 = T.lnk(r3.dd60);
+  assert.deepStrictEqual([r3.dd60.lr, r3.dd60.ra, L3.s, L3.t], [null, -58, '—/-58 dBm', '—/-58 dBm · 9 ms']);
+  assert.ok(L3.tip.startsWith('Signal: base hears dd60 at -58 dBm\n'),L3.tip);
+  const t3 = T.topo(T.devRows(k3, [], false, 'eth').rows);
+  assert.ok(t3.svg.includes('>HaLow<tspan class="lq" data-v="s"> · —/-58 dBm</tspan>') && t3.key === t.key, 'the same map, patched');
+  // older firmware: no link fields, the map is drawn as before (one-line labels, no slots), even with RSSI known
+  const old = JSON.parse(JSON.stringify(k));
+  old.units.forEach(u => ['up_rssi', 'up_rtt_ms', 'up_loss', 'up_age_s'].forEach(f => delete u[f]));
+  old.devices.forEach(d => { delete d.rtt_ms; delete d.loss; });
+  ({ rows } = T.devRows(old, [], false, 'eth'));
+  assert.ok(rows.every(x => !x.lk && T.lnk(x) === null));
+  t = T.topo(rows);
+  assert.ok(!/class="lq|class="lk|data-l=|dBm/.test(t.svg) && t.key === t.svg && t.lv.length === 0);
+  assert.ok(t.svg.includes('<text x="') && /y="\d+" style="fill:var\(--cH\)">HaLow<\/text>/.test(t.svg));
+  // a mesh point: the parent's entry for it has the AP side; without one, its own mesh link (from /api/status peers)
+  const m = { self: 'A', units: [U('BASE', '', '02:00:00:00:00:01'), U('A', 'BASE', '02:00:00:00:00:0a', 1, up(-50, 8, 0, 1))],
+    devices: [D('BASE', 'halow', '02:00:00:00:00:0a', 'A', 'router', { rssi: -53, rtt_ms: 7, loss: 0 })] };
+  const pr = [{ mac: '02:00:00:00:00:01', rssi: -51, rx_bytes: 1, tx_ok: 1, tx_fail: 0 }];
+  r = by(T.devRows(m, pr, true, 'halow').rows);
+  assert.deepStrictEqual([r.A.rssi, r.A.lr, r.A.ra, r.A.rtt, r.A.pg.length], [-53, -50, -53, 8, 2]);
+  m.devices = [];
+  r = by(T.devRows(m, pr, true, 'halow').rows);
+  assert.deepStrictEqual([r.A.rssi, r.A.lr, r.A.ra, r.A.pg.length], [-51, -50, null, 1], 'its own reading is not the AP side');
+  delete m.units[1].up_rssi;
+  r = by(T.devRows(m, pr, true, 'halow').rows);
+  assert.deepStrictEqual([r.A.lr, r.A.ra, T.lnk(r.A).s], [-51, null, '-51/— dBm'], 'no up_rssi: its peer reading, in the remote slot');
+  assert.ok(T.lnk(r.A).tip.startsWith('Signal: A hears BASE at -51 dBm\n'),T.lnk(r.A).tip);
 });
 
 console.log('clients_table_test: ' + n + ' groups passed');

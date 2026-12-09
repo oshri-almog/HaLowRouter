@@ -34,6 +34,7 @@ struct netif;
 int netLanOfNetif(const struct netif *n);   // LAN index (ClientIf) of an active LAN netif, -1 otherwise
 bool netIsWanNetif(const struct netif *n);
 bool netLanUp(int lan);                     // LAN interface configured, started and addressed
+struct netif *netLanNetif(int lan);         // tcpip (link probes): that active LAN's netif, nullptr if none
 uint32_t netWanGateway();                   // WAN gateway (network order), 0 while the WAN is down
 bool netWanMac(uint8_t mac[6]);             // MAC address of the WAN interface
 
@@ -45,6 +46,10 @@ bool netUplinkLinked(WanIf w);              // connected with an address (netWan
 bool netIsUplinkNetifT(const struct netif *n);   // tcpip: n is a configured uplink's netif (g_ulNif)
 void netSetActiveWan(WanIf w);              // loop task: the uplink routing and the WAN functions use
 WanIf netActiveWan();
+// loop task: this unit's own reading of its parent over the active uplink, in dBm (-127..-1):
+// the HaLow station's RSSI of its AP, a mesh point's RSSI of gwMac (the gateway's ARP entry, a
+// direct peer only; nullptr = unknown), the Wi-Fi client's RSSI. 0 = unknown, or a wired uplink.
+int8_t netUplinkRssi(const uint8_t *gwMac);
 void netApplyRoutingCbThunk(void *);        // tcpip: one routing pass (default route, NAPT, DNS)
 void netScheduleRouting();                  // any task but tcpip: a routing pass soon (never blocks)
 void netCountCbFail();                      // a tcpip post that failed and is retried (routing.cb_fail)

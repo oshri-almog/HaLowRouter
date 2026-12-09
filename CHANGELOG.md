@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Link status on the Clients map**: each link shows its ping time and, for wireless links, the
+  signal from both ends, written "remote/AP": `-61/-58 dBm` is how the remote router hears its AP,
+  then how the AP hears the remote; `—` stands for a side that is not known, and an end device shows
+  the one value its router measures. Loss is shown next to the ping time, weak or lossy links are
+  coloured, and a link that gets no reply is dashed (many devices simply don't answer pings). The
+  device table has new *Signal (both sides)* and *Ping* columns, hidden with older firmware. Values
+  update in place every 4 s, so tooltips and focus stay put.
+- **Link probing** (`linkprobe.cpp`): while someone watches (`GET /api/clients?watch=1`, sent by the
+  Clients page and SegAP's network map; 60 s per request), each unit pings its live local devices,
+  child routers and USB host included, and its uplink gateway: one 16-byte echo every 5 s per target,
+  at most 10 a second, nothing while a HaLow scan has the station off channel. Results are the latest
+  RTT and the loss over the last 8 echoes and expire after 30 s. The watch is passed to the other units
+  over the clients-sharing protocol, so the whole network measures while one viewer looks. A unit that
+  is never watched sends nothing and allocates nothing.
+- `/api/clients`: units gain `up_rssi` (the unit's own reading of its parent: HaLow station, mesh
+  point when the gateway is a direct peer, Wi-Fi client), `up_rtt_ms`, `up_loss` and `up_age_s`;
+  devices gain `rtt_ms` and `loss`. `null` is unknown.
+- Clients-sharing protocol (UDP 5356): optional unit keys `lr`, `lt`, `ll`, `lg`, two optional trailing
+  device elements (RTT, loss) and an optional header key `w` (watch seconds left). `"v"` stays 1, and
+  1.5/1.6 units ignore all of it; link values reach a viewer only along units that run this firmware.
+
 ## v1.6.0 (2026-12-08)
 
 > **Downgrading to 1.5.x:** firmware up to 1.5.x refuses a config that names `usb` under `wan`, and

@@ -20,9 +20,16 @@
 //          whole network (minus what the receiver reported itself).
 // Each datagram is a self-contained JSON object of at most 1400 bytes (no IP
 // reassembly on either side); a message is split into up to 16 parts:
-//  {"v":1,"t":"rep"|"net","s":<sender>,"id":<msg id>,"part":i,
-//   "u":[{"n","ip","mac","p","gw","fw","a"}...],
-//   "d":[[mac,ip,iface,host,rssi,unit,flags,age_s]...],"parts":n}
+//  {"v":1,"t":"rep"|"net","s":<sender>,"id":<msg id>,"part":i,["w":s,]
+//   "u":[{"n","ip","mac","p","gw","fw","a"[,"lr","lt","ll","lg"]}...],
+//   "d":[[mac,ip,iface,host,rssi,unit,flags,age_s[,rtt_ms,loss]]...],"parts":n}
+// Link status (linkprobe.h) rides on optional additions that older units ignore, so "v" stays 1:
+//  "w"   seconds someone keeps watching the client list (only while > 0; clamped to 60 on
+//        receive): the receiver watches (probes) too. After {"nr":0, when that is present.
+//  unit  "lr" its RSSI of its parent (-127..-1), "lt" its gateway RTT in ms (0..60000), "ll" the
+//        loss over its last probes (0..100), "lg" their age in s (0..255); each only when known.
+//  dev   [8] the owning unit's RTT to it in ms, [9] the loss (0..100), -1 = unknown; appended
+//        only when one of them is known (old parsers read f[0..7] of >= 8).
 #include "halow_if.h"   // must come first: lwIP struct layout (see netmgr.cpp)
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -46,6 +53,7 @@
 #include "uplinks.h"
 #include "uplink_wrap.h"
 #include "meshgw.h"
+#include "linkprobe.h"
 
 static const char *const kIfName[CIF_COUNT] = {"eth", "wifi", "halow", "usb"};
 const char *clientIfName(uint8_t iface) { return iface < CIF_COUNT ? kIfName[iface] : "?"; }
@@ -110,6 +118,18 @@ static void macStr(const uint8_t *m, char *b) {   // b >= 18 bytes
 static void scpy(char *dst, size_t n, const char *src) {
   strncpy(dst, src ? src : "", n - 1);
   dst[n - 1] = 0;
+}
+
+// Append to the string in b (n bytes in all), cut at n - 1. The entries built with it fit with
+// room to spare (worst case about 220 of 256 bytes).
+static void catf(char *b, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void catf(char *b, size_t n, const char *fmt, ...) {
+  size_t l = strlen(b);
+  if (l + 1 >= n) return;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(b + l, n - l, fmt, ap);
+  va_end(ap);
 }
 
 static void *psAlloc(size_t n) {   // PSRAM first: internal RAM is kept for HaLow / lwIP
@@ -655,6 +675,8 @@ static void txCb(void *arg) {
 // Remote views (loop task)
 // ---------------------------------------------------------------------------
 
+enum : uint8_t { LK_RSSI = 1, LK_RTT = 2, LK_LOSS = 4 };   // link values known (URec / DRec lHas)
+
 struct URec {
   char name[CLIENT_HOST_MAX + 1];
   char parent[CLIENT_HOST_MAX + 1];
@@ -662,6 +684,11 @@ struct URec {
   uint8_t mac[6];
   uint32_t ip, gw;   // WAN address / WAN gateway (network order)
   uint32_t ageS;     // age of the unit's own report when this record was made
+  // the unit's link to its parent, as the unit measures it (linkprobe.h)
+  int8_t lRssi;      // dBm
+  uint8_t lHas, lLoss;
+  uint16_t lRtt;     // ms
+  uint16_t lAgeS;    // age of those values when this record was made
 };
 
 enum : uint8_t { WF_DHCP = 1, WF_ACTIVE = 2, WF_ASSOC = 4 };   // wire device flags
@@ -670,8 +697,10 @@ struct DRec {
   uint8_t mac[6];
   uint8_t iface, flags, unit;   // unit: index into the owner's unit table
   int8_t rssi;                  // 0 = unknown
+  uint8_t lHas, loss;           // the owning unit's probe of it: LK_RTT / LK_LOSS; loss 0..100
   uint32_t ip, ageS;
   char host[CLIENT_HOST_MAX + 1];
+  uint16_t rtt;                 // ms (in the padding after host: the views do not grow)
 };
 
 struct View {
@@ -700,6 +729,7 @@ static View *s_up = nullptr;     // view received from our WAN gateway
 static Stage *s_stage = nullptr;
 static uint16_t s_msgId = 0;
 static uint32_t s_repLastMs = 0;              // last REPORT sent (reportTick), 0 = send now
+static bool s_repKick = false;                // a watch began: REPORT soon, so the parent watches too
 static volatile bool s_upChanged = false;     // clientsUplinkChanged() -> clientsLoop
 // REPORT counters (loop): received with nr 0 / nr 1, NETWORK replies sent; REPORTs sent to an
 // nr-0 / nr-1 destination
@@ -782,6 +812,8 @@ static int mDevFind(uint8_t unit, uint8_t iface, const uint8_t *mac) {
   return -1;
 }
 
+static uint16_t sat16(uint32_t v) { return v > 0xFFFF ? 0xFFFF : (uint16_t)v; }
+
 // Merge one remote view. sub: it is a downstream subtree. Units already in our
 // subtree are skipped when merging the upstream view: our own data is fresher.
 static void mergeView(const View &v, bool sub, uint32_t now) {
@@ -800,9 +832,11 @@ static void mergeView(const View &v, bool sub, uint32_t now) {
       s_mu[k].sub = sub;
       s_mu[k].u = u;
       s_mu[k].u.ageS = u.ageS + dAge;
+      s_mu[k].u.lAgeS = sat16(u.lAgeS + dAge);
     } else if (u.ageS + dAge < s_mu[k].u.ageS) {   // two downstream views know it: newest wins
       s_mu[k].u = u;
       s_mu[k].u.ageS = u.ageS + dAge;
+      s_mu[k].u.lAgeS = sat16(u.lAgeS + dAge);
     }
     map[j] = k;
   }
@@ -841,6 +875,14 @@ static void buildMerged(bool withUp, uint32_t now) {
   me.u.gw = netWanGateway();
   me.u.ip = me.u.gw ? (uint32_t)netWanIp() : 0;
   if (!netWanMac(me.u.mac)) memset(me.u.mac, 0, 6);
+  // our link to the parent while someone watches (linkprobe.h); none of it is in the signature
+  LpResult lr;
+  if ((me.u.lRssi = linkProbeUplinkRssi())) me.u.lHas |= LK_RSSI;
+  if (me.u.gw && linkProbeUplink(lr)) {
+    if (lr.hasRtt) { me.u.lRtt = lr.rttMs; me.u.lHas |= LK_RTT; }
+    if (lr.hasLoss) { me.u.lLoss = lr.lossPct; me.u.lHas |= LK_LOSS; }
+    me.u.lAgeS = sat16(lr.ageS);
+  }
 
   // our own devices
   portENTER_CRITICAL(&s_regMux);
@@ -864,6 +906,10 @@ static void buildMerged(bool withUp, uint32_t now) {
     m.state = r.state;
     m.aid = r.aid;
     m.leaseS = r.leaseMs ? ageMs(now, r.leaseMs) / 1000 : UINT32_MAX;
+    if (r.ip && linkProbeDevice(r.iface, r.mac, r.ip, lr)) {
+      if (lr.hasRtt) { m.d.rtt = lr.rttMs; m.d.lHas |= LK_RTT; }
+      if (lr.hasLoss) { m.d.loss = lr.lossPct; m.d.lHas |= LK_LOSS; }
+    }
   }
 
   if (s_share && s_down) {
@@ -884,7 +930,8 @@ static void buildMerged(bool withUp, uint32_t now) {
   }
 }
 
-// Cheap fingerprint of what a REPORT would carry, minus RSSI and ages.
+// Cheap fingerprint of what a REPORT would carry, minus RSSI, ages and the link values (they
+// change with every probe: in here they would turn the 10 s REPORT into a 2 s one).
 static uint32_t mergedSignature() {
   uint32_t h = 2166136261u;
   auto mix = [&h](const void *p, size_t n) {
@@ -921,6 +968,7 @@ struct PartWriter {
   const char *type;
   uint16_t id;
   bool fan = false;   // header starts {"nr":0, (the digit, byte 6, is set per destination)
+  uint32_t watch = 0; // "w": seconds of watch left, 0 = none (after "nr", which must stay first)
   int cur = -1, cnt = 0;
   bool inD[MAX_PARTS];
   bool overflow = false;
@@ -933,8 +981,10 @@ struct PartWriter {
   bool open(bool dPhase) {
     if (b->n >= MAX_PARTS) { overflow = true; return false; }
     cur = b->n++;
-    int l = snprintf(b->data[cur], DGRAM_MAX, "{%s\"v\":1,\"t\":\"%s\",\"s\":\"%s\",\"id\":%u,\"part\":%d,\"u\":[%s",
-                     fan ? "\"nr\":0," : "", type, cfg.sys.hostname, (unsigned)id, cur, dPhase ? "],\"d\":[" : "");
+    char wk[16] = "";
+    if (watch) snprintf(wk, sizeof(wk), "\"w\":%u,", (unsigned)watch);
+    int l = snprintf(b->data[cur], DGRAM_MAX, "{%s%s\"v\":1,\"t\":\"%s\",\"s\":\"%s\",\"id\":%u,\"part\":%d,\"u\":[%s",
+                     fan ? "\"nr\":0," : "", wk, type, cfg.sys.hostname, (unsigned)id, cur, dPhase ? "],\"d\":[" : "");
     b->len[cur] = l > 0 ? l : 0;
     inD[cur] = dPhase;
     cnt = 0;
@@ -989,6 +1039,7 @@ static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const ch
   w.fan = b->fan;
   w.type = type;
   w.id = ++s_msgId;
+  w.watch = linkProbeWatchLeftS();
   bool skipU[M_UNITS];
   char e[256], ip[16], gw[16], mac[18];
   for (int k = 0; k < s_mun; k++) {
@@ -998,8 +1049,13 @@ static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const ch
     ipStr(u.ip, ip);
     ipStr(u.gw, gw);
     macStr(u.mac, mac);
-    snprintf(e, sizeof(e), "{\"n\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"p\":\"%s\",\"gw\":\"%s\",\"fw\":\"%s\",\"a\":%u}",
+    snprintf(e, sizeof(e), "{\"n\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"p\":\"%s\",\"gw\":\"%s\",\"fw\":\"%s\",\"a\":%u",
              u.name, ip, mac, u.parent, gw, u.fw, (unsigned)u.ageS);
+    if (u.lHas & LK_RSSI) catf(e, sizeof(e), ",\"lr\":%d", u.lRssi);
+    if (u.lHas & LK_RTT) catf(e, sizeof(e), ",\"lt\":%u", (unsigned)u.lRtt);
+    if (u.lHas & LK_LOSS) catf(e, sizeof(e), ",\"ll\":%u", (unsigned)u.lLoss);
+    if (u.lHas) catf(e, sizeof(e), ",\"lg\":%u", (unsigned)(u.lAgeS > 255 ? 255 : u.lAgeS));
+    catf(e, sizeof(e), "}");
     if (!w.add(e, false)) break;
   }
   for (int i = 0; i < s_mdn && !w.overflow; i++) {
@@ -1007,8 +1063,11 @@ static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const ch
     if (skipU[d.unit]) continue;
     ipStr(d.ip, ip);
     macStr(d.mac, mac);
-    snprintf(e, sizeof(e), "[\"%s\",\"%s\",\"%s\",\"%s\",%d,\"%s\",%u,%u]", mac, ip, clientIfName(d.iface), d.host,
+    snprintf(e, sizeof(e), "[\"%s\",\"%s\",\"%s\",\"%s\",%d,\"%s\",%u,%u", mac, ip, clientIfName(d.iface), d.host,
              d.rssi, s_mu[d.unit].u.name, d.flags, (unsigned)d.ageS);
+    if (d.lHas & (LK_RTT | LK_LOSS))
+      catf(e, sizeof(e), ",%d,%d", d.lHas & LK_RTT ? (int)d.rtt : -1, d.lHas & LK_LOSS ? (int)d.loss : -1);
+    catf(e, sizeof(e), "]");
     if (!w.add(e, true)) break;
   }
   w.finish();
@@ -1070,6 +1129,15 @@ static void parsePart(const cJSON *root, View &v) {
       sanitizeFw(jstr(it, "fw"), r.fw, sizeof(r.fw));
       long a = 0;
       r.ageS = jint(cJSON_GetObjectItemCaseSensitive(it, "a"), 0, 864000, &a) ? (uint32_t)a : 0;
+      // optional link values (older units send none: unknown)
+      r.lHas = 0;
+      r.lRssi = 0;
+      r.lRtt = 0;
+      r.lLoss = 0;
+      if (jint(cJSON_GetObjectItemCaseSensitive(it, "lr"), -127, -1, &a)) { r.lRssi = (int8_t)a; r.lHas |= LK_RSSI; }
+      if (jint(cJSON_GetObjectItemCaseSensitive(it, "lt"), 0, 60000, &a)) { r.lRtt = (uint16_t)a; r.lHas |= LK_RTT; }
+      if (jint(cJSON_GetObjectItemCaseSensitive(it, "ll"), 0, 100, &a)) { r.lLoss = (uint8_t)a; r.lHas |= LK_LOSS; }
+      r.lAgeS = r.lHas && jint(cJSON_GetObjectItemCaseSensitive(it, "lg"), 0, 255, &a) ? (uint16_t)a : 0;
     }
   }
   const cJSON *d = cJSON_GetObjectItemCaseSensitive(root, "d");
@@ -1097,6 +1165,10 @@ static void parsePart(const cJSON *root, View &v) {
     r.rssi = jint(f[4], -127, 0, &x) ? (int8_t)x : 0;
     r.flags = jint(f[6], 0, 255, &x) ? (uint8_t)(x & (WF_DHCP | WF_ACTIVE | WF_ASSOC)) : 0;
     r.ageS = jint(f[7], 0, 864000, &x) ? (uint32_t)x : 0;
+    if (cJSON_GetArraySize(it) >= 10) {   // optional link values, -1 = unknown
+      if (jint(cJSON_GetArrayItem(it, 8), 0, 60000, &x)) { r.rtt = (uint16_t)x; r.lHas |= LK_RTT; }
+      if (jint(cJSON_GetArrayItem(it, 9), 0, 100, &x)) { r.loss = (uint8_t)x; r.lHas |= LK_LOSS; }
+    }
     v.dev[v.nDev++] = r;
   }
 }
@@ -1163,6 +1235,11 @@ static void handleDatagram(const RxSlot &rx, uint32_t now) {
   if (ok && type == 1) ok = rx.role != ROLE_WAN && netIsLanClient(IPAddress(rx.src));
   if (ok && type == 2) ok = rx.role == ROLE_WAN && rx.src == netWanGateway();
   if (!ok) { cJSON_Delete(root); return; }
+  // someone watches the client list on a neighbouring unit: probe our links too (clamped to
+  // 60 s; our own watch coming back never extends it, see linkProbeWatchLeftS)
+  long wv = 0;
+  if (jint(cJSON_GetObjectItemCaseSensitive(root, "w"), 1, 1e9, &wv) && linkProbeWatch(wv > 60 ? 60 : (uint32_t)wv))
+    s_repKick = true;
 
   Stage *st = nullptr;
   for (int i = 0; i < STAGES && !st; i++)
@@ -1223,7 +1300,7 @@ static void reportTick(uint32_t now) {
   buildMerged(false, now);
   uint32_t sig = mergedSignature();
   bool due = !s_repLastMs || gw != lastGw || dst != lastDst || now - s_repLastMs >= REPORT_MS ||
-             (sig != lastSig && now - s_repLastMs >= REPORT_MIN_MS);
+             ((sig != lastSig || s_repKick) && now - s_repLastMs >= REPORT_MIN_MS);
   if (!due) return;
   if (n > 0 ? sendMergedTo(d, nr, n, "rep", nullptr, true) : sendMerged(gw, "rep", nullptr, true)) {
     if (n <= 0) s_repTx++;
@@ -1233,6 +1310,7 @@ static void reportTick(uint32_t now) {
     }
   }
   s_repLastMs = now ? now : 1;
+  s_repKick = false;
   lastSig = sig;
   lastGw = gw;
   lastDst = dst;
@@ -1335,13 +1413,16 @@ void clientsReportStats(uint32_t out[5]) {
   out[4] = s_repTxNr;
 }
 
-String clientsJson() {
+String clientsJson(bool watch) {
   if (!s_mu) return "{\"self\":\"\",\"share\":false,\"units\":[],\"devices\":[]}";
+  // GET /api/clients?watch=1 is a viewer: the link probes run while it is polled (and for 60 s
+  // after). Without it the link fields are whatever is still fresh, and nothing is probed.
+  if (watch && linkProbeWatch(60)) s_repKick = true;
   uint32_t now = millis();
   buildMerged(true, now);
   String o;
-  o.reserve(160 + s_mun * 170 + s_mdn * 260);
-  char b[400], ip[16], gw[16], mac[18];
+  o.reserve(160 + s_mun * 240 + s_mdn * 290);
+  char b[512], ip[16], gw[16], mac[18];
   snprintf(b, sizeof(b), "{\"self\":\"%s\",\"share\":%s,\"units\":[", cfg.sys.hostname, s_share ? "true" : "false");
   o += b;
   for (int k = 0; k < s_mun; k++) {
@@ -1349,8 +1430,17 @@ String clientsJson() {
     ipStr(u.ip, ip);
     ipStr(u.gw, gw);
     macStr(u.mac, mac);
-    snprintf(b, sizeof(b), "%s{\"name\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"parent\":\"%s\",\"gw\":\"%s\",\"fw\":\"%s\",\"self\":%s,\"age_s\":%u}",
-             k ? "," : "", u.name, ip, mac, u.parent, gw, u.fw, s_mu[k].self ? "true" : "false", (unsigned)u.ageS);
+    // the unit's link to its parent, as the unit measured it (null: unknown, or an older unit)
+    char ur[8] = "null", ut[8] = "null", ul[8] = "null", ug[8] = "null";
+    if (u.lHas & LK_RSSI) snprintf(ur, sizeof(ur), "%d", u.lRssi);
+    if (u.lHas & LK_RTT) snprintf(ut, sizeof(ut), "%u", (unsigned)u.lRtt);
+    if (u.lHas & LK_LOSS) snprintf(ul, sizeof(ul), "%u", (unsigned)u.lLoss);
+    if (u.lHas) snprintf(ug, sizeof(ug), "%u", (unsigned)u.lAgeS);
+    snprintf(b, sizeof(b),
+             "%s{\"name\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"parent\":\"%s\",\"gw\":\"%s\",\"fw\":\"%s\",\"self\":%s,\"age_s\":%u,"
+             "\"up_rssi\":%s,\"up_rtt_ms\":%s,\"up_loss\":%s,\"up_age_s\":%s}",
+             k ? "," : "", u.name, ip, mac, u.parent, gw, u.fw, s_mu[k].self ? "true" : "false", (unsigned)u.ageS, ur, ut,
+             ul, ug);
     o += b;
   }
   o += "],\"devices\":[";
@@ -1365,13 +1455,16 @@ String clientsJson() {
     if (m.aid) snprintf(aid, sizeof(aid), "%u", m.aid);
     if (m.leaseS != UINT32_MAX) snprintf(lease, sizeof(lease), "%u", (unsigned)m.leaseS);
     const char *state = m.state == 2 ? "\"authorized\"" : m.state == 1 ? "\"associated\"" : "null";
+    char rtt[8] = "null", loss[8] = "null";   // the owning unit's probe of it
+    if (d.lHas & LK_RTT) snprintf(rtt, sizeof(rtt), "%u", (unsigned)d.rtt);
+    if (d.lHas & LK_LOSS) snprintf(loss, sizeof(loss), "%u", (unsigned)d.loss);
     snprintf(b, sizeof(b),
              "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"iface\":\"%s\",\"host\":\"%s\",\"rssi\":%s,\"noise\":%s,\"state\":%s,"
              "\"aid\":%s,\"unit\":\"%s\",\"kind\":\"%s\",\"dhcp\":%s,\"active\":%s,\"last_seen_s\":%u,\"lease_s\":%s,"
-             "\"local\":%s}",
+             "\"local\":%s,\"rtt_ms\":%s,\"loss\":%s}",
              i ? "," : "", mac, ip, clientIfName(d.iface), d.host, rssi, noise, state, aid, s_mu[d.unit].u.name,
              m.router ? "router" : "client", d.flags & WF_DHCP ? "true" : "false", d.flags & WF_ACTIVE ? "true" : "false",
-             (unsigned)d.ageS, lease, m.local ? "true" : "false");
+             (unsigned)d.ageS, lease, m.local ? "true" : "false", rtt, loss);
     o += b;
   }
   o += "]}";
@@ -1440,6 +1533,18 @@ void clientsLoop() {
   regExpire(now);
   if (tick % 2 == 0) refreshAssoc(now);
   if (tick % 5 == 0 || tick == 2) tcpip_callback(scanCb, nullptr);   // DHCP hooks + ARP
+  // link probes while watched: the live local devices with an address (child routers and the
+  // USB host among them); before the REPORT, so it carries this second's results
+  if (linkProbeWant(now)) {
+    portENTER_CRITICAL(&s_regMux);
+    memcpy(s_regSnap, s_reg, sizeof(s_reg));
+    portEXIT_CRITICAL(&s_regMux);
+    for (int i = 0; i < REG_MAX; i++) {
+      const Dev &d = s_regSnap[i];
+      if (d.used && d.ip && devActive(d, now)) linkProbeTarget(d.iface, d.mac, d.ip);
+    }
+  }
+  linkProbeLoop(now);
   if (s_share) reportTick(now);
   if (tick % 2 == 1) rebuildDns(now);
 }

@@ -55,7 +55,8 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 .pwwrap{display:flex;gap:6px;max-width:360px}.pwwrap input{flex:1}
 .pwwrap button{padding:0 10px}
 .hide{display:none!important}
-#clTopo svg{display:block;font-size:11.5px}#clTopo path{fill:none;stroke-width:2}#clTopo .bus{stroke:var(--mut)}#clTopo svg>text{font-size:10.5px}
+#clTopo svg{display:block;font-size:11.5px}#clTopo path{fill:none;stroke-width:2}#clTopo .bus{stroke:var(--mut)}#clTopo .lk text,#clTopo svg>text{font-size:10.5px}
+#clTopo .lq{fill:var(--mut)}#clTopo .lk.warn .lq,#clTopo .lq.warn{fill:var(--warn)}#clTopo .lk.bad .lq,#clTopo .lq.bad{fill:var(--bad)}#clTopo .lk.bad path:not(.hit){stroke-dasharray:5 4}#clTopo .hit{stroke:transparent;stroke-width:12;pointer-events:stroke}
 .tn rect{fill:var(--card);stroke:var(--line);stroke-width:1.5}.tn.rt rect{stroke:var(--acc)}.tn.me rect,.sw.me{fill:var(--acc2);background:var(--acc2);stroke:var(--acc);stroke-width:3}
 .tn text{fill:var(--fg)}.tn .b{font-weight:600}.tn .s{font-size:10.5px}.tn[data-rk]{cursor:pointer}.tn:focus{outline:none}.tn[data-rk]:hover rect,.tn:focus rect{stroke:var(--acc);stroke-width:2.5}
 .lg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--mut);margin-top:8px}.sw{display:inline-block;width:14px;height:4px;border-radius:2px;vertical-align:middle;margin-right:5px}.sw.me{height:10px;border:2px solid var(--acc)}
@@ -125,7 +126,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 <section id="p-clients" class="hide">
  <h2>Clients &amp; Leases</h2>
  <div class="card"><h3>Network map</h3><div class="tw" id="clTopo"></div>
-  <div class="lg"><span><i class="sw" style="background:var(--cH)"></i>HaLow</span><span><i class="sw" style="background:var(--cM)"></i>HaLow mesh</span><span><i class="sw" style="background:var(--cW)"></i>Wi-Fi 2.4 GHz</span><span><i class="sw" style="background:var(--cE)"></i>Ethernet</span><span><i class="sw" style="background:var(--cU)"></i>USB</span><span><i class="sw me"></i>this unit</span><span>Click a box to find it in the table.</span></div></div>
+  <div class="lg"><span><i class="sw" style="background:var(--cH)"></i>HaLow</span><span><i class="sw" style="background:var(--cM)"></i>HaLow mesh</span><span><i class="sw" style="background:var(--cW)"></i>Wi-Fi 2.4 GHz</span><span><i class="sw" style="background:var(--cE)"></i>Ethernet</span><span><i class="sw" style="background:var(--cU)"></i>USB</span><span><i class="sw me"></i>this unit</span><span class="hide" id="clLk">Links: signal in dBm as a router hears its AP / as the AP hears the router (—: not known), on an end device as its router hears it, then the ping time; <span class="warn">weak signal (below -80 dBm), slow reply (200 ms or more) or lost pings</span>; <span class="down">dashed: no reply</span></span><span>Click a box to find it in the table.</span></div></div>
  <div class="card"><h3>All devices</h3><p class="bar" id="clDevBar"></p><div class="tw"><table id="clDev"></table></div>
   <p class="mut hide" id="clShareOff">Client-list sharing is off on this unit, so only its own devices are listed (setting on the <a href="#" onclick="go('dhcp');return false">DHCP &amp; DNS</a> page).</p></div>
  <div class="card"><h3>DHCP leases</h3><div class="tw"><table id="clLeases"></table></div></div>
@@ -705,7 +706,7 @@ async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=
  if(page==='usb'){usbOwn();$('#usbLive').innerHTML=$('#stUsb').innerHTML;if(uw)$('#usbHosts').innerHTML='';else table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
  $('#stBaseCard').classList.toggle('hide',!b);if(b)renderBases(b);$('#stMeshCard').classList.toggle('hide',!(hm&&(hm.multi||hm.gws&&hm.gws.length)));if(hm&&hm.gws)renderMesh(hm);
  table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
- if(page==='clients'){try{K=await api('/api/clients')}catch(e){K=null}renderClients(1)}}
+ if(page==='clients'){try{K=await api('/api/clients?watch=1')}catch(e){K=null}renderClients(1)}}
 // Overview with several uplinks in use: their states and probe results, and "Use now" (until the next restart)
 function renderUpl(){const w=S.wan,ul=S.uplinks||[];
  $('#stUplMsg').innerHTML=(w.pinned?`<p class="warn">Pinned to ${ifName[w.pinned]}. <a href="#" onclick="useUl('auto');return false">Back to automatic</a></p>`:'')+(ul.some(x=>x.same_subnet)?'<p class="warn">Two uplinks are in the same subnet: hosts in it may be reached through either of them.</p>':'');
@@ -759,16 +760,30 @@ function sortRows(rows,c,d){const e=v=>v==null||v===''||c.t==='ip'&&ipNum(v)==nu
 function rowOk(r,cols,F){return cols.every(c=>{const f=F[c.k];if(!f)return true;const v=c.f(r);return!f.ex.has(v)&&(!f.q||v.toLowerCase().includes(f.q.toLowerCase()))})}
 // connection methods: colours of the map, its legend and the Connection column
 const MC={'HaLow':'--cH','HaLow mesh':'--cM','Wi-Fi 2.4 GHz':'--cW','Ethernet':'--cE','USB':'--cU'};
+// link status of a row's link to its parent (devRows): s signal, q ping, t both, c quality ('warn', 'bad': no reply), tip;
+// null when nothing is known, and for rows from older firmware (no link fields: lk). A unit's signals read "remote/AP":
+// lr as the unit hears its AP, ra as the AP hears the unit, with — for a side not known. An end device has only ra (as
+// its unit hears it): one value. pg: the pings, the first one is shown
+function lnk(r){const w=[r.lr,r.ra].filter(v=>v!=null),g=r.lk&&r.pg[0];if(!r.lk||!w.length&&!g)return null;
+ const h=r.host||r.mac||'?',a=r.thru||'the gateway',l=g?g[3]:null,s=!w.length?'':(r.u?(r.lr??'—')+'/'+(r.ra??'—'):w.join('/'))+' dBm',
+  q=g?[l>=100?'no reply':g[2]!=null?g[2]+' ms':'',l>0&&l<100?l+'% loss':''].filter(Boolean).join(' · '):'',
+  tip=[r.lr!=null&&r.ra!=null?`Signal ${s}: ${h} hears ${a} at ${r.lr}, ${a} hears ${h} at ${r.ra}`:r.lr!=null?`Signal: ${h} hears ${a} at ${r.lr} dBm`:r.ra!=null?`Signal: ${a} hears ${h} at ${r.ra} dBm`:'',
+   ...r.pg.map(([f,to,t,l,ag])=>`Ping from ${f} to ${to}: `+(l>=100?'no reply':(t!=null?t+' ms':'')+(l!=null?(t!=null?', ':'')+l+'% loss':''))+(ag!=null?', '+ag+' s ago':''))];
+ return{s,q,t:[s,q].filter(Boolean).join(' · '),c:l>=100?'bad':l>0||g&&g[2]>=200||w.length&&Math.min(...w)<-80?'warn':'',tip:tip.filter(Boolean).join('\n')}}
 // columns: n title, t sort type ('num' | 'ip' | 'mac' | text), f text (filter values), s sort key, h cell HTML, a always shown;
 // live values (ages, RSSI, byte counts) filter by range, or a ticked-off value would be back on the next refresh
-const AB=s=>s==null?'':s<60?'< 1 min':s<300?'1 to 5 min':s<3600?'5 to 60 min':'over 1 h';
+const AB=s=>s==null?'':s<60?'< 1 min':s<300?'1 to 5 min':s<3600?'5 to 60 min':'over 1 h',
+ RB=v=>v==null?'':v>=-60?'-60 dBm or better':v>=-75?'-61 to -75 dBm':'below -75 dBm',sg=r=>r.lr!=null&&r.ra!=null?Math.min(r.lr,r.ra):null;
 const DCOLS=[{k:'host',n:'Hostname',a:1,h:r=>r.host?hostLink(r.host)+cpBtn(r.host):''},
  {k:'type',n:'Type',a:1,f:r=>r.router?'router':'device',h:r=>r.router?'<span class="pill">router</span>'+(r.self?' <span class="pill ok">this unit</span>':''):'device'},
  {k:'conn',n:'Connection',a:1,f:r=>r.conn||(r.u&&!r.thru?'top of the network':''),h:r=>r.conn?`<i class="sw" style="background:var(${MC[r.conn]||'--mut'})"></i>`+esc(r.conn):`<span class="mut">${r.u&&!r.thru?'top of the network':''}</span>`},
  {k:'thru',n:'Connected through',a:1,h:r=>esc(r.thru)+(r.me?' <span class="mut">(this unit)</span>':'')},
  {k:'ip',n:'IP',t:'ip',a:1,h:r=>cpCell(r.ip)},{k:'mac',n:'MAC',t:'mac',a:1,h:r=>cpCell(r.mac)},
  {k:'state',n:'State'},{k:'aid',n:'AID',t:'num'},
- {k:'rssi',n:'RSSI',t:'num',f:r=>r.rssi==null?'':r.rssi>=-60?'-60 dBm or better':r.rssi>=-75?'-61 to -75 dBm':'below -75 dBm',h:r=>r.rssi!=null?r.rssi+' dBm':''},{k:'noise',n:'Noise',t:'num',f:r=>r.noise!=null?r.noise+' dBm':''},
+ {k:'rssi',n:'RSSI',t:'num',f:r=>RB(r.rssi),h:r=>r.rssi!=null?r.rssi+' dBm':''},{k:'noise',n:'Noise',t:'num',f:r=>r.noise!=null?r.noise+' dBm':''},
+ {k:'sig',n:'Signal (both sides)',t:'num',s:sg,f:r=>RB(sg(r)),h:r=>sg(r)!=null?`<span title="${esc(`as ${r.host||'the device'} hears ${r.thru||'its AP'} / as ${r.thru||'the AP'} hears it`)}">${r.lr}/${r.ra} dBm</span>`:''},
+ {k:'ping',n:'Ping',t:'num',s:r=>r.loss>=100?1e9:r.rtt,f:r=>r.loss>=100?'no reply':r.rtt==null?'':r.rtt<10?'< 10 ms':r.rtt<50?'10 to 50 ms':r.rtt<200?'50 to 200 ms':'over 200 ms',
+  h:r=>r.loss>=100||r.rtt!=null?`<span title="${esc('from '+r.pg[0][0]+' to '+r.pg[0][1])}">`+(r.loss>=100?'<span class="down">no reply</span>':r.rtt+' ms'+(r.loss?` <span class="warn">${r.loss}% loss</span>`:''))+'</span>':''},
  {k:'rx',n:'RX bytes',t:'num',f:r=>r.rx==null?'':r.rx<1e6?'< 1 MB':r.rx<1e8?'1 to 100 MB':'over 100 MB',h:r=>r.rx!=null?bytes(r.rx):''},
  {k:'tx',n:'TX ok / fail',t:'num',s:r=>r.txf,f:r=>r.tx?r.txf?'with failures':'no failures':'',h:r=>esc(r.tx||'')},{k:'fw',n:'Firmware'},
  {k:'seen',n:'Last seen',t:'num',f:r=>AB(r.seen),h:r=>r.seen!=null?`<span class="dot ${r.act?'on':''}"></span>`+ago(r.seen):''},
@@ -790,6 +805,14 @@ function devRows(k,peers,mesh,w){const all=k.devices.slice();
    conn:d?conn(d):u.self&&w&&w!=='none'?w==='halow'?mesh?'HaLow mesh':'HaLow':ifName[w]||w:'',thru:u?u.parent||'':d.unit,ip:(u&&u.ip)||(d&&d.ip)||'',
    mac:(d&&!(u&&d.unit!==u.parent)&&d.mac)||(u&&u.mac)||'',fw:u&&u.fw||'',rep:u&&!u.self?u.age_s:null};
   if(d)Object.assign(o,{state:d.state||'',aid:d.aid,rssi:d.rssi,noise:d.noise,rx:p?p.rx_bytes:null,tx:p?p.tx_ok+' / '+p.tx_fail:'',txf:p?p.tx_fail:null,seen:d.last_seen_s,act:d.active});
+  // link status (lnk), from the fields older firmware does not send (lk): lr the unit's own reading of its parent, ra the
+  // parent's reading of it (or a unit's of its device), pg the pings [from, to, ms, loss %, age s], the unit's own first.
+  // This mesh point's own link (own: the parent sent no entry for it): d is its own reading of the parent
+  const own=u&&u.self&&p,e=own?null:d,has=(x,...f)=>!!x&&f.some(n=>n in x);
+  if(o.lk=has(u,'up_rssi','up_rtt_ms','up_loss')||has(e,'rtt_ms','loss')){o.lr=u?u.up_rssi??(own?d.rssi??null:null):null;o.ra=e?e.rssi??null:null;o.pg=[];
+   if(u&&(u.up_rtt_ms!=null||u.up_loss!=null))o.pg.push([o.host,o.thru||'the gateway',u.up_rtt_ms??null,u.up_loss??null,u.up_age_s??null]);
+   if(e&&(e.rtt_ms!=null||e.loss!=null))o.pg.push([e.unit,o.host||e.mac,e.rtt_ms??null,e.loss??null,null]);
+   o.rtt=o.pg.length?o.pg[0][2]:null;o.loss=o.pg.length?o.pg[0][3]:null}
   o.me=!!o.thru&&o.thru===k.self;return o};
  const used=new Set,is=(u,d)=>!used.has(d)&&d.kind==='router'&&d.unit!==u.name&&(u.mac&&d.mac===u.mac||d.host===u.name),
   link=u=>{if(!u.parent)return;const pu=k.units.find(x=>x.name===u.parent);return dv.find(d=>is(u,d)&&d.unit===u.parent)||u.self&&pu&&dv.find(d=>peerOf(d)&&is(pu,d))};
@@ -805,30 +828,46 @@ function selIn(el){const s=getSelection();return!!s&&!s.isCollapsed&&s.rangeCoun
 function renderClients(auto){if(!S)return;const k=K&&Array.isArray(K.devices)?K:clientsFallback();
  $('#clShareOff').classList.toggle('hide',k.share!==false);
  const{rows,dv}=devRows(k,S.halow.peers||[],/^mesh/.test(S.halow.mode),S.wan&&S.wan.iface);
- const t=topo(rows),el=$('#clTopo');if(el._h!==t.svg){const f=!el._h;el.innerHTML=el._h=t.svg;const m=f&&el.querySelector('.me');if(m){const r=m.getBoundingClientRect(),e=el.getBoundingClientRect();el.scrollLeft+=r.left+r.width/2-e.left-e.width/2}}   // the map opens on this unit
+ const t=topo(rows),el=$('#clTopo');if(el._k!==t.key){const f=!el._k;el.innerHTML=t.svg;el._k=t.key;const m=f&&el.querySelector('.me');if(m){const r=m.getBoundingClientRect(),e=el.getBoundingClientRect();el.scrollLeft+=r.left+r.width/2-e.left-e.width/2}}   // the map opens on this unit
+ else if(el._h!==t.svg)lvSet(el,t.lv);   // only link values changed: a tooltip, the focus and the scroll position stay
+ el._h=t.svg;$('#clLk').classList.toggle('hide',!t.lv.length);
  DR=t.ord;DC=DCOLS.filter(c=>c.a||DF[c.k]||DR.some(r=>c.f(r)!==''));renderDev(auto);
  const L=$('#clLeases'),lk=fkGet(L);if(auto&&selIn(L))return;
  table('#clLeases',['Interface','Hostname','MAC','IP','Connected through','Last DHCP'],dv.filter(d=>d.dhcp).map(d=>[esc(ifName[d.iface]||d.iface),hostCell(d),cpCell(d.mac),cpCell(d.ip)||'—',through(k,d),d.lease_s!=null?ago(d.lease_s):'—']),'No leases yet');fkTag(L);fkSet(L,lk)}
-// Network map: units in a tree (Internet on top), each unit's end devices in a column below it; ord = rows in map order
-function topo(rows){const SW=170,BW=152,BH=46,LV=92,DH=54,P=8,un=new Map,kids=new Map,E=[],N=[],ord=[],done=new Set,mid=LV-(LV-BH)/2;let maxY=0,x=0;
+// Network map: units in a tree (Internet on top), each unit's end devices in a column below it; ord = rows in map order.
+// With link status (lnk) each link gets a second label line and each end device (not the Internet box) a fourth line. Those values sit in
+// slots (lv): key is the map without them, so a refresh that changes only them patches the map (lvSet) instead of
+// rebuilding it. Without link status (older firmware) the map is drawn as before.
+function topo(rows){const KL=new Map(rows.map(r=>[r,lnk(r)])),on=[...KL.values()].some(Boolean),SW=170,BW=152,BH=46,LV=on?106:92,LB=on?BH+12:BH,DH=LB+8,P=8,
+  un=new Map,kids=new Map,E=[],N=[],ord=[],done=new Set,lv=[],mid=LV-(LV-BH)/2,V=(i,f)=>`\x01${i}${f}\x01`,sl=v=>lv.push(v)-1;let maxY=0,maxX=0,x=0;
  rows.forEach(r=>{if(r.u)un.set(r.host,r)});
  rows.forEach(r=>{if(!r.thru||r.thru===r.host&&r.u)return;if(!un.has(r.thru))un.set(r.thru,{u:1,router:1,host:r.thru,thru:'',ip:'',conn:'',rk:''});(kids.get(r.thru)||kids.set(r.thru,[]).get(r.thru)).push(r)});
  const col=r=>`var(${MC[r.conn]||'--mut'})`,cut=s=>s.length>21?s.slice(0,20)+'…':s,
-  box=(r,cx,y)=>{maxY=Math.max(maxY,y+BH);N.push(`<g class="tn${r.u?' rt':''}${r.self?' me':''}"${r.rk?` tabindex="0" role="button" data-rk="${esc(r.rk)}"`:''} transform="translate(${cx-BW/2},${y})"><title>${esc((r.host||r.mac)+(r.ip?' '+r.ip:'')+(r.conn?' · '+r.conn:''))}</title><rect width="${BW}" height="${BH}" rx="6"/><text x="8" y="15" class="b">${esc(cut(r.host||r.mac||'?'))}</text><text x="8" y="29">${esc(r.ip||'—')}</text><text x="8" y="41" class="s" style="fill:${col(r)}">${esc((r.self?'this unit · ':'')+(r.conn||(r.u?'router':'')))}</text></g>`)},
-  edge=(x1,y1,x2,y2,c,l)=>E.push(`<path d="M${x1} ${y1}V${y1+mid-BH}H${x2}V${y2}" style="stroke:${c}"/>`+(l?`<text x="${x2+5}" y="${y2-6}" style="fill:${c}">${esc(l)}</text>`:'')),
+  box=(r,cx,y)=>{const lf=on&&!r.u&&!!r.rk,bh=lf?LB:BH,tt=(r.host||r.mac)+(r.ip?' '+r.ip:'')+(r.conn?' · '+r.conn:''),k=KL.get(r),i=on&&r.rk?sl({t:k?k.t:'',c:k?k.c:'',tip:tt+(k?'\n'+k.tip:'')}):-1;maxY=Math.max(maxY,y+bh);
+   N.push(`<g class="tn${r.u?' rt':''}${r.self?' me':''}"${r.rk?` tabindex="0" role="button" data-rk="${esc(r.rk)}"`:''}${i<0?'':` data-l="${i}"`} transform="translate(${cx-BW/2},${y})"><title>${i<0?esc(tt):V(i,'tip')}</title><rect width="${BW}" height="${bh}" rx="6"/><text x="8" y="15" class="b">${esc(cut(r.host||r.mac||'?'))}</text><text x="8" y="29">${esc(r.ip||'—')}</text><text x="8" y="41" class="s" style="fill:${col(r)}">${esc((r.self?'this unit · ':'')+(r.conn||(r.u?'router':'')))}</text>`+
+    (lf&&i>=0?`<text x="8" y="53" class="s lq${V(i,'c')}" data-q="s lq" data-v="t">${V(i,'t')}</text>`:'')+'</g>')},
+  // a link (with link status: grouped with its values; no data-rk, the boxes are the rows)
+  edge=(x1,y1,x2,y2,c,l,r)=>{const d=`M${x1} ${y1}V${y1+mid-BH}H${x2}V${y2}`,k=on&&KL.get(r);if(!on)return E.push(`<path d="${d}" style="stroke:${c}"/>`+(l?`<text x="${x2+5}" y="${y2-6}" style="fill:${c}">${esc(l)}</text>`:''));
+   const i=sl({s:k&&k.s?(l?' · ':'')+k.s:'',q:k?k.q:'',c:k?k.c:'',tip:k?k.tip:''});maxX=Math.max(maxX,x2+5+6*l.length+100);   // room for the values, the same whatever they are
+   E.push(`<g class="lk${V(i,'c')}" data-q="lk" data-l="${i}"><title>${V(i,'tip')}</title><path d="${d}" style="stroke:${c}"/><path d="${d}" class="hit"/><text x="${x2+5}" y="${y2-18}" style="fill:${c}">${esc(l)}<tspan class="lq" data-v="s">${V(i,'s')}</tspan></text><text x="${x2+5}" y="${y2-5}" class="lq" data-v="q">${V(i,'q')}</text></g>`)},
   lay=(n,x0,d)=>{done.add(n);if(n.rk)ord.push(n);const y=P+d*LV,ch=kids.get(n.host)||[],cd=ch.filter(c=>!c.u),cu=ch.filter(c=>c.u&&!done.has(c));cd.forEach(c=>ord.push(c));
    let x=x0+(cd.length?1:0);const cs=cu.map(c=>{const s=lay(c,x,d+1);x+=s.w;return[c,s.cx]}),c0=(x0+.5)*SW,cx=cs.length?((cd.length?c0:cs[0][1])+cs[cs.length-1][1])/2:c0;
-   box(n,cx,y);cs.forEach(([c,ccx])=>edge(cx,y+BH,ccx,y+LV,col(c),c.conn));
-   if(cd.length){const bx=c0-BW/2-9;E.push(`<path d="M${cx} ${y+BH}V${y+BH+9}H${bx}V${y+LV+(cd.length-1)*DH+BH/2}" class="bus"/>`);
-    cd.forEach((c,i)=>{const yy=y+LV+i*DH;E.push(`<path d="M${bx} ${yy+BH/2}H${c0-BW/2}" style="stroke:${col(c)};stroke-width:3"/>`);box(c,c0,yy)})}
+   box(n,cx,y);cs.forEach(([c,ccx])=>edge(cx,y+BH,ccx,y+LV,col(c),c.conn,c));
+   if(cd.length){const bx=c0-BW/2-9;E.push(`<path d="M${cx} ${y+BH}V${y+BH+9}H${bx}V${y+LV+(cd.length-1)*DH+LB/2}" class="bus"/>`);
+    cd.forEach((c,i)=>{const yy=y+LV+i*DH;E.push(`<path d="M${bx} ${yy+LB/2}H${c0-BW/2}" style="stroke:${col(c)};stroke-width:3"/>`);box(c,c0,yy)})}
    return{w:Math.max(1,x-x0),cx}};
  const roots=[...un.values()].filter(u=>!u.thru||!un.has(u.thru)||u.thru===u.host),rc=[];
  roots.forEach(r=>{const s=lay(r,x,1);rc.push([r,s.cx]);x+=s.w});
  un.forEach(u=>{if(!done.has(u)){const s=lay(u,x,1);x+=s.w}});   // a loop in the parent links
  if(rc.length){const cx=(rc[0][1]+rc[rc.length-1][1])/2;box({host:'Internet',ip:' ',conn:''},cx,P);
-  rc.forEach(([r,c])=>{const l=r.self&&MC[r.conn]?r.conn:'';edge(cx,P+BH,c,P+LV,l?`var(${MC[l]})`:'var(--mut)',l)})}
+  rc.forEach(([r,c])=>{const l=r.self&&MC[r.conn]?r.conn:'';edge(cx,P+BH,c,P+LV,l?`var(${MC[l]})`:'var(--mut)',l,r)})}
  rows.forEach(r=>{if(!ord.includes(r))ord.push(r)});
- const W=Math.max(1,x)*SW,H=maxY+P;return{ord,svg:`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="group" aria-label="Network map">${E.join('')}${N.join('')}</svg>`}}
+ const W=Math.max(Math.max(1,x)*SW,maxX),H=maxY+P,s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="group" aria-label="Network map">${E.join('')}${N.join('')}</svg>`,
+  fill=m=>s.replace(/\x01(\d+)(\w+)\x01/g,(_,i,f)=>!m?'':f==='c'?(lv[i].c?' '+lv[i].c:''):esc(lv[i][f]));
+ return{ord,svg:on?fill(1):s,key:on?fill(0):s,lv}}
+// puts the link values of a map from topo into the drawn one with the same key
+function lvSet(el,lv){el.querySelectorAll('[data-l]').forEach(g=>{const v=lv[g.dataset.l];if(!v)return;g.querySelector('title').textContent=v.tip;
+ [g,...g.querySelectorAll('[data-v],[data-q]')].forEach(e=>{if(e.dataset.v)e.textContent=v[e.dataset.v];if(e.dataset.q)e.setAttribute('class',e.dataset.q+(v.c?' '+v.c:''))})})}
 function fAct(k){const f=DF[k];return!!f&&(f.ex.size>0||!!f.q)}
 // rebuilt on every refresh: only when it changed (not while text in it is selected), and the focused control keeps the focus
 function renderDev(auto){const el=$('#clDev'),fk=fkGet(el),c=DC.find(c=>c.k===DS.k);

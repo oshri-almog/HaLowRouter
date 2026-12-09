@@ -498,6 +498,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/halow_sta.*` | HaLow station control for both backends: the station's arguments, the BSSID pin, the reconnect scan back-off capped at 30 s, driver roaming off |
 | `HaLowRouter/uplinks.*` | several uplinks (Heltec backend): uplink states, failover and failback, the cold Wi-Fi standby, test faults, the `uplink` console command, `/api/uplink/use` |
 | `HaLowRouter/ulprobe.*` | uplink health probes (every build): ICMP echoes to each uplink's gateway and the internet probe hosts, from the tcpip thread; used by the uplink engine and the BASE selector |
+| `HaLowRouter/linkprobe.*` | link status for the client list (every build): while someone watches it, ICMP echoes to the live local devices and the uplink's gateway, from the tcpip thread, and the unit's own RSSI of its parent |
 | `HaLowRouter/uplink_wrap.*` | linker wraps on `netif_set_default` and `dns_setserver`: only the active uplink owns the default route and the DNS servers |
 | `HaLowRouter/basesel.*` | BASE selector (several BASEs, every build): pinning, health, blacklist, failback, flap limiter, crash guard, the `halow base` console commands, `/api/halow/switch` |
 | `HaLowRouter/meshgw.*` | several gateways on one HaLow mesh (Heltec backend): announcements, gateway table and conflicts, the gateways' DHCP filter, a point's gateway choice, `mesh` console commands, `/api/mesh/use` |
@@ -613,6 +614,39 @@ Sharing (`sys.share_clients`, on by default) runs over UDP port 5356 along the u
   320 devices in the merged list. All received strings are reduced to `[A-Za-z0-9-]` like DHCP
   hostnames.
 - A unit's WAN MAC listed as a station or client of its parent is shown as that router.
+
+**Link status.** While someone watches the client list, the unit sends one 16-byte ICMP echo every 5 s
+to each live local device with an address (child routers and the USB host included) and to its
+active uplink's gateway (where `ulprobe.cpp` already
+probes that uplink, its gateway results are used instead; nothing goes out while a HaLow scan has the
+station off channel). Each echo has a random id; at most 10 go out per second. A result is the RTT of
+the latest reply among the last 8 echoes and the loss over them; it expires 30 s after the last probe,
+and an RTT whose reply is older than that is never shown, even next to a fresh loss. The age is that of
+the newest measurement (a reply or a closed echo), so a link that stops answering shows its loss rising
+to 100 % rather than going unknown. Each `GET /api/clients?watch=1` watches for 60 s; the web UI's
+Clients page and SegAP's network map ask with it. A plain `GET /api/clients` returns whatever results
+are still fresh and starts nothing. Older firmware ignores the parameter.
+The unit also reads its own RSSI of its parent: the HaLow station's of its AP, a mesh point's of the
+gateway when that is a direct peer, the Wi-Fi client's; Ethernet and USB have none. `/api/clients`
+shows them as `up_rssi`, `up_rtt_ms`, `up_loss` and `up_age_s` on each unit (its link to its parent)
+and `rtt_ms` and `loss` on each device (the owning unit's probe of it); `null` is unknown.
+
+The protocol carries this in optional additions only, which older units ignore, so `"v"` stays 1:
+
+- `"w"` in the header: whole seconds the sender's watch has left, sent only while it is above 0. The
+  receiver watches for that long too (at most 60 s; it never shortens a watch), so a REPORT watches
+  the parent and a NETWORK the child. Rounded down, a watch that comes back from a neighbour never
+  outlasts its origin. With the REPORT fan-out it comes after `{"nr":0,`, which must stay first.
+- Unit keys, each only when known: `"lr"` the unit's RSSI of its parent (-127..-1 dBm), `"lt"` its
+  gateway RTT (0..60000 ms), `"ll"` its loss (0..100 %), `"lg"` the age of those values (0..255 s).
+  A relaying unit adds the age of its view, as it does for `"a"`.
+- Device arrays may have two trailing elements, `[...,age_s,rtt_ms,loss]`, where -1 is unknown. They
+  are appended only when one of them is known; older parsers need at least 8 elements and read the
+  first 8 only.
+- None of the link values is in the change signature, so they never make a REPORT go out early.
+
+Link data is lost behind a unit with older firmware (it re-sends only what it knows), and devices that
+drop ICMP (some phones, firewalled hosts) show "no reply" although the link works.
 
 The protocol carries display data only and is not authenticated; remote names never override the
 router's own names in DNS.

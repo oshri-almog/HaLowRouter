@@ -15,6 +15,10 @@ Starts tools/mock_server.py on a free port in each world and drives the UI in Mi
      has the USB row with the static address 10.48.1.2.
   4. --board xiao: the USB page has no "Uplink (WAN)" (caps.usb_modes) and POST usb.mode "wan" is
      refused (400).
+  5. --bignet: the Clients page asks for /api/clients?watch=1 (the mock answers it), its map shows link status
+     (dBm, ms, a weak or dead link marked, the legend line, the Internet box as tall as a unit's),
+     the table has the Signal (both sides) and Ping columns, and a focused, hovered box is the same element
+     after a refresh that changed the values (patched in place, not rebuilt).
 
 One PASS/FAIL line per check; exits 0 only if every check passed.
 
@@ -154,13 +158,47 @@ def xiao_world(br):
         srv.terminate()
 
 
+def bignet_world(br):
+    srv, url = mock(["--bignet"])
+    try:
+        pg = open_ui(br, url, mesh=False)
+        asked = []
+        pg.on("request", lambda r: "/api/clients" in r.url and asked.append(r.url.split("/api/", 1)[1]))
+        pg.evaluate("go('clients')")
+        pg.wait_for_selector("#clTopo .lq", state="attached", timeout=5000)
+        check("bignet: the page asks for clients?watch=1", bool(asked) and all(u == "clients?watch=1" for u in asked), str(asked))
+        txt = pg.inner_text("#clTopo")
+        check("bignet: the map shows signal and ping", "dBm" in txt and " ms" in txt, txt[:200])
+        check("bignet: the map shows both signal sides", re.search(r"-\d+/-\d+ dBm", txt) is not None, txt[:200])
+        pg.wait_for_selector("#clTopo .lk.warn, #clTopo .lk.bad", state="attached", timeout=8000)
+        check("bignet: a weak or dead link is marked", True)
+        check("bignet: the legend explains link status", pg.is_visible("#clLk"))
+        hs = pg.evaluate("[...document.querySelectorAll('#clTopo g.tn')].map(g => [g.querySelector('text.b').textContent, "
+                         "+g.querySelector('rect').getAttribute('height'), g.classList.contains('rt')])")
+        inet = [h for n, h, rt in hs if n == "Internet"]
+        units = {h for n, h, rt in hs if rt}
+        check("bignet: the Internet box is as tall as a unit box", len(inet) == 1 and units == set(inet), str(hs[:4]))
+        th = pg.inner_text("#clDev tr:first-child")
+        check("bignet: Signal (both sides) and Ping columns", "Signal (both sides)" in th and "Ping" in th, th)
+        box = '#clTopo [data-rk="u:halow-xiao-3f10"]'
+        pg.hover(box)
+        pg.focus(box)
+        pg.evaluate("b => { document.querySelector(b)._mark = 1; window._lv = document.querySelector('#clTopo')._h; }", box)
+        pg.wait_for_function("document.querySelector('#clTopo')._h !== window._lv", timeout=12000)   # a refresh with new values
+        same = pg.evaluate("b => { const e = document.querySelector(b); return !!e && e._mark === 1 && "
+                           "document.activeElement === e && e.matches(':hover'); }", box)
+        check("bignet: the focused, hovered box survives a refresh", same)
+    finally:
+        srv.terminate()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--channel", default="msedge", help="installed browser to drive: msedge or chrome")
     a = ap.parse_args()
     with sync_playwright() as p:
         br = p.chromium.launch(channel=a.channel)
-        for world in (gw_world, point_world, usb_wan_world, xiao_world):
+        for world in (gw_world, point_world, usb_wan_world, xiao_world, bignet_world):
             try:
                 world(br)
             except Exception as e:   # a timeout or a missing element fails the world, not the run

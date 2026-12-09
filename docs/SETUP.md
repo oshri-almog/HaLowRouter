@@ -446,6 +446,19 @@ remote shows the base's devices.
 
 Devices are kept for up to 2 hours after they were last seen.
 
+**Link status.** While the page is open (and for a minute after), every unit pings its devices and
+its own gateway every 5 seconds, and the map shows the result on each link. The page asks for this
+with `/api/clients?watch=1`; a plain `/api/clients` request returns the latest values but starts no
+pings. A link to another unit reads, for example, *HaLow · -61/-58 dBm* with *4 ms* under it: the
+first signal value is the one the unit hears from its AP, the second the one the AP hears from the
+unit; the time is the unit's ping to its parent. A dash stands for a side that is not known, for
+example *—/-58 dBm* when the unit sends no reading of its own (older firmware). An end device's box
+gets a fourth line with the signal the unit hears from it (one value) and the unit's ping to it.
+Orange values mean a weak signal (below -80 dBm), a slow reply (200 ms or more) or lost pings; a red
+*no reply* and a dashed line mean that none of the last pings were answered. Hover over a link or a box
+for both pings with their loss and age. The **Signal (both sides)** and **Ping** columns of the table
+show the same values. Units with older firmware send no link status: their links are drawn as before.
+
 ### Wi-Fi HaLow
 
 ![Wi-Fi HaLow](screenshots/04-halow.png)

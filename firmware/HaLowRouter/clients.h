@@ -43,7 +43,9 @@ bool clientsHostname(uint8_t iface, const uint8_t mac[6], char *out, size_t n);
 // Called from the tcpip thread by the DNS proxy; ip is in network byte order.
 bool clientsDnsLookup(const char *qname, uint32_t *ip);
 
-String clientsJson();   // GET /api/clients
+// GET /api/clients (and the console's `clients`). watch (?watch=1): the caller is a viewer, so
+// the link probes run while it polls (and for 60 s after).
+String clientsJson(bool watch = false);
 
 // Any task: the WAN now reaches another parent (e.g. the HaLow STA moved to another BASE).
 // The view learned from the old parent is dropped and a REPORT goes to the new one at once.
