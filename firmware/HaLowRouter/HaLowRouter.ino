@@ -42,6 +42,7 @@
 #include "lora.h"
 #include "gps.h"
 #include "battery.h"
+#include "halow_sta.h"   // halowtest stall
 
 static const int RESET_BUTTON_PIN = 0;   // BOOT button
 static const uint32_t RESET_HOLD_MS = 6000;
@@ -87,7 +88,7 @@ static void timeAndMdnsLoop() {
 // Serial console (115200): recovery and provisioning without the web UI. It is the
 // USB-Serial/JTAG port, or the new USB serial port while USB networking is on.
 //   help | status | clients | config | config set {json} | config check {json} | log | log clear | uplink ... |
-//   halow base ... | mesh ... | ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | halowtest selcrash [sw] | reboot | dfu | factory
+//   halow base ... | mesh ... | ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory
 static void serialConsole() {
   static String line;
   Stream &con = consoleStream();
@@ -105,7 +106,7 @@ static void serialConsole() {
     if (cmd == "help") {
       con.println("commands: status | clients | config | config set {json} | config check {json} | log | log clear | "
                   "uplink | halow base [switch|fault|clear|scan] | mesh [use|set|fault|leases|inject|poke|renew] ... | "
-                  "ping <host> [n] | update [check|install <ver> [force]] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | halowtest selcrash [sw] | reboot | dfu | factory");
+                  "ping <host> [n] | update [check|install <ver> [force]] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory");
       if (usbnetActive())
         con.println("USB networking is on. To flash: `dfu` (or open this port at 1200 baud, or upload with "
                     "UploadMode=cdc) reboots once with USB networking paused; then flash on the USB-Serial/JTAG port.");
@@ -148,6 +149,8 @@ static void serialConsole() {
 #if HLR_HALOW_MORSE
     } else if (cmd == "uplink" || cmd.startsWith("uplink ")) {   // one uplink on this backend (configMaxUplinks)
       con.println("ERR not available on this firmware (one uplink only)");
+    } else if (cmd == "halowtest stall") {
+      con.println("ERR not available on this firmware (Heltec HaLow backend only)");
     } else if (cmd == "halowtest guard") {   // tests the HaLow bring-up guard (3 in a row -> paused)
       con.println("OK arming the HaLow bring-up guard and restarting");
       con.flush();
@@ -168,6 +171,14 @@ static void serialConsole() {
 #else
     } else if (cmd == "uplink" || cmd.startsWith("uplink ")) {   // several uplinks: status, use, test faults
       con.println(uplinksCommand(cmd.c_str() + 6));
+    } else if (cmd == "halowtest stall") {   // tests the no-link ladder (netmgr.cpp halowDownCheck)
+      enum mmwlan_status st = MMWLAN_SUCCESS;
+      if (cfg.halow.mode != HALOW_STA) con.println("ERR HaLow is not a client (STA)");
+      else if (halowStaHeld()) con.println("ERR the HaLow station is held off (link test fault)");
+      else if ((st = halowStaTestStall()) == MMWLAN_UNAVAILABLE) con.println("ERR the HaLow station is not running");
+      else if (st != MMWLAN_SUCCESS) con.printf("ERR mmwlan_sta_disable failed (status %d)\n", (int)st);
+      else if (baseSelActive()) con.println("OK HaLow station switched off without telling the firmware; the BASE selector recovers it");
+      else con.println("OK HaLow station switched off without telling the firmware; the no-link watchdog re-associates it after 3 min");
 #endif
     } else if (cmd == "mesh" || cmd.startsWith("mesh ")) {   // several gateways on one mesh (Morse: refused)
       con.println(meshgwConsole(cmd.substring(4)));

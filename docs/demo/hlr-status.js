@@ -1323,7 +1323,7 @@
       }
     }
     // the link watchdog while HaLow is an uplink (no stuck link in the simulated world)
-    if (M.ul.halow) ho.wd = { fails: 0, reassoc_tried: false, reassocs: 0, stuck_s: 0, restarts: 0, gave_up: false, reboot_in_s: null };
+    if (M.ul.halow) ho.wd = { fails: 0, reassoc_tried: false, reassocs: 0, stuck_s: 0, restarts: 0, gave_up: false, reboot_in_s: null, down_s: 0, down_reassocs: 0, down_restarts: 0 };
     if (h.sel) ho.base = baseObj(M, c, rtx);
     out.halow = ho;
 

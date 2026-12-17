@@ -745,7 +745,7 @@ def uplinks_status(s):
                     "dns_blocked": 0, "cb_fail": 0, "eth_parked": False, "eth_reparks": 0, "dns_flushes": 0}
     if "halow" in m["ul"]:
         s["halow"]["wd"] = {"fails": 0, "reassoc_tried": False, "reassocs": 0, "stuck_s": 0, "restarts": 0,
-                            "gave_up": False, "reboot_in_s": None}
+                            "gave_up": False, "reboot_in_s": None, "down_s": 0, "down_reassocs": 0, "down_restarts": 0}
     s["sys"]["last_restart"] = {"cause": s["sys"]["reset_reason"], "uptime_s": None}
 
 

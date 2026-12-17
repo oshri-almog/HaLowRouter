@@ -1040,6 +1040,21 @@ is allowed.
   unit restarts only for a HaLow it should be using (no usable uplink ahead of it in the order), once
   HaLow has been stuck for 10 minutes. A stuck backup HaLow is only re-associated every 10 minutes.
   Time HaLow spends disassociated does not count toward the 10 minutes.
+- **HaLow client that stays disconnected**: after about 1 BASE restart in 23 on the RC32 bench, a
+  station's own reconnect attempts stopped and it stayed unassociated for 5 to 20+ minutes, sometimes
+  until someone restarted it. Now a HaLow client without its link for 3 minutes (not associated, or
+  associated but without an IP address) is re-associated, then again every 10 minutes, and every 30
+  minutes after 3 tries (RC32 with the Heltec HaLow library only: on the Seeed XIAO HaLow module a
+  re-association's scan burst resets the board, so XIAO builds only use the restart below). A station
+  that has not been associated for 10 minutes, with no other uplink healthy for those 10 minutes,
+  restarts the unit (status `sys.last_restart` cause `halow_down`), at most 3 times in a row until the
+  link is up again (its own limit, separate from the gateway watchdog's). Only a station that has had
+  its link restarts (remembered across restarts, forgotten at power-on and after a config save or
+  factory reset): a unit with no BASE in range, factory settings included, is never restarted by this. Status
+  `halow.wd.down_s` is how long the link has been down, `down_reassocs` how often this re-associated
+  the station, `down_restarts` its restarts in a row. The console command `halowtest stall` (Heltec
+  HaLow backend) switches the station off without telling the firmware, to test this. With BASEs
+  listed (`halow.bases`) the BASE selector does this instead.
 - **HaLow DTIM** is limited to 1: DTIM 3 caused 85-100% loss for traffic forwarded to stations in
   testing (Morse AP power-save buffering).
 - **Applying a config** writes it to flash and reboots. With the API's `?apply=0` it is only saved, and

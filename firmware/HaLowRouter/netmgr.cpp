@@ -1234,7 +1234,7 @@ RTC_NOINIT_ATTR static uint32_t s_rstMagic;
 RTC_NOINIT_ATTR static uint32_t s_rstCause;
 RTC_NOINIT_ATTR static uint32_t s_rstUptime;
 static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota", "dfu",
-                                                          "mesh_repeer"};
+                                                          "mesh_repeer", "halow_down"};
 static uint8_t s_lastRstCause = RST_NONE;   // the record this boot started from (RST_NONE = none)
 static uint32_t s_lastRstUptime = 0;
 
@@ -1330,6 +1330,34 @@ static_assert(BS_STUCK_REBOOT_S * 1000UL == WD_STUCK_RESTART_MS, "the BASE selec
 static uint32_t s_halowLastReassoc = 0;   // millis() of the last re-association attempt
 static uint8_t s_wdEscLogged = 0;         // the escalation line logged this episode: 1 restart planned, 2 backup
 
+// A HaLow station without its link (halowDownCheck). Found on the bench (v1.7.0): after about 1
+// BASE restart in 23, an RC32 station stayed unassociated for 5 to 20+ minutes, sometimes until it
+// was restarted by hand. Once mmwlan_sta_enable() has succeeded, re-association is left to the SDK's
+// supplicant; halowStaService only retries a failed enable and the gateway watchdog above runs only
+// while the link is up, so nothing re-drove a supplicant that had stopped trying.
+// No link (not WL_CONNECTED: not associated, or associated without an IP) for WD_DOWN_REASSOC_MS:
+// (Heltec backend only, see halowDownCheck) re-associate (a full station disable/enable), then every WD_DOWN_REASSOC_EVERY_MS, every
+// WD_DOWN_REASSOC_SLOW_MS after WD_DOWN_REASSOC_FAST attempts in one episode.
+// Not associated (the driver's own state, so a DHCP problem never restarts) for WD_DOWN_RESTART_MS,
+// and as long with no other healthy uplink: restart, with its own cap of WD_DOWN_MAX_RESTARTS in a
+// row in RTC RAM (the gateway watchdog's budget is not touched), reset once the link is up. Only a
+// station that has had its link (s_downHadLink, RTC RAM: kept across restarts, cleared at power-on and
+// by a config save or factory reset) restarts: a unit with no BASE in range, factory defaults
+// included, only re-associates now and then.
+static const uint32_t WD_DOWN_REASSOC_MS = 180000, WD_DOWN_REASSOC_EVERY_MS = 600000, WD_DOWN_REASSOC_SLOW_MS = 1800000;
+static const uint32_t WD_DOWN_RESTART_MS = 600000, WD_DOWN_MAX_RESTARTS = 3;
+static const uint8_t WD_DOWN_REASSOC_FAST = 3;
+#define WD_DOWN_MAGIC 0x48444F57u   // "HDOW"
+RTC_NOINIT_ATTR static uint32_t s_downMagic;
+RTC_NOINIT_ATTR static uint32_t s_downRestarts;   // restarts in a row by this ladder
+RTC_NOINIT_ATTR static uint32_t s_downHadLink;    // 1: the station has had its link (see above)
+static uint32_t s_halowDownSince = 0;       // millis() since the link has been down, 0 = up (or not watched)
+static uint32_t s_halowAloneSince = 0;      // millis() since unassociated with no other healthy uplink, 0 = not
+static uint32_t s_halowDownReassocAt = 0;   // millis() of this episode's latest re-association, 0 = none yet
+static uint8_t s_downEpisodeReassocs = 0;   // re-associations in this episode
+static uint32_t s_wdDownReassocs = 0;       // status halow.wd.down_reassocs: since boot
+static bool s_downGaveUp = false;           // the cap logged this boot
+
 // the capped restart (WD_MAX_RESTARTS across restarts, then stand down)
 static void halowWdRestart(const char *why, uint8_t cause = RST_HALOW_WD) {
   if (s_wdMagic != WD_MAGIC) { s_wdMagic = WD_MAGIC; s_wdRestarts = 0; }   // power-on: RTC RAM is random
@@ -1422,7 +1450,8 @@ static bool halowWatching() {
 
 // What a stuck HaLow leads to once re-associating has not helped (or cannot be done): the
 // capped restart, unless several uplinks are in use and another one is healthy. Then a
-// disassociated HaLow is not stuck (its station keeps reconnecting by itself); a stuck one
+// disassociated HaLow is not this escalation's business (the no-link ladder, halowDownCheck,
+// handles a station that stays away); a stuck one
 // that is the uplink to use restarts the unit after 10 min of being stuck, still capped; a
 // stuck backup never does, and is re-associated every 10 min instead.
 static void halowWdEscalate(const char *why) {
@@ -1526,7 +1555,78 @@ static void halowWdSelector() {
     halowWdRestart("associated to BASEs for 10 min without data");
 }
 
+// A station uplink that should be associated: not held off on purpose (a link test fault, the
+// several-uplinks hold), and not while the BASE selector runs (it cycles and re-associates itself)
+static bool halowDownWatched() {
+  return cfg.halow.mode == HALOW_STA && configIsUplink(cfg, WAN_HALOW) && s_halowStarted && !baseSelActive() &&
+         uplinksFaultOf(WAN_HALOW) != ULF_LINK && !halowStaHeld();
+}
+
+// Every 10 s (halowLinkCheck): the no-link ladder, see WD_DOWN_REASSOC_MS
+static void halowDownCheck(uint32_t now) {
+  static bool booted = false;
+  if (!booted) {
+    booted = true;
+    uint8_t c = netLastRestartCause();
+    // power-on (RTC RAM is random), or new settings: the link this station had says nothing now
+    if (s_downMagic != WD_DOWN_MAGIC || c == RST_CONFIG || c == RST_FACTORY) {
+      s_downMagic = WD_DOWN_MAGIC;
+      s_downRestarts = 0;
+      s_downHadLink = 0;
+    }
+  }
+  bool up = HLR_HALOW.status() == WL_CONNECTED;
+  if (up) {
+    s_downHadLink = 1;
+    s_downRestarts = 0;
+    s_downGaveUp = false;
+  }
+  // link up, not a watched station, or the gateway watchdog's own re-association, which has its
+  // own 60 s clock (WD_REASSOC_MS): no episode
+  if (up || !halowDownWatched() || s_wdReassocAt) {
+    s_halowDownSince = s_halowAloneSince = s_halowDownReassocAt = 0;
+    s_downEpisodeReassocs = 0;
+    return;
+  }
+  uint32_t t = now ? now : 1;
+  if (!s_halowDownSince) s_halowDownSince = t;
+  bool assoc = halowStaState() == MMWLAN_STA_CONNECTED;
+  bool alone = !assoc && !(uplinksMulti() && uplinksOtherHealthy(WAN_HALOW) != WAN_NONE);
+  if (!alone) s_halowAloneSince = 0;
+  else if (!s_halowAloneSince) s_halowAloneSince = t;
+  if (s_halowAloneSince && now - s_halowAloneSince >= WD_DOWN_RESTART_MS && s_downHadLink == 1) {
+    if (s_downRestarts < WD_DOWN_MAX_RESTARTS) {
+      s_downRestarts++;
+      logf("halow: not associated for %u min; restarting to recover the link (%u/%u)",
+           (unsigned)((now - s_halowAloneSince) / 60000), (unsigned)s_downRestarts, (unsigned)WD_DOWN_MAX_RESTARTS);
+      netRestart(RST_HALOW_DOWN);
+    } else if (!s_downGaveUp) {
+      s_downGaveUp = true;
+      s_downEpisodeReassocs = WD_DOWN_REASSOC_FAST;   // the slow interval from now on
+      logf("halow: still not associated after %u restarts; no more restarts until the link is up, re-associating every %u min",
+           (unsigned)WD_DOWN_MAX_RESTARTS, (unsigned)(WD_DOWN_REASSOC_SLOW_MS / 60000));
+    }
+  }
+#if HLR_HALOW_MORSE
+  // XIAO: no re-association rung. The stall was only ever seen on the Heltec backend, and on the
+  // Seeed XIAO + Seeed HaLow module a station restart's full-power scan burst power-on resets the
+  // board (bench, 2026-12-17: every ladder re-association was followed by a reset), so here only
+  // the restart above applies.
+  return;
+#endif
+  uint32_t due = !s_halowDownReassocAt ? WD_DOWN_REASSOC_MS
+                 : s_downEpisodeReassocs < WD_DOWN_REASSOC_FAST ? WD_DOWN_REASSOC_EVERY_MS : WD_DOWN_REASSOC_SLOW_MS;
+  if (now - (s_halowDownReassocAt ? s_halowDownReassocAt : s_halowDownSince) < due) return;
+  if (halowScanBusy()) return;   // a re-association aborts a scan (a user's, a selector's): next tick
+  logf("halow: no link for %u min (%s); re-associating the station", (unsigned)((now - s_halowDownSince) / 60000),
+       assoc ? "associated, no IP" : "not associated");
+  s_halowDownReassocAt = t;   // a refused start counts too: tried again after the full interval
+  if (s_downEpisodeReassocs < 255) s_downEpisodeReassocs++;
+  if (netHalowReassociate("no link", false)) s_wdDownReassocs++;
+}
+
 static void halowLinkCheck() {
+  halowDownCheck(millis());
   if (baseSelActive()) {   // the BASE selector's rules instead (F2's clock stays at 0 meanwhile)
     halowWdSelector();
     return;
@@ -2356,6 +2456,11 @@ String netStatusJson() {
     int32_t ri = sel ? halowWdSelectorRebootIn(stuckS) : halowWdRebootIn();
     if (ri >= 0) cJSON_AddNumberToObject(wd, "reboot_in_s", ri);
     else cJSON_AddNullToObject(wd, "reboot_in_s");
+    // the no-link ladder (halowDownCheck): seconds this station has been without its link (0 = up
+    // or not watched), its re-associations since boot, and its restarts in a row (RTC RAM)
+    cJSON_AddNumberToObject(wd, "down_s", s_halowDownSince ? (millis() - s_halowDownSince) / 1000 : 0);
+    cJSON_AddNumberToObject(wd, "down_reassocs", s_wdDownReassocs);
+    cJSON_AddNumberToObject(wd, "down_restarts", s_downMagic == WD_DOWN_MAGIC ? s_downRestarts : 0);
   }
 
   loraStatusJson(root);   // optional LoRa module

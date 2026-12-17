@@ -45,6 +45,7 @@ bool halowStaRunning();                   // any task: halowStaStart() was calle
 enum mmwlan_sta_state halowStaState();    // any task: last state the driver reported
 uint32_t halowStaConnGen();               // any task: number of MMWLAN_STA_CONNECTED events
 bool halowStaHeld();                      // any task: halowStaHold(true) in force
+enum mmwlan_status halowStaTestStall();   // owner: halowtest stall (station off, the firmware not told)
 // any task: associated, and the BSSID was read (halowStaService) since the latest CONNECTED,
 // so it is the current AP and not the one before a re-association. out is zeroed when false.
 bool halowStaAssocBssid(uint8_t out[6]);

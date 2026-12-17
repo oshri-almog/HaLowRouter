@@ -258,6 +258,26 @@ enum mmwlan_sta_state halowStaState() { return s_state; }
 uint32_t halowStaConnGen() { return s_connGen; }
 bool halowStaHeld() { return s_held; }
 
+// halowtest stall (owner task, Heltec): switch the station off behind the firmware's back, which is
+// how a supplicant that stopped retrying looks from here: enabled, never associating again. Tests
+// the no-link ladder (netmgr.cpp halowDownCheck); a re-association or restart ends it.
+enum mmwlan_status halowStaTestStall() {
+  if (!s_running || s_held) return MMWLAN_UNAVAILABLE;
+  s_retryAt = 0;   // a pending enable retry would undo the stall
+#if !HLR_HALOW_MORSE
+  memguardTxHold(true);   // as restartSta: no data paged to the chip around the disable
+#endif
+  (void)mmwlan_scan_abort();
+#if !HLR_HALOW_MORSE
+  vTaskDelay(pdMS_TO_TICKS(HLR_STA_QUIESCE_MS));
+#endif
+  enum mmwlan_status st = mmwlan_sta_disable();
+#if !HLR_HALOW_MORSE
+  memguardTxHold(false);
+#endif
+  return st == MMWLAN_SHUTDOWN_BLOCKED ? MMWLAN_SUCCESS : st;
+}
+
 bool halowStaAssocBssid(uint8_t out[6]) {
   portENTER_CRITICAL(&s_mux);
   bool ok = s_state == MMWLAN_STA_CONNECTED && s_assocGen == s_connGen;

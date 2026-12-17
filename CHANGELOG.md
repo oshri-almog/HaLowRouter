@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **A HaLow client could stay disconnected until restarted by hand.** After about 1 BASE restart in
+  23, an RC32 station stayed unassociated for 5 to 20+ minutes on the 6-unit v1.7.0 bench, sometimes
+  until restarted by hand: once the station is enabled its reconnects are left to the HaLow driver,
+  and nothing in the firmware acted when those stopped. A HaLow client without its link for 3 minutes
+  is now re-associated, then every 10 minutes (every 30 after 3 tries; Heltec HaLow backend only,
+  since on the Seeed XIAO HaLow module a re-association's scan burst resets the board). Not associated
+  for 10 minutes with no other uplink healthy meanwhile, the unit restarts (`sys.last_restart` cause
+  `halow_down`), at most 3 times in a row until the link is up, and only if the station has had its
+  link (remembered across restarts, forgotten at power-on and after a config save or factory reset): a
+  unit with no BASE in range, factory settings included, is never restarted by this. New status keys
+  `halow.wd.down_s`, `down_reassocs` and `down_restarts`, and the console test command
+  `halowtest stall` (Heltec HaLow backend only). Not used while the BASE selector runs
+  (`halow.bases`), which re-associates on its own.
+
 ## v1.7.0 (2026-12-09)
 
 ### Added
