@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.7.1 (2026-12-17)
 
 ### Fixed
 - **A HaLow client could stay disconnected until restarted by hand.** After about 1 BASE restart in

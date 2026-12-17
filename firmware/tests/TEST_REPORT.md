@@ -369,6 +369,60 @@ hardware-in-the-loop suite (no entries in results.jsonl).
   bump), mesh links (a mesh point's `up_rssi`), a Wi-Fi client uplink, Ethernet links, the XIAO and the RC32 Morse
   build running 1.7.0, a 1.5.x unit in the network, many devices at once (the 10-a-second limit), `hil.py`.
 
+## v1.7.1 runs (2026-12-16 to 2026-12-17)
+
+A test matrix on v1.7.0 with six units, then the fix for the stall it found. Units: four RC32s (Heltec backend:
+DDC4, DD60, ED28, D8EC), a XIAO with the Seeed HaLow module (44F8) and a XIAO with the Elecrow HaLow module (0720),
+all flashed with the v1.7.0 release images and factory settings. The matrix covered HaLow (AP/STA, channels,
+widths, regions, beacon and power settings, relay between stations), several BASEs, mesh, Wi-Fi AP and client
+uplinks, USB networking and USB uplinks, port forwarding, DNS, online update, watchdogs and
+factory reset. A bench script on a Windows 11 PC, not the hardware-in-the-loop suite (no entries in results.jsonl).
+
+**v1.7.0 matrix** (the release images): 285 pass, 18 fail, 1 warning, 8 blocked (4 LoRa tests: the radio's BUSY line stayed high on the
+two RC32s with a LoRa radio wired; 4 internet-through-USB tests on the factory XIAOs, which had no uplink), 30 not applicable, 28 for information. 14 more passes ran with test builds of the fix (below). 10 of the 18 failures were one
+firmware gap:
+
+- **A HaLow station could stay disconnected after its BASE restarted** (fixed in 1.7.1). DD60 stayed unassociated
+  for 5 to 20+ minutes after BASE restarts in the channel, beacon, power and region tests, and once D8EC did too: 1
+  stall in 23 BASE-restart cycles in a controlled run (`DDX`), not tied to one unit, its Wi-Fi AP or its GPS hat.
+  Once the station is enabled its reconnects are left to the HaLow driver, and nothing in the firmware acted when
+  those stopped: the HaLow link watchdog runs only while connected, and the WAN watchdog is off by default. With
+  `sys.wan_watchdog_min` 3 as a stop-gap, 10 of 10 cycles recovered.
+
+Other findings, not fixed in 1.7.1:
+
+- A Wi-Fi client uplink that stays linked after its upstream AP restarts can stay `failed` (more than 300 s, 2 of
+  2 runs): nothing re-associates a linked Wi-Fi station whose gateway stopped answering.
+- TCP from a LAN client to the router's address on another interface (for example the HaLow-side address from the
+  Wi-Fi AP's LAN) gets no reply, while ping works: lwIP routes the reply by its source address.
+- Traffic between two RC32 stations through the BASE was the weakest pair (in one run 0 of 30 pings; 203 kbit/s
+  for 2.6 MB): the Heltec station path keeps 802.11 power save on (keeping one station awake cut the average round
+  trip from 177 to 95 ms).
+- The XIAO with the Seeed HaLow module reset (cause power-on) during web HaLow scans, 3 of 3 times at the default
+  power (the regulatory maximum), also on 1.6.0; later in the night not at the same power, nor at 10 dBm. Likely a supply dip on the XIAO's 5 V pin. A second
+  XIAO of that kind went into a boot loop after its factory flash and was left out.
+- One panic on the BASE under load, not reproduced in a 10-minute run; low internal RAM on the BASE with five
+  stations and USB LAN (minimum free 44.7 KB, 1231 HaLow frames dropped by the memory guard).
+
+**The fix**, with test builds of the 1.7.1 code (the release images were built afterwards; the only difference is
+one log message on the XIAO builds):
+
+| Test | Result |
+|---|---|
+| `halowtest stall` on an RC32 station (the station driver stopped, the firmware not told) | Re-associated at 189 s and 196 s (2 runs), `down_reassocs` 0 to 1, no restart |
+| The BASE's HaLow off for 13 min, three RC32 stations | D8EC (had its link, HaLow its only uplink): re-associated at about 3 min, restarted at about 10 min with cause `halow_down`. ED28 (link forgotten after a config save): re-associated, no restart. DD60 (a healthy Wi-Fi client uplink as backup): re-associated, no restart. 2 runs |
+| The BASE back | Every station rejoined; `down_restarts` back to 0; the gateway watchdog's restart count untouched (2 runs) |
+| 8 BASE-restart cycles | Every station back within 300 s, 8 of 8 (no stall happened in these cycles) |
+| XIAO build (Seeed HaLow module), the BASE's HaLow off for 13 min | No re-association (Heltec backend only), one `halow_down` restart at about 10 min; 1 power-on reset in the window (3 in the run with re-associations, which is why the XIAO builds skip them) |
+| Builds | rc32-heltec, xiao-morse and xiao-elecrow compile (release images: `-Clean`) |
+| The release images, app only over 1.7.0 (settings kept), on DDC4 (BASE), ED28, D8EC and both XIAOs | All on 1.7.1 with their HaLow links and internet through the BASE; `halowtest stall` on D8EC re-associated at 196 s, `down_reassocs` 0 to 1, no restart; no unit restarted in the 4 minutes after |
+
+- **Not tested:** the RC32 Morse build with the fix, the XIAO with the Elecrow module with its BASE off (it ran the release image only on a working link), a stall that
+  happens by itself on 1.7.1 (the 1-in-23 rate needs many cycles), the 10- and 30-minute re-association repeats (the
+  BASE was off for 13 minutes), re-association of a station that is associated but has no IP address, a third
+  `halow_down` restart in a row, the recovery staying off while the BASE selector (`halow.bases`) runs, the link being
+  forgotten at power-on or after a factory reset (only after a config save), `hil.py`.
+
 ## Files
 
 - `tests/hil.py`: the hardware test suite (18 groups). `tests/stall.py`: AP-reboot recovery test.

@@ -1603,8 +1603,13 @@ static void halowDownCheck(uint32_t now) {
     } else if (!s_downGaveUp) {
       s_downGaveUp = true;
       s_downEpisodeReassocs = WD_DOWN_REASSOC_FAST;   // the slow interval from now on
+#if HLR_HALOW_MORSE
+      logf("halow: still not associated after %u restarts; no more restarts until the link is up",
+           (unsigned)WD_DOWN_MAX_RESTARTS);
+#else
       logf("halow: still not associated after %u restarts; no more restarts until the link is up, re-associating every %u min",
            (unsigned)WD_DOWN_MAX_RESTARTS, (unsigned)(WD_DOWN_REASSOC_SLOW_MS / 60000));
+#endif
     }
   }
 #if HLR_HALOW_MORSE
