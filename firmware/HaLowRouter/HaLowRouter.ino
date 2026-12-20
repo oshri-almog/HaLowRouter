@@ -7,6 +7,7 @@
  *               an uplink through a phone or PC on the RC32's Heltec builds),
  *               optional LoRa module (LR2021 on SPI3 beside Ethernet, RC32 only),
  *               optional GPS receiver (NMEA on UART1: position, GPS time)
+ *               optional TFT status display (Heltec RS-T108 on the RC32 header)
  * Roles:        any one interface can be the WAN (DHCP/static client);
  *               the others are routed LANs with their own subnet + DHCP server
  * Router:       NAPT, port forwarding, DNS proxy with local names, NTP, mDNS,
@@ -42,6 +43,8 @@
 #include "lora.h"
 #include "gps.h"
 #include "battery.h"
+#include "display.h"
+#include "netstats.h"
 #include "halow_sta.h"   // halowtest stall
 
 static const int RESET_BUTTON_PIN = 0;   // BOOT button
@@ -88,7 +91,7 @@ static void timeAndMdnsLoop() {
 // Serial console (115200): recovery and provisioning without the web UI. It is the
 // USB-Serial/JTAG port, or the new USB serial port while USB networking is on.
 //   help | status | clients | config | config set {json} | config check {json} | log | log clear | uplink ... |
-//   halow base ... | mesh ... | ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory
+//   halow base ... | mesh ... | ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | display [next|page <n>|test|wake|sleep] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory
 static void serialConsole() {
   static String line;
   Stream &con = consoleStream();
@@ -106,7 +109,7 @@ static void serialConsole() {
     if (cmd == "help") {
       con.println("commands: status | clients | config | config set {json} | config check {json} | log | log clear | "
                   "uplink | halow base [switch|fault|clear|scan] | mesh [use|set|fault|leases|inject|poke|renew] ... | "
-                  "ping <host> [n] | update [check|install <ver> [force]] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory");
+                  "ping <host> [n] | update [check|install <ver> [force]] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | display [next|page <n>|test|wake|sleep] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory");
       if (usbnetActive())
         con.println("USB networking is on. To flash: `dfu` (or open this port at 1200 baud, or upload with "
                     "UploadMode=cdc) reboots once with USB networking paused; then flash on the USB-Serial/JTAG port.");
@@ -200,6 +203,8 @@ static void serialConsole() {
       con.println(gpsConsole(cmd.substring(3)));
     } else if (cmd == "battery" || cmd.startsWith("battery ")) {   // battery monitor: status, ADC pin scan
       con.println(batteryConsole(cmd.substring(7)));
+    } else if (cmd == "display" || cmd.startsWith("display ")) {   // optional TFT display: status, pages, test pattern
+      con.println(displayConsole(cmd.substring(7)));
     } else if (cmd == "update" || cmd.startsWith("update ")) {   // online update (fwupdate.cpp)
       con.println(fwupConsole(cmd.substring(6)));
     } else if (cmd == "halow base" || cmd.startsWith("halow base ")) {   // the BASE selector (all builds)
@@ -258,6 +263,8 @@ void setup() {
   loraBegin();   // after netBegin(): the Ethernet driver has set up the shared SPI3 bus
   gpsBegin();    // after Ethernet and LoRa: it only watches the header pins they do not use
   batteryBegin();
+  netstatsBegin();   // traffic and CPU-load counters
+  displayBegin();   // last: shows the status of everything above
   webBegin();
   fwupBegin();
 }
@@ -271,6 +278,8 @@ void loop() {
   loraLoop();
   gpsLoop();
   batteryLoop();
+  netstatsLoop();
+  displayLoop();
   fwupLoop();
   timeAndMdnsLoop();
   checkResetButton();

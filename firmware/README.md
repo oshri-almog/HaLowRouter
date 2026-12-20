@@ -28,6 +28,7 @@ segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of 
 - **Wi-Fi 2.4 GHz**: AP (SSID, WPA2 password, channel, hidden, max clients), client uplink with scan, TX power
 - **WAN / Uplinks**: DHCP client or static IP/gateway/DNS for each uplink; on the RC32, Ethernet, Wi-Fi, HaLow and USB uplinks at the same time with a priority order, health probes, failover, failback and a hot or cold Wi-Fi standby (see [Several uplinks](#several-uplinks)); uplink watchdog (reboots if no uplink is up for a set time)
 - **Per-LAN**: router IP and netmask, DHCP server on/off, pool, lease time, NAT on/off
+- **IPv4 fragments**: fragmented datagrams (large UDP, big pings) are reassembled before NAT, up to 16 KB each and 4 at a time (`HaLowRouter/ipfrag.h`; the prebuilt lwIP has no reassembly). Counters in the status `ipfrag` object.
 - **NAPT** on each LAN, and **port forwarding** (up to 16 TCP/UDP rules). The Heltec core's lwIP is built
   without NAT port mapping, so forwards are relayed by the router: the LAN device sees the router's LAN
   address as the source.
@@ -39,6 +40,8 @@ segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of 
   [USB uplink](#usb-uplink-phone-as-the-router) and [docs/USB.md](../docs/USB.md).
 - **LoRa module** (optional, off by default): on the RC32 a Waveshare Core2021-HF-M (Semtech LR2021) on the SPI3 bus next to the Ethernet chip; on the XIAO a Seeed Wio-SX1262 on the B2B connector (only with HaLow off next to the Seeed HaLow module). One job at a time: a range test (`lora ping`), a backup link (FLRC or LoRa) that shows the other units' HaLow state and can reboot them when HaLow is down, or a MeshCore repeater bridged between units over the network. See [docs/LORA.md](../docs/LORA.md).
 - **Location (GPS)** (optional): an NMEA receiver on a serial line, such as the Heltec GPS hat on the RC32 (on by default there: GPIO 44, power switch GPIO 45, bit rate measured); with `gps.pins.rx` -1 the free header pins are searched. Position, altitude, speed, satellites and fix on the overview and the Location page, `GET /api/gps`, serial `gps`; GPS time sets the clock while NTP has not (`gps.set_clock`). See [Location (GPS) and battery](#location-gps-and-battery).
+- **TFT display** (RC32, optional, off by default): the Heltec RS-T108 (1.08" 128x220, NV3001B) on the RC32 header shows the status on up to 8 pages of up to 16 items each, built on the Display page from a catalog of 67 items; the BOOT button turns pages; optional page timer and sleep. Needs Ethernet and LoRa off (same pins and SPI bus). It draws only after the first minute and pauses while free internal RAM is under 60 KB. `GET /api/display/items`, `POST /api/display`, serial `display`. See [docs/SETUP.md](../docs/SETUP.md#tft-display-optional).
+- **Traffic and CPU load**: bytes since boot and rates (bytes per second) per interface and for the WAN, and the load of each core, in the status (`traffic`, `cpu`).
 - **Battery status** (optional): a LiPo cell's voltage through a divider on an ADC pin (RC32: GPIO 7, factor 4.9, switched by GPIO 15, the GPS hat's battery port), with an estimated charge and a low warning; serial `battery [scan]`
 - **Maintenance**: firmware upgrade from the web page (OTA, A/B partitions), online update from the GitHub releases with optional automatic updates (see [Online firmware update](#online-firmware-update)), config backup/restore as JSON, reboot, factory reset, ping, system log
 
@@ -423,7 +426,7 @@ did (also one SegAP set to *Phone is the router*) needs its USB uplink reset fir
 **Serial console** (USB, 115200 baud; with the USB network or USB uplink on, it is on the new serial
 port, see [USB network adapter](#usb-network-adapter)). It's useful when the web UI can't be reached:
 `help`, `status`, `clients`, `config`, `config set {json}`, `config check {json}`, `log`, `uplink`,
-`ping <host> [n]`, `update`, `lora`, `gps`, `battery`, `reboot`, `dfu`, `factory` (`help` lists the
+`ping <host> [n]`, `update`, `lora`, `gps`, `battery`, `display`, `reboot`, `dfu`, `factory` (`help` lists the
 arguments). Run `python tools/console.py COM5 status` to send one command and print the reply.
 `config set` takes the same partial JSON as the web API (for example
 `config set {"halow":{"mode":"sta"}}`) and reboots to apply it; `config check` only validates it. The
@@ -509,6 +512,9 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/lora.*`, `lora_mesh.*` | optional LoRa radio: ping, backup link, MeshCore repeater (see [docs/LORA.md](../docs/LORA.md)) |
 | `HaLowRouter/gps.*` | optional GPS receiver: pin and bit-rate search, NMEA parser, clock from GPS time, `/api/gps*`, serial `gps` |
 | `HaLowRouter/battery.*` | optional battery monitor: VBAT through a divider, charge estimate, serial `battery` |
+| `HaLowRouter/display.*`, `display_font.h` | optional RS-T108 TFT: NV3001B driver on SPI3, page layout from the item catalog, BOOT button, low-RAM pause, `/api/display*`, serial `display` |
+| `HaLowRouter/ipfrag.*` | IPv4 fragment reassembly in front of lwIP (`ip4_input` wrap), before NAT; status `ipfrag` |
+| `HaLowRouter/netstats.*` | traffic counters per interface (`ethernet_input` / `ethernet_output` wraps) and CPU load (a 1 kHz timer sampling each core); status `traffic` and `cpu` |
 | `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
 | `boards/xiao-elecrow/` | variant header (pin map) for the Elecrow HaLow module; partition table and BCF come from `boards/xiao/` (`build.ps1 -Board xiao -XiaoModule elecrow`) |
 | `libraries/TinyUSB_HaLow/` | vendored, pruned TinyUSB (pinned commit, see its README) |
@@ -690,12 +696,14 @@ guard's wraps below); to build there, put this line in a `platform.local.txt` ne
 `platform.txt`:
 
 ```
-build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500 -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx -Wl,--wrap=netif_set_default -Wl,--wrap=dns_setserver -Wl,--wrap=tcpip_input
+build.extra_libs=-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500 -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx -Wl,--wrap=netif_set_default -Wl,--wrap=dns_setserver -Wl,--wrap=ip4_input -Wl,--wrap=ethernet_input -Wl,--wrap=ethernet_output -Wl,--wrap=tcpip_input
 ```
 
 Without the W5500 wraps the log says the W5100 driver is missing; without the `mm...` wraps, or the
-`netif_set_default` / `dns_setserver` wraps (uplink arbitration, `HaLowRouter/uplink_wrap.h`), the link
-fails with undefined `__real_...` references. Without `tcpip_input` (the uplink engine's test-fault
+`netif_set_default` / `dns_setserver` wraps (uplink arbitration, `HaLowRouter/uplink_wrap.h`), or the
+`ip4_input` wrap (IPv4 fragment reassembly, `HaLowRouter/ipfrag.h`), or the `ethernet_input` /
+`ethernet_output` wraps (traffic counters, `HaLowRouter/netstats.h`), the link fails with undefined
+`__real_...` references. These are needed on every build, the Morse ones included. Without `tcpip_input` (the uplink engine's test-fault
 filter, `HaLowRouter/uplinks.cpp`) the link still succeeds, but a `uplink fault <if> gw|inet` then
 only fails the health checks and lets the data through, and the HaLow AP no longer relays between its
 stations (`HaLowRouter/halow_relay.h`). That line is for the default build (RC32,
@@ -723,6 +731,11 @@ The Wi-Fi driver gets 16 transmit buffers instead of the Arduino library's 32 (`
 **Ethernet → Chip** is *Auto-detect* by default: the W5500 is probed first (VERSIONR), then the W5100
 (soft reset, then the RTR reset value). The W5100 driver runs socket 0 in MACRAW mode, polls every 2 ms
 (the common modules have no INT pin), and caps SPI at 13 MHz.
+
+**Ethernet → Link speed** (`eth.speed`, W5500 only): *auto* negotiates; *100* or *10* turns
+negotiation off and forces that speed at half duplex, which is what an auto-negotiating partner picks
+(parallel detection), so the two ends match. The driver is stopped and restarted once at boot to apply
+it. 10 Mbit/s draws less power and copes with poorer cables.
 
 ## Location (GPS) and battery
 

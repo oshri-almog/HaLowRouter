@@ -4,6 +4,11 @@ A 2-layer, 23.82 × 31.0 mm hat that plugs into the **top side** of a Heltec Rad
 (ESP32-S3R8 + MM6108Q Wi-Fi HaLow) and carries an **NXG-W5500-MOD** (W5500 + RJ45) Ethernet module.
 Everything is through-hole or 0805/SOT-23 so it can be hand soldered.
 
+**Status: built, tested and working.** The v1.0 board was fabricated by JLCPCB (SMD parts assembled there
+from `fab/jlc/`) and works on three RC32s with 1.8.0 pre-release builds: W5500 detected, 100 Mbit/s full-duplex
+link, DHCP to a PC, and internet over HaLow. **JP1 must be bridged (1–2)**, otherwise the module is
+unpowered. Tested with JP1 on 1–2 (RC32 3V3); the LDO option (2–3) has not been tested.
+
 ![top](docs/hat_top_render.png)
 
 ## Files
@@ -43,7 +48,7 @@ The HaLow module already uses GPIO 1, 3, 8, 9, 10, 11, 12, 13 and 14 (it sits on
 
 ### Power select (JP1, solder jumper)
 
-* **1–2 bridged (default):** the W5500 runs from the RC32's own 3V3 (pin 19). In this case **U1, C1 and C2 are not fitted.**
+* **1–2 bridged (recommended; JP1 is open on a new board, bridge it yourself):** the W5500 runs from the RC32's own 3V3 (pin 19). In this case **U1, C1 and C2 are not fitted.**
 * **2–3 bridged:** the W5500 runs from the onboard AP2112K-3.3 LDO (U1), fed from the RC32's 5V pin. Use this if the RC32's 3V3 rail browns out under HaLow + Ethernet load. This option only works when the RC32 is powered over USB/5V, not from VBAT alone.
 * Bridge **only one** side.
 

@@ -27,7 +27,7 @@
   var PROV = QS.get('provision') === '1';
   var PROV_BOARD = QS.get('board') === 'xiao' ? 'xiao' : 'rc32';
   var KEY = PROV ? 'hlr-prov-v1-' + PROV_BOARD : 'hlr-demo-v1';
-  var FW = '1.7.1';             // the simulated firmware (hlr-config.js / hlr-status.js)
+  var FW = '1.8.0';             // the simulated firmware (hlr-config.js / hlr-status.js)
   var DOWN_MS = 7000;           // simulated reboot: no answers for this long
   var BOOT_AT = Date.now();     // page load, for counters that move
   var HLR = window.HLR || {};
@@ -156,7 +156,7 @@
              basePin: st.basePin || '', baseManual: !!st.baseManual, baseMoveAt: st.baseMoveAt == null ? null : st.baseMoveAt,
              baseBl: st.baseBl || {}, baseMoves: st.baseMoves || 0, lastBaseMove: st.lastBaseMove || null,
              meshPin: st.meshPin || 0, meshSwitches: st.meshSwitches || 0, meshLast: st.meshLast || null,
-             lora: st.lora || {} };
+             lora: st.lora || {}, dispPage: st.dispPage || 1 };
   }
 
   // ---------------------------------------------------------------- LoRa (lora.cpp, webui.cpp)
@@ -271,6 +271,7 @@
         }
         case '/api/clients': return r(json(HLR.clients(cfg, board, rt())));
         case '/api/gps': return r(json(HLR.status(cfg, board, rt()).gps));
+        case '/api/display/items': return r(json(HLR.displayItems()));
         case '/api/gps/raw': {   // gps.cpp gpsRawJson: the last sentences of the demo world's receiver
           var gs = HLR.status(cfg, board, rt()).gps;
           return r(json({ lines: gs.state === 'running' ? HLR.gpsNmea(gs) : [] }));
@@ -340,6 +341,23 @@
           if (lc.err) return wait(400).then(function () { return err(lc.err, 409); });
           if (lc.body.command === 'reboot' || lc.body.command === 'halow') log('lora link: ' + lc.body.command + ' sent to ' + lc.body.peer);
           return wait(lc.ms).then(function () { return json(lc.body); });
+        }
+        case '/api/display': {   // display.cpp displayCommand
+          var dc = '';
+          try { dc = String(JSON.parse(body || '{}').cmd || '').trim(); } catch (e) { dc = ''; }
+          var dd = cfg.display || { enabled: false, pages: [] }, on = dd.enabled && board !== 'xiao', np = (dd.pages || []).length;
+          if (!dc) return r(err('send {"cmd":"next"}', 409));
+          if (!on) return r(err('the display is not running (display.enabled)', 409));
+          st.dispPage = st.dispPage || 1;
+          if (dc === 'next') { st.dispPage = st.dispPage % np + 1; persist(); return r(json({ ok: true, msg: 'page ' + st.dispPage })); }
+          if (/^page /.test(dc)) {
+            var pn = parseInt(dc.slice(5), 10) || 0;
+            if (pn < 1 || pn > np) return r(err('page 1-' + np, 409));
+            st.dispPage = pn; persist(); return r(json({ ok: true, msg: 'page ' + pn }));
+          }
+          if (dc === 'test') return r(json({ ok: true, msg: 'colour bars for 10 s: red, green, blue, white, yellow, cyan, magenta, black from the left; a white square at the bottom right' }));
+          if (dc === 'wake' || dc === 'sleep') return r(json({ ok: true, msg: '' }));
+          return r(err('usage: display [next|page <n>|test|wake|sleep]', 409));
         }
         case '/api/gps/probe': {   // gps.cpp gpsProbe
           if (!HLR.status(cfg, board, rt()).gps.enabled) return r(err('GPS is off (gps.enabled)', 409));

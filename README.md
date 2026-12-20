@@ -28,6 +28,7 @@ settings, save and watch it reboot, scan, ping, upload firmware. Nothing leaves 
 - **Several BASEs for a remote:** a HaLow client can list up to 4 base stations of the same network
   and moves to the next one when its base loses the link, the gateway or the internet.
 - **Every other interface is a routed LAN** with its own subnet, DHCP server and NAT (NAPT).
+  Fragmented IPv4 (large UDP, big pings) is reassembled before NAT, so it passes the router too.
 - **Wi-Fi HaLow:** access point, client, 802.11s mesh gateway or mesh point; 9 regions; a channel picker
   driven by the radio's regulatory database; 1/2/4/8 MHz; WPA3-SAE or open; TX power limit; mesh peer
   whitelist; scan.
@@ -37,7 +38,7 @@ settings, save and watch it reboot, scan, ping, upload firmware. Nothing leaves 
   normal Wi-Fi AP. *Isolate stations* keeps them apart.
 - **2.4 GHz Wi-Fi:** AP, client uplink with scan, or both at once.
 - **Ethernet on SPI3:** a W5500 (the hat) or a common W5100 module, detected automatically; WAN or LAN,
-  with configurable pins.
+  with configurable pins and a link speed setting (auto, or forced 100 / 10 Mbit/s).
 - **LoRa backup radio (optional):** a Waveshare Core2021-HF-M (LR2021) on the RC32 or a Seeed
   Wio-SX1262 on the XIAO: a range test, a signed backup link (FLRC or LoRa) that shows the other units'
   HaLow state and can reboot them when HaLow is down, or a MeshCore repeater bridged between units
@@ -45,6 +46,9 @@ settings, save and watch it reboot, scan, ping, upload firmware. Nothing leaves 
 - **Location and battery (optional):** with the Heltec GPS hat on the RC32 the overview shows the
   position, satellites and GPS time. GPS time sets the clock when there is no internet. A LiPo cell on
   the hat's battery port shows as voltage and charge. Any NMEA receiver on a serial line also works.
+- **TFT display (RC32, optional):** the Heltec RS-T108 1.08" screen on the RC32 header shows the router's
+  status on up to 8 pages you build from 67 items; the BOOT button turns pages. See
+  [docs/SETUP.md](docs/SETUP.md#tft-display-optional).
 - **USB network adapter (optional):** plug a PC, Raspberry Pi or Android phone into the USB-C port and
   it gets a routed LAN (CDC-NCM, about 5 Mbit/s) plus a serial console on the same cable.
 - **USB uplink (RC32, optional):** the other way round: a phone or PC on the USB-C port is the
@@ -96,6 +100,11 @@ A 23.8 × 31 mm, 2-layer, hand-solderable board that plugs onto the RC32 and car
 (W5500 + RJ45). It has an optional on-board 3.3 V LDO. The KiCad 10 project, Gerbers, schematic,
 assembly drawing, a 1:1 fit-check print and the generator script are in [hardware/](hardware/README.md).
 
+**Built and tested:** the v1.0 board was fabricated (with its SMD parts assembled by the board house) and
+works on three RC32s: the W5500 is detected, links at 100 Mbit/s full duplex, serves DHCP to a PC and
+routes it to the internet over HaLow. Bridge the power jumper **JP1** (pads 1–2) before use: without
+it the module gets no power.
+
 <img src="hardware/docs/hat_top_render.png" alt="W5500 hat, top render" width="320"> <img src="hardware/docs/hat_bottom_render.png" alt="W5500 hat, bottom render" width="320">
 
 ## Project status
@@ -104,7 +113,7 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 |---|---|
 | HaLow, 2.4 GHz Wi-Fi, routing, DHCP, DNS, port forwarding, OTA, web UI | Tested on two RC32 units with a hardware-in-the-loop suite (13 groups in v1.2.0, plus groups for the v1.3.0 features below, and a XIAO as a third HaLow station). Results and known failures are in the [test report](firmware/tests/TEST_REPORT.md). |
 | Internet through a two-unit HaLow link | Tested: DHCP, DNS, ping and HTTP through both units' NAT. About 1 Mbit/s HTTP at 4-8 MHz on a bench. |
-| W5500 Ethernet | Firmware support complete, and absence detection tested. **Not yet verified on hardware**: the test module didn't answer on SPI. |
+| W5500 Ethernet | **Tested and working on hardware (v1.8.0):** three RC32s with the W5500 hat, each cabled to a Windows 11 PC, ran a 27-test Ethernet matrix: 76 of 78 run passed (one test needs a board without a hat and was skipped). Covered: detection (auto and forced), link speed and duplex matching the PC, DHCP (same address after a router reboot), ping (100/100; about 1 ms or less on two of the three PC adapters), web UI and API (about 0.75 MB/s), DNS proxy, the client list, routing to the HaLow AP, to another HaLow station and to the internet (2.8 to 4.4 Mbit/s HTTPS), Ethernet LAN and USB LAN at once, 300 web requests with 1400-byte pings in parallel, a router reboot, HaLow off (LAN keeps working) and all three link speeds. The 2 failures: a constant 12 ms ping that followed one PC adapter across two boards, and one load run (1 web error, 5 of 120 pings lost) that passed when repeated. Ethernet as a **static** WAN kept its address at forced 10 Mbit/s and at auto on two boards; on one, at 10 Mbit/s with link-local addresses, the gateway check answered and the PC pinged the unit 10 of 10. **Not tested:** a DHCP WAN and internet through an Ethernet WAN (no router on the Ethernet side of the bench), a cable pull, the W5500 sharing the bus with LoRa. Details in the [test report](firmware/tests/TEST_REPORT.md#v180-runs-2026-12-20). |
 | W5100 Ethernet (v1.1.0) | Tested on a red W5100 module wired to an RC32: auto-detect and forced mode, LAN and static WAN, ping, DNS, web UI, OTA update over Ethernet, 8 and 13 MHz SPI, 10/10 cold boots, 100 Mbit/s UDP floods, module power loss (recovered through /RESET) and cable unplug on the WAN (down after 30 s, up on replug), and a PC on the W5100 LAN getting a DHCP lease and reaching the internet through both units' NAT and the HaLow link (about 1.3 Mbit/s HTTPS), with no driver errors. |
 | USB network adapter (v1.2.0) | Off by default. Tested on an RC32 with Windows 11 (no driver install; DHCP, DNS, internet through the HaLow link at about 4 Mbit/s, *Offer default gateway* on and off, 15/15 HIL `usb` checks) and with an Android phone on a powered OTG cable (shown as Ethernet, used for internet). Flashing without the buttons (1200-baud touch, `dfu`, *Reboot for flashing*, `arduino-cli ... UploadMode=cdc`) and the boot-loop safe mode tested on an RC32. **Not tested:** Linux / Raspberry Pi, Windows 10, macOS. |
 | Seeed XIAO ESP32S3 + Wi-Fi HaLow Module (v1.2.0) | Separate build (`build.ps1 -Board xiao`): a USB HaLow adapter (HaLow client uplink, USB network LAN, 2.4 GHz Wi-Fi off, regions US/CA/AU) on a license-free Morse Micro driver backend. Tested on one XIAO (region US) with an earlier 1.2.0 build, before the DHCP address memory was added: flashed with esptool without pressing the buttons, joined an RC32 base station as a HaLow client with the 2.4 GHz radio off, USB network on Windows 11 (14 `usb` checks of the hardware-in-the-loop suite passed; the internet check was skipped), *Reboot for flashing*, and recovery after the base station rebooted. **Not tested:** Android and Linux hosts, web OTA on the XIAO, the HaLow crash-loop guard. See [firmware/README.md](firmware/README.md#seeed-xiao-esp32s3--wi-fi-halow-module). |
@@ -121,7 +130,9 @@ assembly drawing, a 1:1 fit-check print and the generator script are in [hardwar
 | Web flasher license restore (v1.6.0) | Checked by `firmware/tools/flasher_test.js`. **No recorded run yet** on a board with an erased license. |
 | Link status on the Clients map (v1.7.0) | Tested on two RC32s (Heltec backend, one HaLow AP and one station) running pre-release builds of 1.7.0 (the same code), with a XIAO on 1.6.0 as a second station: both signal readings and the ping time on the RC32-to-RC32 HaLow link (the XIAO showed the AP's side only), the ping to USB hosts (a PC, a Galaxy S10, a Galaxy Tab S8 Ultra), no reply shown for an uplink gateway that was not there, and one viewer's watch reaching the other RC32. The page was checked in Edge on a PC and on the tablet, and with SegAP's map on the S10. **Not tested:** the release images themselves on a board, mesh links, a Wi-Fi client uplink, Ethernet links, the XIAO and Morse builds running 1.7.0, a 1.5.x unit in the network, many devices at once, `hil.py`. Details in the [test report](firmware/tests/TEST_REPORT.md#v170-runs-2026-12-09). |
 | HaLow client recovery (v1.7.1) | A six-unit test matrix on v1.7.0 (four RC32s, two XIAOs) found an RC32 station that stayed disconnected after about 1 BASE restart in 23. Tested with builds of the fix on three RC32 stations and a XIAO: a forced stall re-associated in about 3 minutes; with the BASE off for 13 minutes the station with HaLow as its only uplink restarted at about 10 minutes, while the station whose link was forgotten after a config save and the one with a working Wi-Fi backup only re-associated; 8 of 8 BASE restarts recovered. The release images ran on three RC32s and both XIAOs, and a forced stall on the RC32 release image re-associated in 196 s. **Not tested:** a stall that happens by itself on 1.7.1, the RC32 Morse build with the fix, the Elecrow XIAO with its BASE off, the 10- and 30-minute repeats, the 3-restart cap, `hil.py`. Details in the [test report](firmware/tests/TEST_REPORT.md#v171-runs-2026-12-16-to-2026-12-17). |
-| W5500 hat PCB (v1.0) | Design passes ERC/DRC. **Not yet fabricated.** Do the paper fit check before ordering. |
+| W5500 hat PCB (v1.0) | **Fabricated, tested and working.** Boards made by JLCPCB with the SMD parts assembled there (`hardware/fab/jlc/`); headers and the W5500 module hand-soldered. Fitted on three RC32s, all three work (see W5500 Ethernet above). JP1 must be bridged (pads 1–2) or the module is unpowered. One of the bench's NXG-W5500-MOD modules was faulty (links, but never answers on SPI); the fault followed the module across boards. |
+| IPv4 fragment reassembly (v1.8.0) | Every build. Tested on three RC32s and through the HaLow AP: pings of 12000 bytes to the router over Ethernet and 4000 bytes over USB, 4000 bytes to the HaLow AP (19 of 20) and to another HaLow station (20 of 20), and 3000 bytes to the internet through two NATs (20 of 20); tested with ICMP only; in a separate run, 60 pings of 15 KB with web traffic in parallel (60 of 60, at least 86 KB of internal RAM kept free); larger than 16 KB is dropped and counted (`ipfrag` in the status). Before the fix, 4000-byte pings to the router were all lost (0 of 20, also over USB). |
+| TFT display, RS-T108 (v1.8.0) | RC32 only, off by default. On an RC32 HaLow AP with six stations and its 2.4 GHz Wi-Fi off, the firmware drove the panel for 12 minutes (132 frames, none skipped, about 72 KB of internal RAM free); with Wi-Fi on, free RAM stayed under 60 KB and drawing stayed paused (reported in the display development session). The picture on the panel is not part of this record. 17 of 17 display and link-speed validation cases gave the expected answer on an RC32. **Not tested:** the BOOT button and the sleep timer over a long run, the display together with GPS on one unit. |
 
 ## Repository layout
 

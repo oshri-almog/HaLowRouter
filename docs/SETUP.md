@@ -32,6 +32,9 @@ regulatory database for that region.
 The hat is a small 2-layer board that plugs onto the RC32's top header and carries an
 NXG-W5500-MOD (W5500 + RJ45) module. Everything is hand-solderable.
 
+The v1.0 board has been built and **tested working** on three RC32s (see the README's project status).
+JLCPCB can assemble its small SMD parts: upload `hardware/fab/jlc/BOM_JLC.csv` and `CPL_JLC.csv`.
+
 ![Hat, top](../hardware/docs/hat_top_render.png)
 
 1. Order the board from `hardware/fab/rc32_w5500_hat_gerbers.zip` (any 2-layer service, 1.6 mm).
@@ -39,6 +42,8 @@ NXG-W5500-MOD (W5500 + RJ45) module. Everything is hand-solderable.
    RC32. The header positions come from vendor drawings.
 3. Follow the BOM, power-jumper (JP1) and assembly order in [hardware/README.md](../hardware/README.md).
 4. Before first power-up, check with a meter that 3V3, 5V and GND are not shorted.
+5. **Bridge JP1, pads 1–2** (the pad marked ▲ and the middle one) with a solder blob. It is open on a new
+   board, and without it the W5500 gets no power: the log then shows `VERSIONR=0x00`.
 
 Wiring, if you hand-wire a W5500 module instead of using the hat:
 
@@ -183,6 +188,36 @@ shows the voltage on every free ADC pin, which helps to find it.
 (GPIO 40, 41) are the default Ethernet and LoRa MOSI and SCK pins. With both hats stacked, move
 Ethernet or LoRa to other pins, or cut those two lines on the GPS hat.
 
+### TFT display (optional)
+
+The Heltec **RS-T108** (1.08" 128×220 colour TFT, NV3001B controller) plugs onto the RC32 header and
+shows the router's status. Turn it on at **Display** in the web UI, or with
+`config set {"display":{"enabled":true},"eth":{"mode":"off"}}` on the console. The display uses the
+same header pins and SPI bus as the W5500 Ethernet hat (GPIO 38, 39, 4) and the LoRa module (5, 6, 16,
+17, 38), so **Ethernet and LoRa must be off** while it is on. Saving refuses otherwise. It is off by
+default. Its pins are SCK 17, MOSI 38, CS 39, DC 16, RST 4, panel power 6 (on when low) and backlight 5.
+The GPS hat and the battery monitor use other pins, so they can stay on (not yet tested together with the display).
+
+The pages are yours to set up on **Display → Pages**: up to 8 pages, each with a title, a text size
+(small: 36 characters × 13 rows, medium: 18 × 6, large: 12 × 4), labels on or off, and up to 16 items
+in the order you choose. The items cover the system (hostname, firmware, uptime, date and time, chip
+temperature, CPU load per core, internal RAM and PSRAM, HaLow low-RAM drops, last restart), the WAN
+(active uplink, address, gateway, DNS, health and round trip, uplink switches, every uplink), traffic
+(the live rate and the data since boot of the WAN, HaLow, Wi-Fi, Ethernet and USB, or all of them in a
+list), Wi-Fi HaLow (role, SSID, channel, signal, stations and their signal, relay and watchdog
+counters), Wi-Fi, Ethernet and USB, clients (lease count and list, LANs), the network (routers and
+devices on the whole network, router list), battery (voltage, charge, a bar), GPS (fix, position,
+altitude, speed, satellites, time), LoRa, and an empty row or a line. List items take one row per entry.
+The default pages are an overview, HaLow, clients, traffic and network; **Restore the default pages**
+brings them back. Traffic is counted on every Ethernet-type interface since boot. CPU load is estimated
+from how often each core goes idle. The title bar is green while the WAN is up, red while it is down and amber when no uplink is configured; "low RAM, paused" shows in it while drawing is paused.
+**Show**, **Next page** and **Colour test** on the same page drive the display from the browser. Press the **BOOT** button for the next page; **Next page every** turns
+pages by itself and **Screen off after** switches the backlight off until the next press. The panel is
+write-only, so the firmware cannot tell whether one is plugged in. On the console, `display` shows the
+state, `display page 2` jumps to a page and `display test` shows colour bars for 10 s. The bars run red,
+green, blue, white, yellow, cyan, magenta and black from the left. Wrong colours or a mirrored picture
+point to a different panel revision.
+
 ## 3. Flash the firmware
 
 ### Option A: web flasher (easiest)
@@ -212,17 +247,17 @@ image use Option B.
 Download `HaLowRouter-vX.Y.Z-merged.bin` from the
 [latest release](https://github.com/oshri-almog/HaLowRouter/releases/latest) and write it at `0x0`. On a
 XIAO use `HaLowRouter-xiao-vX.Y.Z-merged.bin` (Seeed HaLow module) or
-`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.7.1:
+`HaLowRouter-xiao-elecrow-vX.Y.Z-merged.bin` (Elecrow HaLow module) instead. The examples use v1.8.0:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.7.1-merged.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 HaLowRouter-v1.8.0-merged.bin
 ```
 
 The merged image also covers the settings partition, so it resets the configuration. To update and keep
 your settings, flash the separate parts from the release instead:
 
 ```powershell
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.7.1.bin
+python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 HaLowRouter-v1.8.0.bin
 ```
 
 ### Option C: build from source

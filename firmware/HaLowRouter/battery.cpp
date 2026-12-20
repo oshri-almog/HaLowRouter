@@ -2,6 +2,7 @@
 #include "halow_if.h"   // must be the first include (lwIP struct layout)
 #include "battery.h"
 #include "logbuf.h"
+#include "display.h"
 #include "cJSON.h"
 
 // ADC-capable GPIOs: RC32 header IO4/5/6 (ADC1) and IO16/17 (ADC2, shared with Wi-Fi), and the
@@ -23,6 +24,7 @@ static const char *pinUser(const RouterConfig &c, int p) {
     for (int8_t q : l) if (q >= 0 && q == p) return "LoRa";
   }
   if (c.gps.enabled && (p == c.gps.pinRx || p == c.gps.pinTx || p == c.gps.pinEn)) return "GPS";
+  if (displayUsesPin(c, p)) return "the display";
   return nullptr;
 }
 

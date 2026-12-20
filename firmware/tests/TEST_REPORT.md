@@ -429,3 +429,97 @@ one log message on the XIAO builds):
   `tests/followup.py`: isolation checks.
 - `tests/logs/`: logs of the final runs.
 - `tests/review_findings.json`: the first review's confirmed findings.
+
+## v1.8.0 runs (2026-12-20)
+
+Bench: four RC32s (Heltec backend) and three XIAOs (two with the Seeed HaLow module, one Elecrow). One RC32
+was the HaLow AP and internet gateway (internet over USB from a phone, later a Wi-Fi uplink); three RC32s
+carried the W5500 hat (v1.0 board), each cabled to its own USB Ethernet adapter on a Windows 11 PC. All units ran
+pre-release builds of 1.8.0 (version string still 1.7.1; the fixes from the pre-release review below were checked
+separately on the release code, and the release images got their own smoke test, see the end of this section). A bench script (`firmware/tests/eth_matrix.py`,
+plus a fleet check), not the hardware-in-the-loop suite.
+
+**Ethernet matrix**, per hat board (27 tests, 26 run; E-04, a board without a hat, skipped on all three as none was left):
+
+| Board | Pass | Fail | Notes |
+|---|---|---|---|
+| RC32 #1 | 26 | 0 | ping under 1 ms, web 0.75 MB/s, internet 4.0 Mbit/s |
+| RC32 #2 | 25 | 1 | E-27: constant 12 ms ping on this board's PC adapter (an earlier manual check of another board on the same adapter also gave 12 ms); the other two adapters gave under 1 ms with the same firmware |
+| RC32 #3 | 25 | 1 | E-18 load: 1 web error and 5 of 120 pings lost, internal RAM down to 18.6 KB (a HaLow download burst earlier in the run); passed when repeated alone (0 errors, 120 of 120, 81.9 KB) |
+
+Covered: detection (auto and forced), link state, speed and duplex against the PC, DHCP lease and the same
+address after a reboot, 100 pings, 1472- and 4000-byte pings, web UI and API with and without login, web
+throughput (0.71 to 0.79 MB/s), DNS proxy, the client list (also seen on the AP), ping and web to the HaLow AP and
+to another HaLow station, internet (DNS, ping, 5 MB HTTPS at 2.8 to 4.4 Mbit/s), Ethernet LAN and USB LAN at once,
+300 web requests with 1400-byte pings in parallel, router reboot (web back in 8 s, PC address back in 12 to 23 s),
+chip auto-detect, `eth.speed` 10, 100 and auto (the PC saw 10 half, 100 half, 100 full), HaLow off and back (LAN
+kept working, internet back 5 s after HaLow returned), 24 config-validation cases on each board, and fragmented IPv4 (E-28).
+
+**IPv4 fragments** (new in 1.8.0): before the fix every fragmented datagram died at the router (0 of 20 pings of
+4000 bytes, also over USB). After it, on all three boards: 12000 bytes to the router, 4000 bytes over USB, 4000
+bytes to the HaLow AP and to another HaLow station, 3000 bytes to 1.1.1.1 through two NATs, all 4 or 5 of 5, and
+more than 16 KB dropped and counted. Stress on one board (the fragment-fix build, before the display code was merged): 60 pings of 15 KB with 40 web
+requests in parallel, 60 of 60, internal RAM never below 86 KB. 8.8.8.8 never answers pings over 1472 bytes, also straight from the PC.
+
+**Validation**: `check_validate_parity.js` 164 of 164 (the web demo now has the display and `eth.speed` rules), and
+the 17 display and `eth.speed` cases on an RC32 over `config check`, 17 of 17. One case (a display pin used by GPS)
+had expected the wrong message: the GPS check runs first and answers "GPS RX pin 44 is used by the display".
+
+**Display** (RS-T108 on the AP RC32, with six stations): with the AP's Wi-Fi off the firmware drew 132 frames in the
+first 12 minutes, none skipped, with about 72 KB of internal RAM free (firmware counters; the panel is write-only, so
+the picture itself is not part of this record). With Wi-Fi on, free RAM stayed under the display's 60 KB floor and
+drawing stayed paused (reported in the display development session). A review found the display reset the process-wide cJSON allocator after each frame (so the
+web UI's status builds went to internal RAM); fixed before release.
+
+**Fixes from the pre-release review**, checked on hardware with the release code:
+
+- The display reset the process-wide cJSON allocator after each frame. With the display on, 30 back-to-back web
+  status requests to the AP lowered its lowest free internal RAM from 49.4 to 43.8 KB on the old code, and from 72.3 to
+  70.8 KB with the fix.
+- A forced link speed stops and restarts the Ethernet driver, whose events could clear a static address set just after.
+  The fix waits for them. A static Ethernet WAN at forced 10 Mbit/s and at auto kept its address on two boards; on one,
+  with link-local addresses, the uplink's gateway check answered (3 ms) and the PC pinged the unit 10 of 10.
+- Updating the busy AP over HaLow failed once (the upload dropped while its free internal RAM fell to 15.7 KB); it
+  was updated over USB.
+
+**Fleet check**, six of the seven units (the seventh, a XIAO, had dropped off USB, see below): the 1.8.0 code,
+`ipfrag` active, HaLow associated, 5 pings to 8.8.8.8 from the unit itself (4 or 5 of 5). Three PCs downloading 10 MB each over their Ethernet at once through the AP: all three
+complete, 4.85 Mbit/s in total.
+
+Findings, not fixed in 1.8.0:
+
+- **The HaLow AP runs short of internal RAM with six stations under load.** Each associated station costs the AP
+  several KB (free RAM fell by about 5.5 KB when a sixth joined); with six, free internal RAM sat at 46 to 51 KB, under the RAM guard's 48 KB bulk-TX floor, and during
+  the three-PC download the AP dropped 2,746 HaLow frames (`halow_tx_dropped_lowmem`; the AP's lowest free
+  internal RAM in the fleet check was 18.6 KB). Traffic
+  still flowed. With the AP's 2.4 GHz Wi-Fi off its idle free RAM was about 72 to 80 KB, but the drops under the three-PC
+  load came with Wi-Fi already off.
+- **XIAO drop-outs on this bench were probably USB power.** One XIAO fell off USB (and HaLow) after several units
+  were flashed at once and did not enumerate again after a replug; another XIAO had fallen off USB earlier and came
+  back after a replug. In 9 AP outages (6 reboots, 3 of 90 s HaLow off) a XIAO on
+  1.8.0 and one on 1.7.1 both rejoined every time, and plugging another board into the PC power-cycled the XIAO on
+  1.7.1. Power the XIAOs from a powered hub.
+- In the log of one hat board, after a router boot, the W5500 link went down and up a few times in the first 30 s,
+  then stayed up (seen on two boots; not a test case).
+- A faulty NXG-W5500-MOD module (links at 100 Mbit/s, never answers on SPI) was found in manual checks before the
+  matrix; the fault followed the module when it was moved to another board.
+
+**Release images** (the published `HaLowRouter-v1.8.0.bin` and `HaLowRouter-xiao-v1.8.0.bin`, flashed over the web upload
+with settings kept, the AP over its USB uplink): four RC32s and the Seeed XIAO came up on 1.8.0 with `ipfrag` active,
+HaLow associated and internet from the unit itself (5 of 5 pings each). The non-disruptive half of the Ethernet matrix
+on two hat boards: 15 of 18 passed on each. Fragments on every path passed (to the AP 4 or 5 of 5), as did the web UI,
+DNS, internet (2.7 and 5.1 Mbit/s HTTPS), validation (24 cases) and latency (about 1 ms or less). The failures were
+pings through the AP while it was short of internal RAM after the load tests (18 and 14 of 20 to the AP; 100 of 100
+and 99 of 100 once idle), the station-to-station path (12 to 18 of 20), and on one board the DHCP lease list (below).
+The display API answered every command as designed (`/api/display/items` 67 items, 401 without login, an empty
+command gets the usage error). Three PCs downloading at once through the AP: 4.97 Mbit/s in total.
+
+Also seen with the release images, not caused by 1.8.0 code:
+
+- When the AP restarted for its own update, one RC32 station restarted too (`last_restart` cause `software`, no
+  recorded reason: how this firmware sees an assert inside the HaLow driver) and rejoined by itself.
+- After that unplanned restart its status listed no DHCP leases although the PC kept its address: the list is filled
+  when an address is handed out, and the PC's lease was still valid, so it did not ask again until renewal.
+- The Elecrow XIAO dropped off USB during its web upload (like the other XIAO drop-outs above), so the Elecrow release
+  image did not run on a board before publishing.
+

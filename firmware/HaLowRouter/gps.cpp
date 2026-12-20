@@ -2,6 +2,7 @@
 #include "halow_if.h"   // must be the first include (lwIP struct layout)
 #include "gps.h"
 #include "logbuf.h"
+#include "display.h"
 #include "cJSON.h"
 #include <driver/uart.h>
 #include <driver/gpio.h>
@@ -42,6 +43,7 @@ static const char *pinUser(const RouterConfig &c, int p) {
     for (int8_t q : l) if (q >= 0 && q == p) return "LoRa";
   }
   if (c.battery.pin >= 0 && (p == c.battery.pin || p == c.battery.ctrlPin)) return "the battery monitor";
+  if (displayUsesPin(c, p)) return "the display";
   return nullptr;
 }
 

@@ -9,6 +9,7 @@
 #include "lora.h"
 #include "gps.h"
 #include "battery.h"
+#include "display.h"
 #include "mmwlan.h"
 #include "mmregdb.h"
 #include <math.h>
@@ -433,6 +434,7 @@ void configDefaults(RouterConfig &c) {
   c.eth.pinRst = 39;
   c.eth.pinInt = 4;
   c.eth.spiMhz = 20;
+  c.eth.speed = 0;
 
   // 2.4 GHz Wi-Fi: rescue/management AP on by default
   c.wifi.mode = WIFI_AP_M;
@@ -521,6 +523,24 @@ void configDefaults(RouterConfig &c) {
   c.battery.dividerX100 = 490;
   c.battery.ctrlPin = 15;
   c.battery.ctrlHigh = true;
+
+  // display: the Heltec RS-T108 TFT pins (Heltec RadioCore_Library, boards/heltec_rc32.h); off by
+  // default, since the W5500 hat and the LoRa module use the same header pins
+  c.display.enabled = false;
+  c.display.flip = false;
+  c.display.brightness = 80;
+  c.display.sleepS = 0;
+  c.display.pageS = 8;
+  c.display.refreshS = 5;
+  c.display.spiMhz = 8;
+  c.display.pinSck = 17;
+  c.display.pinMosi = 38;
+  c.display.pinCs = 39;
+  c.display.pinDc = 16;
+  c.display.pinRst = 4;
+  c.display.pinEn = 6;
+  c.display.pinBl = 5;
+  displayDefaultPages(c.display);
 
   c.pfCount = 0;
 
@@ -645,6 +665,7 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddNumberToObject(pins, "rst", c.eth.pinRst);
   cJSON_AddNumberToObject(pins, "int", c.eth.pinInt);
   cJSON_AddNumberToObject(eth, "spi_mhz", c.eth.spiMhz);
+  cJSON_AddStringToObject(eth, "speed", c.eth.speed == 10 ? "10" : c.eth.speed == 100 ? "100" : "auto");
 
   cJSON *wifi = cJSON_AddObjectToObject(root, "wifi");
   cJSON_AddStringToObject(wifi, "mode", wifiModeName(c.wifi.mode));
@@ -748,6 +769,33 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddNumberToObject(bt, "divider", c.battery.dividerX100 / 100.0);
   cJSON_AddNumberToObject(bt, "ctrl_pin", c.battery.ctrlPin);
   cJSON_AddBoolToObject(bt, "ctrl_high", c.battery.ctrlHigh);
+  cJSON *dp = cJSON_AddObjectToObject(root, "display");
+  cJSON_AddBoolToObject(dp, "enabled", c.display.enabled);
+  cJSON_AddBoolToObject(dp, "flip", c.display.flip);
+  cJSON_AddNumberToObject(dp, "brightness", c.display.brightness);
+  cJSON_AddNumberToObject(dp, "sleep_s", c.display.sleepS);
+  cJSON_AddNumberToObject(dp, "page_s", c.display.pageS);
+  cJSON_AddNumberToObject(dp, "refresh_s", c.display.refreshS);
+  cJSON_AddNumberToObject(dp, "spi_mhz", c.display.spiMhz);
+  cJSON *dpp = cJSON_AddObjectToObject(dp, "pins");
+  cJSON_AddNumberToObject(dpp, "sck", c.display.pinSck);
+  cJSON_AddNumberToObject(dpp, "mosi", c.display.pinMosi);
+  cJSON_AddNumberToObject(dpp, "cs", c.display.pinCs);
+  cJSON_AddNumberToObject(dpp, "dc", c.display.pinDc);
+  cJSON_AddNumberToObject(dpp, "rst", c.display.pinRst);
+  cJSON_AddNumberToObject(dpp, "en", c.display.pinEn);
+  cJSON_AddNumberToObject(dpp, "bl", c.display.pinBl);
+  cJSON *pgs = cJSON_AddArrayToObject(dp, "pages");
+  for (int i = 0; i < c.display.pageCount; i++) {
+    const DisplayPage &pg = c.display.pages[i];
+    cJSON *po = cJSON_CreateObject();
+    cJSON_AddStringToObject(po, "title", pg.title);
+    cJSON_AddNumberToObject(po, "size", pg.size);
+    cJSON_AddBoolToObject(po, "labels", pg.labels);
+    cJSON *it = cJSON_AddArrayToObject(po, "items");
+    for (int j = 0; j < pg.n; j++) cJSON_AddItemToArray(it, cJSON_CreateString(displayItemName(pg.items[j])));
+    cJSON_AddItemToArray(pgs, po);
+  }
 
   cJSON *pf = cJSON_AddArrayToObject(root, "port_forwards");
   for (int i = 0; i < c.pfCount; i++) {
@@ -1127,6 +1175,7 @@ static bool validate(const RouterConfig &c, String &err) {
   if (!loraValidate(c, err)) return false;
   if (!gpsValidate(c, err)) return false;
   if (!batteryValidate(c, err)) return false;
+  if (!displayValidate(c, err)) return false;
   for (int i = 0; i < c.pfCount; i++) {
     const PortForward &p = c.pf[i];
     if (!p.extPort || !p.dstPort) { err = "port forward: ports must be 1-65535"; return false; }
@@ -1314,6 +1363,13 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
            getNum(p, "rst", c->eth.pinRst, -1, 48, err) && getNum(p, "int", c->eth.pinInt, -1, 48, err);
     }
     ok = ok && getNum(o, "spi_mhz", c->eth.spiMhz, 1, 40, err);
+    cJSON *sp = cJSON_GetObjectItem(o, "speed");
+    if (ok && sp) {   // "auto", "100", "10" (numbers 0/100/10 accepted too)
+      if (cJSON_IsString(sp) && !strcasecmp(sp->valuestring, "auto")) c->eth.speed = 0;
+      else if (cJSON_IsString(sp) && (!strcmp(sp->valuestring, "100") || !strcmp(sp->valuestring, "10"))) c->eth.speed = (uint8_t)atoi(sp->valuestring);
+      else if (cJSON_IsNumber(sp) && (sp->valueint == 0 || sp->valueint == 10 || sp->valueint == 100)) c->eth.speed = (uint8_t)sp->valueint;
+      else { err = "eth.speed: use auto, 100 or 10"; ok = false; }
+    }
   }
   if (ok && (o = cJSON_GetObjectItem(root, "wifi"))) {
     if ((s = jstr(o, "mode")) && !wifiModeFrom(s, c->wifi.mode)) { err = String("wifi.mode: unknown value '") + s + "'"; ok = false; }
@@ -1456,6 +1512,48 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
       double v = cJSON_IsNumber(dv) ? dv->valuedouble : -1;
       if (v < 1 || v > 20) { err = "battery.divider must be 1.00-20.00"; ok = false; }
       else c->battery.dividerX100 = (uint16_t)lround(v * 100);
+    }
+  }
+  if (ok && (o = cJSON_GetObjectItem(root, "display"))) {
+    if (!cJSON_IsObject(o)) { err = "display must be an object"; ok = false; }
+    if (ok) { getBool(o, "enabled", c->display.enabled); getBool(o, "flip", c->display.flip); }
+    ok = ok && getNum(o, "brightness", c->display.brightness, 1, 100, err) && getNum(o, "sleep_s", c->display.sleepS, 0, 3600, err) &&
+         getNum(o, "page_s", c->display.pageS, 0, 60, err) && getNum(o, "refresh_s", c->display.refreshS, 2, 60, err) && getNum(o, "spi_mhz", c->display.spiMhz, 1, 40, err);
+    cJSON *p = cJSON_GetObjectItem(o, "pins");
+    if (ok && p && !cJSON_IsObject(p)) { err = "display.pins must be an object"; ok = false; }
+    if (ok && p) ok = getNum(p, "sck", c->display.pinSck, -1, 48, err) && getNum(p, "mosi", c->display.pinMosi, -1, 48, err) &&
+                      getNum(p, "cs", c->display.pinCs, -1, 48, err) && getNum(p, "dc", c->display.pinDc, -1, 48, err) &&
+                      getNum(p, "rst", c->display.pinRst, -1, 48, err) && getNum(p, "en", c->display.pinEn, -1, 48, err) &&
+                      getNum(p, "bl", c->display.pinBl, -1, 48, err);
+    cJSON *pgs = cJSON_GetObjectItem(o, "pages");
+    if (ok && pgs) {
+      int n = cJSON_IsArray(pgs) ? cJSON_GetArraySize(pgs) : -1;
+      if (n < 1 || n > MAX_DISPLAY_PAGES) { err = "display.pages must be a list of 1-" + String(MAX_DISPLAY_PAGES) + " pages"; ok = false; }
+      for (int i = 0; ok && i < n; i++) {
+        cJSON *po = cJSON_GetArrayItem(pgs, i);
+        DisplayPage &pg = c->display.pages[i];
+        String where = "display.pages[" + String(i + 1) + "]";
+        if (!cJSON_IsObject(po)) { err = where + " must be an object"; ok = false; break; }
+        memset(&pg, 0, sizeof(pg));
+        pg.size = 1;
+        pg.labels = true;
+        cJSON *t = cJSON_GetObjectItem(po, "title");
+        if (t && (!cJSON_IsString(t) || strlen(t->valuestring) > sizeof(pg.title) - 1)) { err = where + ".title must be text of up to " + String((int)sizeof(pg.title) - 1) + " characters"; ok = false; break; }
+        if (t) scpy(pg.title, sizeof(pg.title), t->valuestring);
+        String e2;
+        if (!getNum(po, "size", pg.size, 1, 3, e2)) { err = where + ": " + e2; ok = false; break; }
+        getBool(po, "labels", pg.labels);
+        cJSON *it = cJSON_GetObjectItem(po, "items");
+        int m = cJSON_IsArray(it) ? cJSON_GetArraySize(it) : -1;
+        if (m < 0 || m > MAX_DISPLAY_ITEMS) { err = where + ".items must be a list of up to " + String(MAX_DISPLAY_ITEMS) + " items"; ok = false; break; }
+        for (int j = 0; j < m; j++) {
+          cJSON *v = cJSON_GetArrayItem(it, j);
+          int id = cJSON_IsString(v) ? displayItemId(v->valuestring) : -1;
+          if (id < 0) { err = where + ".items: unknown item '" + String(cJSON_IsString(v) ? v->valuestring : "?") + "'"; ok = false; break; }
+          pg.items[pg.n++] = (uint8_t)id;
+        }
+      }
+      if (ok) c->display.pageCount = (uint8_t)n;
     }
   }
   if (ok && (o = cJSON_GetObjectItem(root, "port_forwards")) && cJSON_IsArray(o)) {

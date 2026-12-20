@@ -140,6 +140,10 @@ $ExtraLibs = "-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500"
 $ExtraLibs += " -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx"
 # Uplink arbitration (HaLowRouter\uplink_wrap.h): every variant links these lwIP wraps
 $ExtraLibs += " -Wl,--wrap=netif_set_default -Wl,--wrap=dns_setserver"
+# IPv4 fragment reassembly in front of lwIP (HaLowRouter\ipfrag.h): the prebuilt lwIP has no IP_REASSEMBLY
+$ExtraLibs += " -Wl,--wrap=ip4_input"
+# traffic counters for the status page and the display (HaLowRouter\netstats.h): every variant
+$ExtraLibs += " -Wl,--wrap=ethernet_input -Wl,--wrap=ethernet_output"
 # the uplink engine's test-fault filter sees every received frame (uplinks.cpp, Heltec builds)
 if ($HalowBackend -ne 'morse') { $ExtraLibs += " -Wl,--wrap=tcpip_input" }
 $CleanArg = @(); if ($Clean) { $CleanArg = @("--clean") }
@@ -188,8 +192,12 @@ foreach ($w in '__wrap_mmwlan_alloc_mmpkt_for_tx', '__wrap_mmwlan_tx_wait_until_
   if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "HaLow RAM guard not linked: $w missing" }
 }
 # every variant: the uplink wraps (uplink_wrap.cpp, extern "C" so unmangled)
-foreach ($w in '__wrap_netif_set_default', '__wrap_dns_setserver') {
+foreach ($w in '__wrap_netif_set_default', '__wrap_dns_setserver', '__wrap_ip4_input') {
   if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "uplink wrap not linked: $w missing" }
+}
+# every variant: the traffic counters (netstats.cpp, extern "C" so unmangled)
+foreach ($w in '__wrap_ethernet_input', '__wrap_ethernet_output') {
+  if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "traffic counters not linked: $w missing" }
 }
 # every variant: the uplink health probes (ulprobe.cpp; its tick is extern "C" so unmangled)
 if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\bulProbeTickT\b')) { throw "probe core not linked: ulProbeTickT missing" }

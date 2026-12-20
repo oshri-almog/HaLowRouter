@@ -18,3 +18,10 @@ firmware/tests/ram_baseline.json
 fp-info-cache
 _autosave-*
 *.lck
+
+# Ethernet matrix output (firmware/tests/eth_matrix.py)
+firmware/tests/eth_results.jsonl
+firmware/tests/eth_run_*.log
+
+# bench write-ups with local network details (never committed)
+test-results/

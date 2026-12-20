@@ -1413,6 +1413,14 @@ void clientsReportStats(uint32_t out[5]) {
   out[4] = s_repTxNr;
 }
 
+int clientsNetworkCounts(int *devices, char (*names)[24], int maxNames) {
+  if (!s_mu) { if (devices) *devices = 0; return 0; }
+  buildMerged(false, millis());
+  if (devices) *devices = s_mdn;
+  for (int k = 0; names && k < s_mun && k < maxNames; k++) scpy(names[k], 24, s_mu[k].u.name);
+  return s_mun;
+}
+
 String clientsJson(bool watch) {
   if (!s_mu) return "{\"self\":\"\",\"share\":false,\"units\":[],\"devices\":[]}";
   // GET /api/clients?watch=1 is a viewer: the link probes run while it is polled (and for 60 s
