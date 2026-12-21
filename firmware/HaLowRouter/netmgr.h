@@ -91,6 +91,7 @@ bool netHalowReassociate(const char *why, bool fromSelector);   // counted in ha
 uint32_t netHalowQueueDrops();                   // Morse event queue drops (0 on Heltec)
 
 String netStatusJson();     // live status for the dashboard
+void *netStatusTree();      // the same as a cJSON tree (the caller frees it with cJSON_Delete)
 String netHalowScanJson();  // blocking HaLow scan
 // Non-blocking HaLow scan (GET /api/scan/halow?async=1): start = claim and start a web scan
 // (STA mode), else the latest scan's state and results. code: the HTTP status (409 = refused

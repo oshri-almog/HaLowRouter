@@ -94,6 +94,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <a data-p="usb">USB network</a>
  <a data-p="lora" data-cap="lora">LoRa</a>
  <a data-p="gps" data-cap="gps">Location (GPS)</a>
+ <a data-p="display" data-cap="display">Display</a>
  <a data-p="wan">WAN / Uplinks</a>
  <a data-p="dhcp">DHCP &amp; DNS</a>
  <a data-p="fw">Port Forwarding</a>
@@ -270,6 +271,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <div class="row"><label>CS / SCK / MOSI</label><div class="bar"><input type="number" style="width:80px" data-k="eth.pins.cs"><input type="number" style="width:80px" data-k="eth.pins.sck"><input type="number" style="width:80px" data-k="eth.pins.mosi"></div></div>
   <div class="row"><label>MISO / RST / INT</label><div class="bar"><input type="number" style="width:80px" data-k="eth.pins.miso"><input type="number" style="width:80px" data-k="eth.pins.rst"><input type="number" style="width:80px" data-k="eth.pins.int"></div></div>
   <div class="row"><label>SPI clock (MHz)</label><input type="number" min="1" max="40" data-k="eth.spi_mhz"><div class="help">Lower to 10-14 MHz if the link is unreliable. The W5100 is always capped at 13 MHz.</div></div>
+  <div class="row"><label>Link speed</label><select data-k="eth.speed"><option value="auto">Auto-negotiate</option><option value="100">100 Mbit/s (half duplex)</option><option value="10">10 Mbit/s (half duplex)</option></select><div class="help">W5500 only. Force 10 Mbit/s if the cable link drops or never comes up: it needs less power and copes with poorer cables. A forced speed is always half duplex so the other end, which keeps auto-negotiating, matches it.</div></div>
  </div>
 </section>
 
@@ -390,6 +392,39 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <div class="row"><label>Power switch pin</label><div class="bar"><input type="number" style="width:70px" min="-1" max="48" data-k="gps.pins.en"><label><input type="checkbox" data-k="gps.en_high"> on when high</label></div><div class="help">The GPIO that powers the receiver, -1 = always powered. Off while GPS is off.</div></div>
   <div class="row"><label>Transmit pin (TX)</label><input type="number" style="width:70px" min="-1" max="48" data-k="gps.pins.tx"><div class="help">The GPIO wired to the receiver's RX, -1 = none. Not needed: the router only listens. Needs a fixed receive pin.</div></div>
   <div class="row"><label>Bit rate</label><select data-k="gps.baud" data-num><option value="0">find it</option><option value="4800">4800</option><option value="9600">9600</option><option value="19200">19200</option><option value="38400">38400</option><option value="57600">57600</option><option value="115200">115200</option><option value="230400">230400</option><option value="460800">460800</option></select></div>
+ </div>
+</section>
+
+<!-- ============ Display ============ -->
+<section id="p-display" class="hide">
+ <h2>Display</h2>
+ <div class="card">
+  <div class="row"><label>TFT display</label><input type="checkbox" data-k="display.enabled"><div class="help">The Heltec RS-T108 1.08" TFT (128&times;220) on the RC32 header. It shows the router's status on configurable pages (by default overview, HaLow, clients, traffic, network). It uses the same header pins and SPI bus as the W5500 Ethernet hat and the LoRa module, so <b>Ethernet and LoRa must be off</b> to turn it on. Applied at boot.</div></div>
+  <div data-show="display.enabled==true">
+   <div class="row"><label>Brightness (%)</label><input type="number" style="width:80px" min="1" max="100" data-k="display.brightness"></div>
+   <div class="row"><label>Redraw every (s)</label><input type="number" style="width:80px" min="2" max="60" data-k="display.refresh_s"><div class="help">How often the page is redrawn with fresh values. The display also pauses (keeping the last picture, with <i>low RAM</i> in the title bar) while the router has under 60 KB of internal RAM free, so it never takes memory HaLow traffic needs.</div></div>
+   <div class="row"><label>Next page every (s)</label><input type="number" style="width:80px" min="0" max="60" data-k="display.page_s"><div class="help">0 = only when you press the BOOT button. The BOOT button always turns to the next page.</div></div>
+   <div class="row"><label>Screen off after (s)</label><input type="number" style="width:80px" min="0" max="3600" data-k="display.sleep_s"><div class="help">Switches the backlight off after this long without a BOOT-button press; a press wakes it. 0 = always on.</div></div>
+   <div class="row"><label>Upside down</label><input type="checkbox" data-k="display.flip"><div class="help">Turns the picture 180&deg;.</div></div>
+  </div>
+ </div>
+ <div class="card" data-show="display.enabled==true">
+  <h3>Status</h3>
+  <div class="kv" id="dispLive"></div>
+  <div class="bar" style="margin-top:10px"><button class="btn" onclick="dispCmd('next')">Next page</button><button class="btn" onclick="dispCmd('test')">Colour test (10 s)</button><button class="btn" onclick="dispCmd('wake')">Wake</button><span id="dispRes" class="mut"></span></div>
+ </div>
+ <div class="card" data-show="display.enabled==true">
+  <h3>Pages</h3>
+  <p class="mut">Up to 8 pages with up to 16 items each, shown in this order. <b>Text size</b>: small fits 36 characters &times; 13 rows, medium 18 &times; 6, large 12 &times; 4. List items (marked &#9776;) take one row per entry and fill the rows left on the page. Changes show on the display after <b>Save</b>.</p>
+  <div id="dispPages"></div>
+  <div class="bar" style="margin-top:10px"><button class="btn" onclick="dpAddPage()">Add page</button><button class="btn" onclick="dpDefaults()">Restore the default pages</button></div>
+ </div>
+ <div class="card" data-show="display.enabled==true">
+  <h3>Hardware (advanced)</h3>
+  <p class="mut">The defaults match the Heltec RS-T108: SCK 17, MOSI 38, CS 39, DC 16, RST 4, panel power 6 (on when low), backlight 5. Only change these for a display wired differently.</p>
+  <div class="row"><label>SCK / MOSI / CS / DC</label><div class="bar"><input type="number" style="width:70px" data-k="display.pins.sck"><input type="number" style="width:70px" data-k="display.pins.mosi"><input type="number" style="width:70px" data-k="display.pins.cs"><input type="number" style="width:70px" data-k="display.pins.dc"></div></div>
+  <div class="row"><label>RST / power / backlight</label><div class="bar"><input type="number" style="width:70px" data-k="display.pins.rst"><input type="number" style="width:70px" data-k="display.pins.en"><input type="number" style="width:70px" data-k="display.pins.bl"></div><div class="help">RST and power may be -1 (not wired).</div></div>
+  <div class="row"><label>SPI clock (MHz)</label><input type="number" style="width:80px" min="1" max="40" data-k="display.spi_mhz"></div>
  </div>
 </section>
 
@@ -556,7 +591,7 @@ function ipOk(s){return /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d
 
 // ---------- navigation ----------
 function go(p){page=p;$$('nav a').forEach(a=>a.classList.toggle('on',a.dataset.p===p));$$('main>section').forEach(s=>s.classList.toggle('hide',s.id!=='p-'+p));$('#nav').classList.remove('open');
- if(['status','clients','usb','wan','lora','gps'].includes(p))refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();if(p==='maint')fwPoll(true);location.hash=p}
+ if(['status','clients','usb','wan','lora','gps','display'].includes(p))refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();if(p==='display')renderDispPages();if(p==='maint')fwPoll(true);location.hash=p}
 $$('nav a').forEach(a=>a.onclick=()=>go(a.dataset.p));
 
 // ---------- config binding ----------
@@ -599,7 +634,7 @@ function usbOwn(){const e=$('#usbOwn');if(!e||!C||!C.usb)return;const set=h=>{if
  const used=mine?'':[['eth',C.eth.mode==='lan'],['wifi',['ap','apsta'].includes(C.wifi.mode)],['halow',['ap','mesh_gw'].includes(C.halow.mode)]].filter(([i,on])=>on&&hit(C[i].lan)).map(([i])=>'the '+ifName[i]+' LAN').concat(upl(C).filter(i=>C.wan.ifs[i]&&!C.wan.ifs[i].dhcp&&hit(C.wan.ifs[i])).map(i=>'the '+ifName[i]+' uplink')).join(' and ');
  set('<div class="row"><label>This unit&#39;s own subnet</label><div class="bar"><b>'+esc(net)+'.0/24</b>'+(mine?'':used?' <span class="mut">already used by '+esc(used)+'</span>':' <button class="btn" onclick="usbUseOwn()">Use this unit&#39;s own subnet</button>')+'</div>'+(!mine&&cur==='192.168.170'&&net!=='192.168.170'?'<div class="help">192.168.170.0/24 was every unit&#39;s USB subnet by default before each unit got its own, so other units may use it too: a host plugged into two units at once would see two identical networks.</div>':'')+'</div>')}
 function usbUseOwn(){Object.assign(C.usb.lan,usbOwnLan());fill();markDirty();if(page==='dhcp')renderDhcp()}
-async function loadCfg(){if(!S)try{S=await api('/api/status')}catch(e){}C=await api('/api/config');if(!C.lora)C.lora={enabled:false,freq_khz:0,tx_dbm:14,sf:9,bw_khz:125,cr:5,sync_word:18,spi_mhz:8,irq_dio:11,pins:{nss:5,rst:6,busy:16,irq:17,sck:41,mosi:40,miso:38,rxen:-1}};C.lora.mode=C.lora.mode||'ping';C.lora.link=Object.assign({modem:'auto',flrc_kbps:260,key:'',beacon_s:10,remote_cmds:true},C.lora.link);if(C.lora.pins&&C.lora.pins.rxen===undefined)C.lora.pins.rxen=-1;C.lora.meshcore=Object.assign({freq_khz:0,bw_khz:0,sf:0,cr:0,bridge:true,advert_h:12,name:''},C.lora.meshcore);if(!C.usb)C.usb={mode:'off',offer_gateway:true,lan:Object.assign({dhcp:true,lease_min:120,nat:true},usbOwnLan())};
+async function loadCfg(){if(!S)try{S=await api('/api/status')}catch(e){}C=await api('/api/config');if(C.eth&&C.eth.speed===undefined)C.eth.speed='auto';if(!C.lora)C.lora={enabled:false,freq_khz:0,tx_dbm:14,sf:9,bw_khz:125,cr:5,sync_word:18,spi_mhz:8,irq_dio:11,pins:{nss:5,rst:6,busy:16,irq:17,sck:41,mosi:40,miso:38,rxen:-1}};C.lora.mode=C.lora.mode||'ping';C.lora.link=Object.assign({modem:'auto',flrc_kbps:260,key:'',beacon_s:10,remote_cmds:true},C.lora.link);if(C.lora.pins&&C.lora.pins.rxen===undefined)C.lora.pins.rxen=-1;C.lora.meshcore=Object.assign({freq_khz:0,bw_khz:0,sf:0,cr:0,bridge:true,advert_h:12,name:''},C.lora.meshcore);if(!C.usb)C.usb={mode:'off',offer_gateway:true,lan:Object.assign({dhcp:true,lease_min:120,nat:true},usbOwnLan())};
  if(!C.wan.ifs){const a=()=>({dhcp:C.wan.dhcp,ip:C.wan.ip,mask:C.wan.mask,gw:C.wan.gw,dns1:C.wan.dns1,dns2:C.wan.dns2});Object.assign(C.wan,{order:['eth','halow','wifi'],ifs:{eth:a(),halow:a(),wifi:a()},inet_probe:'auto',probe:['1.1.1.1','8.8.8.8'],probe_s:5,fail_n:3,ok_n:3,failback_s:60,wifi_standby:'hot'})}
  if(!C.halow.bases)Object.assign(C.halow,{bases:['','','',''],base_names:['','','',''],bases_only:false,failback:false,fail_s:40});
  // The router leaves an unused USB uplink out of wan.order / wan.ifs (older firmware refuses "usb" there): put it
@@ -707,7 +742,7 @@ async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=
  // usb.mode wan: the USB host is an uplink, so the rows show the uplink's address, gateway and protocol
  const u=S.usb||{mode:'off'},uw=u.mode==='wan';kv('#stUsb',[['Mode','<span class="pill">'+esc(u.mode)+'</span>'+(uw?' <span class="mut">(uplink)</span>':'')],u.paused&&['Paused',(u.paused==='safe_mode'?'safe mode after repeated crashes':'reboot for flashing')+' <span class="mut">(USB-Serial/JTAG port active; the next reset turns USB networking back on)</span>'],u.mode!=='off'&&!u.paused&&['Host',u.error?'<span class="down">'+esc(u.error)+'</span>':!u.started?'<span class="mut">starting</span>':yes(u.link,'connected',u.suspended?'suspended':u.mounted?'attached, interface not active':'not connected')],u.mode==='lan'&&['Address',esc(u.ip)+(u.offer_gateway===false?' <span class="mut">(no gateway offered)</span>':'')],
   uw&&!u.paused&&['Address',u.ip&&u.ip!=='0.0.0.0'?esc(u.ip)+' / '+esc(u.mask):'<span class="mut">none yet</span>'],uw&&!u.paused&&u.gw&&u.gw!=='0.0.0.0'&&['Gateway',esc(u.gw)],uw&&['Protocol',u.dhcp?'DHCP client':'static'],uw&&['Admin from the host',u.wan_admin?'allowed':'off'],u.mode!=='off'&&['Frames',u.rx_frames+' in / '+u.tx_frames+' out'+(u.tx_drops||u.rx_drops?', '+(u.tx_drops+u.rx_drops)+' dropped':'')],u.stall_resets&&['Stall resets',u.stall_resets],u.host_mac&&['Host MAC',esc(u.host_mac)],u.mac&&['Router MAC',esc(u.mac)]]);
- loraStatus();gpsStatus();batStatus();
+ loraStatus();gpsStatus();batStatus();dispStatus();
  if(page==='usb'){usbOwn();$('#usbLive').innerHTML=$('#stUsb').innerHTML;if(uw)$('#usbHosts').innerHTML='';else table('#usbHosts',['Hostname','MAC','IP','Last DHCP'],(S.leases||[]).filter(l=>l.iface==='usb').map(l=>[l.host?esc(l.host):'<span class="mut">—</span>',esc(l.mac),esc(l.ip),ago(l.age_s)]),'No DHCP lease handed out on USB yet')}
  $('#stBaseCard').classList.toggle('hide',!b);if(b)renderBases(b);$('#stMeshCard').classList.toggle('hide',!(hm&&(hm.multi||hm.gws&&hm.gws.length)));if(hm&&hm.gws)renderMesh(hm);
  table('#stLans',['Interface','Subnet','DHCP','NAT'],S.lans.map(l=>[yes(l.up,ifName[l.iface],ifName[l.iface]),l.ip+' / '+l.mask,l.dhcp?'on':'off',l.nat?(l.nat_active?'active':'pending'):'off']),'No LAN segments');
@@ -950,6 +985,44 @@ function gpsStatus(){const g=S.gps;if(!g||!$('#stGps'))return;const run=g.state=
   run&&['Receiver','GPIO '+g.rx_pin+(g.tx_pin>=0?' / '+g.tx_pin:'')+', '+g.baud+' baud'+(g.auto_pins?' <span class="mut">(found by itself)</span>':'')]];
  kv('#stGps',rows);if(page!=='gps')return;
  kv('#gpsLive',rows.concat([g.enabled&&['NMEA',g.sentences+' sentences'+(g.checksum_errors?', '+g.checksum_errors+' bad':'')]]))}
+// Display (status display, display.cpp): the Display page, its page editor and commands
+function dispStatus(){const d=S.display;if(!d||page!=='display')return;
+ const st=!d.enabled?'disabled':d.state==='running'?'<span class="up">running</span>':d.state==='sleeping'?'<span class="mut">screen off (press BOOT)</span>':d.state==='failed'?'<span class="down">not started: '+esc(d.error||'')+'</span>':esc(d.state);
+ kv('#dispLive',[['State',st],d.page&&['Page',d.page+' of '+d.pages+(d.page_title?' <span class="mut">('+esc(d.page_title)+')</span>':'')],d.frames!=null&&['Frames drawn',d.frames+(d.skipped_low_ram?' <span class="mut">('+d.skipped_low_ram+' skipped, low RAM)</span>':'')],d.paused_low_ram&&['','<span class="warn">Paused: the router is low on internal RAM</span>'],
+  d.last_flush_ms!=null&&['Last update',d.last_flush_ms.toFixed(1)+' ms']])}
+async function dispCmd(c){try{const r=await api('/api/display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:c})});$('#dispRes').textContent=r.msg||'ok'}catch(e){$('#dispRes').textContent=e.message||String(e)}}
+let DI=null;   // the item catalog from the firmware: [{id, group, desc, list}]
+const DP_DEF=[{title:'',size:1,labels:true,items:['wan','halow','ethernet','wifi','usb','clients','nodes','battery','gps','cpu','memory','uptime','date_time']},
+ {title:'HaLow',size:1,labels:true,items:['halow','halow_ssid','halow_channel','halow_ip','halow_signal','halow_stations','halow_station_list']},
+ {title:'Clients',size:1,labels:true,items:['clients','client_list']},{title:'Traffic',size:1,labels:true,items:['rate_wan','total_wan','line','traffic']},
+ {title:'Network',size:1,labels:true,items:['uplinks','line','lans','nodes','node_list']}];
+function dpItemRow(by,i,j,id,n){const x=by[id];
+ return '<tr><td>'+(j+1)+'</td><td>'+(x?esc(x.desc)+(x.list?' &#9776;':'')+' <span class="mut">'+esc(x.group)+'</span>':'<span class="down">'+esc(id)+' (unknown)</span>')+'</td>'+
+  '<td style="white-space:nowrap"><button class="btn" onclick="dpMoveItem('+i+','+j+',-1)"'+(j?'':' disabled')+'>&uarr;</button><button class="btn" onclick="dpMoveItem('+i+','+j+',1)"'+(j<n-1?'':' disabled')+'>&darr;</button><button class="btn" onclick="dpDelItem('+i+','+j+')">&times;</button></td></tr>'}
+function dpPageCard(by,opts,p,i,n){
+ return '<div class="card" style="margin:8px 0;padding:10px"><div class="bar"><b>Page '+(i+1)+'</b>'+
+  '<input type="text" maxlength="15" placeholder="title (empty = hostname)" style="width:170px" data-k="display.pages.'+i+'.title">'+
+  '<select data-k="display.pages.'+i+'.size" data-num><option value="1">small text</option><option value="2">medium text</option><option value="3">large text</option></select>'+
+  '<label><input type="checkbox" data-k="display.pages.'+i+'.labels"> labels</label><span class="sp"></span>'+
+  '<button class="btn" title="Move up" onclick="dpMovePage('+i+',-1)"'+(i?'':' disabled')+'>&uarr;</button><button class="btn" title="Move down" onclick="dpMovePage('+i+',1)"'+(i<n-1?'':' disabled')+'>&darr;</button>'+
+  '<button class="btn" onclick="dispCmd(\'page '+(i+1)+'\')" title="Show this page on the display now (as saved)">Show</button><button class="btn" onclick="dpDelPage('+i+')"'+(n>1?'':' disabled')+'>Remove page</button></div>'+
+  '<div class="tw"><table style="margin-top:6px">'+(p.items.map((id,j)=>dpItemRow(by,i,j,id,p.items.length)).join('')||'<tr><td class="mut">No items yet</td></tr>')+'</table></div>'+
+  '<div class="bar" style="margin-top:6px"><select id="dpAdd'+i+'" style="max-width:340px">'+opts+'</select><button class="btn" onclick="dpAddItem('+i+')"'+(p.items.length<16?'':' disabled')+'>Add item</button><span class="mut">'+p.items.length+'/16</span></div></div>'}
+async function renderDispPages(){if(!C||!C.display)return;if(!C.display.pages)C.display.pages=JSON.parse(JSON.stringify(DP_DEF));
+ if(!DI){try{DI=await api('/api/display/items')}catch(e){$('#dispPages').innerHTML='<span class="down">Could not load the item list</span>';return}}
+ const by={};DI.forEach(x=>by[x.id]=x);const groups=[...new Set(DI.map(x=>x.group))];
+ const opts=groups.map(g=>'<optgroup label="'+esc(g)+'">'+DI.filter(x=>x.group===g).map(x=>'<option value="'+x.id+'">'+esc(x.desc)+(x.list?' &#9776;':'')+'</option>').join('')+'</optgroup>').join('');
+ const P=C.display.pages;
+ $('#dispPages').innerHTML=P.map((p,i)=>dpPageCard(by,opts,p,i,P.length)).join('');
+ $$('#dispPages [data-k]').forEach(setField)}
+function dpChanged(){markDirty();renderDispPages()}
+function dpAddPage(){const P=C.display.pages;if(P.length>=8)return toast('Max 8 pages',true);P.push({title:'Page '+(P.length+1),size:1,labels:true,items:['hostname','wan','uptime']});dpChanged()}
+function dpDelPage(i){if(C.display.pages.length<2)return;C.display.pages.splice(i,1);dpChanged()}
+function dpMovePage(i,d){const P=C.display.pages,j=i+d;if(j<0||j>=P.length)return;const t=P[i];P[i]=P[j];P[j]=t;dpChanged()}
+function dpAddItem(i){const it=C.display.pages[i].items;if(it.length>=16)return toast('Max 16 items on a page',true);it.push($('#dpAdd'+i).value);dpChanged()}
+function dpDelItem(i,j){C.display.pages[i].items.splice(j,1);dpChanged()}
+function dpMoveItem(i,j,d){const it=C.display.pages[i].items,k=j+d;if(k<0||k>=it.length)return;const t=it[j];it[j]=it[k];it[k]=t;dpChanged()}
+function dpDefaults(){C.display.pages=JSON.parse(JSON.stringify(DP_DEF));dpChanged()}
 // Battery (status battery, battery.cpp): the overview card, shown while a sense pin is set
 function batStatus(){const b=S.battery,card=$('#stBatCard');if(!card)return;card.classList.toggle('hide',!(b&&b.enabled));if(!b||!b.enabled)return;
  const bar=b.percent!=null?' <span class="mut">'+'▮'.repeat(Math.round(b.percent/20))+'▯'.repeat(5-Math.round(b.percent/20))+'</span>':'';
@@ -986,7 +1059,7 @@ function flash(){const f=$('#fwFile').files[0];if(!f)return toast('Choose a .bin
 
 // ---------- boot ----------
 loadCfg().then(()=>{const h=location.hash.slice(1);go(h&&$('#p-'+h)?h:'status')}).catch(e=>toast(e.message,true));
-setInterval(()=>{if(['status','clients','usb','wan','lora','gps'].includes(page)&&!document.hidden)refresh()},4000);
+setInterval(()=>{if(['status','clients','usb','wan','lora','gps','display'].includes(page)&&!document.hidden)refresh()},4000);
 </script>
 </body>
 </html>

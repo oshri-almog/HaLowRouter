@@ -47,6 +47,10 @@ bool clientsDnsLookup(const char *qname, uint32_t *ip);
 // the link probes run while it polls (and for 60 s after).
 String clientsJson(bool watch = false);
 
+// Loop task (the TFT display): the routers (units, this one first) and devices in the merged
+// network view, without building the JSON. names may be nullptr; up to maxNames are copied.
+int clientsNetworkCounts(int *devices, char (*names)[24], int maxNames);
+
 // Any task: the WAN now reaches another parent (e.g. the HaLow STA moved to another BASE).
 // The view learned from the old parent is dropped and a REPORT goes to the new one at once.
 void clientsUplinkChanged();

@@ -33,6 +33,7 @@
 #include "usbnet.h"
 #include "imgtag.h"
 #include "memguard.h"
+#include "ipfrag.h"
 #include "halow_sta.h"
 #include "dnsproxy.h"
 #include "uplink_wrap.h"
@@ -45,6 +46,8 @@
 #include "lora.h"
 #include "gps.h"
 #include "battery.h"
+#include "display.h"
+#include "netstats.h"
 #include <esp_heap_caps.h>
 #if HLR_HALOW_MORSE
 #include <bootloader_random.h>
@@ -735,6 +738,29 @@ static void lanDhcpDnsCb(void *) {
   }
 }
 
+// Forced link speed (eth.speed 100 or 10), W5500 only. Autonegotiation off and
+// half duplex: an autonegotiating partner falls back to parallel detection,
+// which always picks half duplex, so a forced full duplex would mismatch.
+// 10BASE-T also needs less transmit power than 100BASE-TX. The IDF requires
+// the driver to be stopped while these are changed.
+static void ethForceSpeed(uint8_t mbps) {
+  esp_eth_handle_t h = ETH.handle();
+  if (!h) return;
+  bool an = false;
+  eth_speed_t sp = mbps == 10 ? ETH_SPEED_10M : ETH_SPEED_100M;
+  eth_duplex_t dx = ETH_DUPLEX_HALF;
+  esp_err_t r = esp_eth_stop(h);
+  if (r == ESP_OK) r = esp_eth_ioctl(h, ETH_CMD_S_AUTONEGO, &an);
+  if (r == ESP_OK) r = esp_eth_ioctl(h, ETH_CMD_S_SPEED, &sp);
+  if (r == ESP_OK) r = esp_eth_ioctl(h, ETH_CMD_S_DUPLEX_MODE, &dx);
+  esp_err_t r2 = esp_eth_start(h);
+  // esp_eth_stop/start post STOP and START events that the Arduino ETH class handles in the event
+  // task (STOP clears its static-IP flag): let them run before ethBegin() sets the address.
+  delay(300);
+  if (r == ESP_OK && r2 == ESP_OK) logf("eth: link forced to %u Mbps half duplex (autonegotiation off)", mbps);
+  else logf("eth: forcing %u Mbps FAILED (%s / start %s), autonegotiating", mbps, esp_err_to_name(r), esp_err_to_name(r2));
+}
+
 static void ethBegin() {
 #ifdef HLR_BOARD_XIAO
   return;   // no Ethernet on the XIAO: its free GPIOs are taken by the HaLow module
@@ -792,6 +818,7 @@ static void ethBegin() {
   logf("eth: %s driver started, SPI %u MHz%s", w5100 ? "W5100" : "W5500", mhz,
        w5100 ? " (polled; the W5100 has no link status)" : "");
   s_ethStarted = true;
+  if (!w5100 && e.speed) ethForceSpeed(e.speed);
   ETH.setHostname(cfg.sys.hostname);
   const WanCfg wan = configUplinkWan(cfg, WAN_ETH);   // its own addressing as an uplink
   if (e.mode == ETH_LAN) {
@@ -2211,7 +2238,7 @@ String netUplinkStatusJson() {
   return printAndFree(root);
 }
 
-String netStatusJson() {
+void *netStatusTree() {
   cJSON *root = cJSON_CreateObject();
 
   // System
@@ -2223,6 +2250,7 @@ String netStatusJson() {
   cJSON_AddNumberToObject(sys, "heap_min", ESP.getMinFreeHeap());
   cJSON_AddNumberToObject(sys, "psram_free", ESP.getFreePsram());
   memguardJson(cJSON_AddObjectToObject(root, "mem"));
+  ipfragJson(cJSON_AddObjectToObject(root, "ipfrag"));
   cJSON_AddNumberToObject(sys, "cpu_mhz", ESP.getCpuFreqMHz());
   cJSON_AddStringToObject(sys, "reset_reason", resetReasonStr());
   {
@@ -2265,6 +2293,7 @@ String netStatusJson() {
     cJSON_AddBoolToObject(caps, "lora", loraBoardHas());               // optional LoRa module (lora.cpp)
   cJSON_AddStringToObject(caps, "lora_chip", loraChip());            // LR2021 (RC32) / SX1262 (XIAO)
     cJSON_AddBoolToObject(caps, "gps", gpsBoardHas());                 // optional GPS receiver (gps.cpp)
+    cJSON_AddBoolToObject(caps, "display", displayBoardHas());         // optional TFT display (display.cpp)
     cJSON *um = cJSON_AddArrayToObject(caps, "usb_modes");             // "wan" (USB uplink): Heltec backend only
     for (int m = USB_OFF; m <= USB_WAN; m++)
       if (configUsbModeAllowed((UsbMode)m)) cJSON_AddItemToArray(um, cJSON_CreateString(usbModeName((UsbMode)m)));
@@ -2471,6 +2500,8 @@ String netStatusJson() {
   loraStatusJson(root);   // optional LoRa module
   gpsStatusJson(root);    // optional GPS receiver
   batteryStatusJson(root);   // optional battery monitor
+  displayStatusJson(root);   // optional TFT display
+  netstatsStatusJson(root);  // traffic and CPU load
 
   // USB network adapter
   {
@@ -2547,8 +2578,10 @@ String netStatusJson() {
     addHost(o, copy[i].iface, copy[i].mac);
     cJSON_AddItemToArray(ls, o);
   }
-  return printAndFree(root);
+  return root;
 }
+
+String netStatusJson() { return printAndFree((cJSON *)netStatusTree()); }
 
 // One scan engine entry: the legacy keys plus bw and freq_khz (the Morse scan's list)
 static void addHalowScanEntry(cJSON *arr, const HalowScanEntry &e) {

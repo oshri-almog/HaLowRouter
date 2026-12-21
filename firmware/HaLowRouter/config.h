@@ -5,7 +5,7 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.7.1"
+#define FW_VERSION "1.8.0"
 
 #define MAX_PORT_FORWARDS 16
 #define HLR_BASES 4                        // BASEs a HaLow client can list (halow.bases)
@@ -79,6 +79,7 @@ struct EthCfg {
   LanCfg lan;
   int8_t pinCs, pinSck, pinMosi, pinMiso, pinRst, pinInt;
   uint8_t spiMhz;
+  uint8_t speed;   // 0 = autonegotiate, 100 or 10 = forced (half duplex), W5500 only
 };
 
 struct WifiCfg {
@@ -191,6 +192,30 @@ struct BatteryCfg {
   bool ctrlHigh;        // ctrlPin level that switches it on
 };
 
+// Optional TFT status display (display.cpp): the Heltec RS-T108 (1.08" 128x220 NV3001B, SPI) on the
+// RC32 header. Its pins overlap the W5500 hat's and the LoRa module's, so it runs only while those are off.
+static const int MAX_DISPLAY_PAGES = 8;
+static const int MAX_DISPLAY_ITEMS = 16;
+struct DisplayPage {
+  char title[16];       // shown in the title bar ("" = the hostname)
+  uint8_t size;         // text size 1-3 (1 = 36 x 13 characters, 2 = 18 x 6, 3 = 12 x 4)
+  bool labels;          // a short label in front of each value
+  uint8_t n;            // items on this page
+  uint8_t items[MAX_DISPLAY_ITEMS];   // display.cpp's item catalog (saved by name)
+};
+struct DisplayCfg {
+  bool enabled;
+  bool flip;            // turn the picture 180 degrees (header on the other side)
+  uint8_t brightness;   // backlight 1-100 %
+  uint16_t sleepS;      // backlight off after this many seconds without a BOOT-button press, 0 = always on
+  uint8_t pageS;        // turn to the next page every N seconds, 0 = only with the BOOT button
+  uint8_t refreshS;     // redraw the page every N seconds (2-60)
+  uint8_t spiMhz;       // 1-40
+  int8_t pinSck, pinMosi, pinCs, pinDc, pinRst, pinEn, pinBl;   // pinEn (panel power, active low) / pinRst may be -1
+  uint8_t pageCount;    // 1-MAX_DISPLAY_PAGES
+  DisplayPage pages[MAX_DISPLAY_PAGES];
+};
+
 struct SysCfg {
   char hostname[32];
   char adminUser[32];
@@ -218,6 +243,7 @@ struct RouterConfig {
   LoraCfg lora;
   GpsCfg gps;
   BatteryCfg battery;
+  DisplayCfg display;
   PortForward pf[MAX_PORT_FORWARDS];
   uint8_t pfCount;
 };

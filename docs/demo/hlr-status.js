@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: SIMULATION of the firmware's status output.
  *
- * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.7.1 unit
+ * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.8.0 unit
  * would return, from the demo's configuration, so the real web UI (served from GitHub Pages
  * with demo.js intercepting /api/*) behaves like a live unit:
  *
@@ -73,7 +73,7 @@
   'use strict';
   var HLR = window.HLR = window.HLR || {};
 
-  var FW = '1.7.1';
+  var FW = '1.8.0';
   var ZERO = '0.0.0.0';
   var ZERO_MAC = '00:00:00:00:00:00';
 
@@ -923,7 +923,7 @@
   function caps(B) {
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
              eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 4, halow_bases: 4, halow_scan_async: true,
-             mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name), gps: true,
+             mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name), gps: true, display: B.name !== 'xiao',
              usb_modes: B.morse ? ['off', 'lan'] : ['off', 'lan', 'wan'] };   // configUsbModeAllowed
   }
 
@@ -1204,8 +1204,9 @@
     // Ethernet
     var eo = { mode: c.eth.mode, present: e.present, chip: e.present ? e.chip : '', link_detect: true, link: e.present };
     if (e.present) {
-      eo.speed = 100;
-      eo.full_duplex = true;
+      var fsp = e.chip === 'w5500' ? (c.eth.speed || 0) : 0;   // eth.speed: forced 100 / 10 is half duplex
+      eo.speed = fsp || 100;
+      eo.full_duplex = !fsp;
       eo.mac = B.mac.eth;
       eo.ip = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : M.ul.eth.ip;
     }
@@ -1385,6 +1386,28 @@
     });
     out.lora = loraStatus(cfg, B, c, M, rtx);
     out.gps = gpsStatus(c, M, rtx);
+    // display.cpp displayStatusJson: the T108 on an RC32 when it is turned on (one frame per refresh_s)
+    var dsp = c.display || { enabled: false, pages: [] };
+    if (!dsp.enabled) out.display = { enabled: false, state: 'off' };
+    else if (B.name === 'xiao') out.display = { enabled: true, state: 'failed', error: 'invalid settings' };
+    else {
+      var dpn = Math.min(Math.max(rtx && rtx.dispPage || 1, 1), dsp.pages.length);
+      out.display = { enabled: true, state: 'running', page: dpn, pages: dsp.pages.length, page_title: dsp.pages[dpn - 1].title,
+                      frames: Math.max(0, Math.floor((M.up - 60) / (dsp.refresh_s || 5))), skipped_low_ram: 0, paused_low_ram: false,
+                      last_flush_ms: 9.7 };
+    }
+    // ipfrag.cpp: IPv4 fragments reassembled before NAT
+    // netstats.cpp: bytes and rates per interface kind, and CPU load per core
+    var tr = {}, up = Math.max(1, M.up);
+    [['halow', 24000, 61000], ['wifi', 9000, 15000], ['eth', 0, 0], ['usb', 0, 0], ['wan', 22000, 58000]].forEach(function (k) {
+      var on = k[0] === 'eth' ? e.present : k[0] === 'usb' ? !!M.usb.link : true;
+      var rx = on ? k[2] : 0, tx = on ? k[1] : 0;
+      tr[k[0]] = { rx_bytes: rx * up, tx_bytes: tx * up, rx_bps: Math.round(rx * (1 + wob(3, M.t, 1) / 10)), tx_bps: Math.round(tx * (1 + wob(5, M.t, 1) / 10)) };
+    });
+    out.traffic = tr;
+    out.cpu = { load: 9, cores: [12, 6], mhz: 240 };
+    out.ipfrag = { active: true, max_bytes: 16384, fragments: 0, reassembled: 0, pending: 0, timeouts: 0, evicted: 0,
+                   drop_oversize: 0, drop_nomem: 0, drop_bad: 0 };
     // battery.cpp: the demo world's cell, slowly discharging from 3.95 V
     var bp = c.battery.pin, bv = Math.round((3.95 - (M.up % 7200) / 7200 * 0.1 + wob(7, M.t, 1) / 200) * 100) / 100;
     out.battery = bp < 0 ? { enabled: false, pin: bp, divider: c.battery.divider, ctrl_pin: c.battery.ctrl_pin, state: 'off', voltage: null, percent: null }
@@ -1782,7 +1805,9 @@
       natLine('usb');
     }
     if (e.present) {
-      log('eth: link up 100 Mbps full');
+      var fsl = e.chip === 'w5500' ? (c.eth.speed || 0) : 0;
+      if (fsl) log('eth: link forced to ' + fsl + ' Mbps half duplex (autonegotiation off)');
+      log('eth: link up ' + (fsl || 100) + ' Mbps ' + (fsl ? 'half' : 'full'));
       var gotIp = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : M.ul.eth.addr[0];
       var gotGw = c.eth.mode === 'lan' ? norm(c.eth.lan.ip) : M.ul.eth.addr[2];
       log('eth: got IP ' + gotIp + ' gw ' + gotGw);

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Serve web/index.html with a fake JSON API so the UI can be developed (and screenshotted) on a PC.
+Not yet modelled from 1.8.0: the TFT display (caps.display, display config, /api/display*), eth.speed,
+and the status objects ipfrag, traffic and cpu; the GitHub Pages demo (docs/demo) has them.
 
     python firmware/tools/mock_server.py            ->  http://localhost:8080/
     python firmware/tools/mock_server.py --port 9000
@@ -85,7 +87,7 @@ MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
 USB_WAN = False   # --usb-wan
 ADMIN_PASS = ["admin"]   # the running admin password (GET /api/config hides it): the factory one until changed
-FW = "1.7.1"
+FW = "1.8.0"
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {

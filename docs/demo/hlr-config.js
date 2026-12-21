@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: configuration model.
  *
- * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.7.1) to browser JavaScript, so the
+ * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.8.0) to browser JavaScript, so the
  * static demo accepts and rejects settings exactly like a real unit: factory defaults
  * (configDefaults), GET /api/config (configToJson), POST /api/config (configParse + validate, with
  * the same error messages) and the boot-time repair that sets sys.config_warning (configLoad /
@@ -230,6 +230,7 @@
       for (k = 0; k < ll.length; k++) if (ll[k] >= 0 && ll[k] === p) return 'LoRa';
     }
     if (c.battery.pin >= 0 && (p === c.battery.pin || p === c.battery.ctrl_pin)) return 'the battery monitor';
+    if (displayUsesPin(c, p)) return 'the display';
     return '';
   }
   function gpsValidate(c, board) {
@@ -258,8 +259,9 @@
     if (b.pin < 0) return '';
     if (pins.indexOf(b.pin) < 0) return 'battery.pin must be -1 (none) or an ADC header pin (' + pins.join(', ') + ')';
     var gpsUses = function (p) { var g = c.gps.pins; return c.gps.enabled && (p === g.rx || p === g.tx || p === g.en) ? 'GPS' : ''; };
-    var ethLora = function (p) { var s = c.battery; c.battery = { pin: -1 }; var r = gpsPinUser(c, p); c.battery = s; return r; };
-    var u = ethLora(b.pin) || gpsUses(b.pin);
+    var ethLora = function (p) { var s = c.battery, d = c.display; c.battery = { pin: -1 }; c.display = null; var r = gpsPinUser(c, p); c.battery = s; c.display = d; return r; };
+    var dispUses = function (p) { return displayUsesPin(c, p) ? 'the display' : ''; };
+    var u = ethLora(b.pin) || gpsUses(b.pin) || dispUses(b.pin);
     if (u) return 'battery.pin ' + b.pin + ' is used by ' + u;
     var d = Math.round(b.divider * 100);
     if (d < 100 || d > 2000) return 'battery.divider must be 1.00-20.00';
@@ -267,8 +269,54 @@
     if (cp >= 0) {
       if (cp > 48 || (cp >= 22 && cp <= 25) || cp === 0 || cp === 19 || cp === 20 || (cp >= 26 && cp <= 37) || cp === b.pin)
         return 'battery.ctrl_pin ' + cp + ' is reserved or invalid';
-      var cu = ethLora(cp) || gpsUses(cp);
+      var cu = ethLora(cp) || gpsUses(cp) || dispUses(cp);
       if (cu) return 'battery.ctrl_pin ' + cp + ' is used by ' + cu;
+    }
+    return '';
+  }
+
+  // ---- RS-T108 display (display.cpp: kItems, displayDefaultPages, displayUsesPin, displayValidate) ----
+  var DISPLAY_ITEMS = ['hostname', 'firmware', 'uptime', 'date_time', 'clock', 'temperature', 'cpu', 'cpu_cores', 'memory', 'psram',
+    'mem_drops', 'last_restart', 'mac', 'wan', 'wan_ip', 'wan_gateway', 'wan_dns', 'wan_health', 'wan_switches', 'uplinks',
+    'rate_wan', 'rate_halow', 'rate_wifi', 'rate_eth', 'rate_usb', 'total_wan', 'total_halow', 'total_wifi', 'total_eth', 'total_usb',
+    'traffic', 'halow', 'halow_ssid', 'halow_channel', 'halow_ip', 'halow_signal', 'halow_bssid', 'halow_stations',
+    'halow_station_list', 'halow_relay', 'halow_watchdog', 'wifi', 'wifi_ap', 'wifi_sta', 'wifi_clients', 'ethernet', 'eth_ip',
+    'usb', 'usb_ip', 'clients', 'client_list', 'lans', 'nodes', 'network_devices', 'node_list', 'battery', 'battery_bar', 'gps',
+    'gps_position', 'gps_altitude', 'gps_speed', 'gps_satellites', 'gps_time', 'lora', 'lora_stats', 'blank', 'line'];
+  // display.cpp kItems as GET /api/display/items serves them: {id, group, desc, list}
+  var DISPLAY_CATALOG = [{"id":"hostname","group":"System","desc":"Hostname","list":false},{"id":"firmware","group":"System","desc":"Firmware version and board","list":false},{"id":"uptime","group":"System","desc":"Time since boot","list":false},{"id":"date_time","group":"System","desc":"Local date and time (once NTP or GPS set the clock)","list":false},{"id":"clock","group":"System","desc":"Local time, with seconds","list":false},{"id":"temperature","group":"System","desc":"Chip temperature","list":false},{"id":"cpu","group":"System","desc":"CPU load (both cores) and clock","list":false},{"id":"cpu_cores","group":"System","desc":"CPU load of each core","list":false},{"id":"memory","group":"System","desc":"Internal RAM free and lowest since boot","list":false},{"id":"psram","group":"System","desc":"PSRAM free","list":false},{"id":"mem_drops","group":"System","desc":"HaLow packets dropped for low RAM (tx / rx)","list":false},{"id":"last_restart","group":"System","desc":"Cause of the last restart","list":false},{"id":"mac","group":"System","desc":"The unit's MAC address","list":false},{"id":"wan","group":"Internet / WAN","desc":"Active uplink, its address and state","list":false},{"id":"wan_ip","group":"Internet / WAN","desc":"WAN address and mask","list":false},{"id":"wan_gateway","group":"Internet / WAN","desc":"WAN gateway","list":false},{"id":"wan_dns","group":"Internet / WAN","desc":"Upstream DNS servers","list":false},{"id":"wan_health","group":"Internet / WAN","desc":"Uplink health and gateway / internet round trip","list":false},{"id":"wan_switches","group":"Internet / WAN","desc":"Uplink switches since boot and the last one","list":false},{"id":"uplinks","group":"Internet / WAN","desc":"Every uplink with its state (list)","list":true},{"id":"rate_wan","group":"Traffic","desc":"WAN traffic now (down / up)","list":false},{"id":"rate_halow","group":"Traffic","desc":"HaLow traffic now","list":false},{"id":"rate_wifi","group":"Traffic","desc":"Wi-Fi traffic now","list":false},{"id":"rate_eth","group":"Traffic","desc":"Ethernet traffic now","list":false},{"id":"rate_usb","group":"Traffic","desc":"USB network traffic now","list":false},{"id":"total_wan","group":"Traffic","desc":"WAN data since boot","list":false},{"id":"total_halow","group":"Traffic","desc":"HaLow data since boot","list":false},{"id":"total_wifi","group":"Traffic","desc":"Wi-Fi data since boot","list":false},{"id":"total_eth","group":"Traffic","desc":"Ethernet data since boot","list":false},{"id":"total_usb","group":"Traffic","desc":"USB network data since boot","list":false},{"id":"traffic","group":"Traffic","desc":"Every interface: rate and total (list)","list":true},{"id":"halow","group":"Wi-Fi HaLow","desc":"HaLow role and state","list":false},{"id":"halow_ssid","group":"Wi-Fi HaLow","desc":"HaLow network name","list":false},{"id":"halow_channel","group":"Wi-Fi HaLow","desc":"Frequency, bandwidth and region","list":false},{"id":"halow_ip","group":"Wi-Fi HaLow","desc":"HaLow address","list":false},{"id":"halow_signal","group":"Wi-Fi HaLow","desc":"Signal and noise (station)","list":false},{"id":"halow_bssid","group":"Wi-Fi HaLow","desc":"Access point the station uses","list":false},{"id":"halow_stations","group":"Wi-Fi HaLow","desc":"Number of connected stations (access point)","list":false},{"id":"halow_station_list","group":"Wi-Fi HaLow","desc":"Every connected station with its signal (list)","list":true},{"id":"halow_relay","group":"Wi-Fi HaLow","desc":"Station-to-station relay counters","list":false},{"id":"halow_watchdog","group":"Wi-Fi HaLow","desc":"Link watchdog counters (station)","list":false},{"id":"wifi","group":"Wi-Fi 2.4 GHz","desc":"Wi-Fi role, access point clients and station signal","list":false},{"id":"wifi_ap","group":"Wi-Fi 2.4 GHz","desc":"Access point name and channel","list":false},{"id":"wifi_sta","group":"Wi-Fi 2.4 GHz","desc":"Network the station uses and its signal","list":false},{"id":"wifi_clients","group":"Wi-Fi 2.4 GHz","desc":"Number of Wi-Fi clients","list":false},{"id":"ethernet","group":"Ethernet / USB","desc":"Ethernet role, cable link, speed and duplex","list":false},{"id":"eth_ip","group":"Ethernet / USB","desc":"Ethernet address","list":false},{"id":"usb","group":"Ethernet / USB","desc":"USB networking role, link and address","list":false},{"id":"usb_ip","group":"Ethernet / USB","desc":"USB networking address","list":false},{"id":"clients","group":"Clients and network","desc":"Number of devices with a lease from this unit","list":false},{"id":"client_list","group":"Clients and network","desc":"Every device with a lease: address, LAN, name (list)","list":true},{"id":"lans","group":"Clients and network","desc":"Every LAN with its address (list)","list":true},{"id":"nodes","group":"Clients and network","desc":"Number of routers (HaLowRouter units) in the network","list":false},{"id":"network_devices","group":"Clients and network","desc":"Number of devices on the whole network (all units)","list":false},{"id":"node_list","group":"Clients and network","desc":"Every router in the network, this one first (list)","list":true},{"id":"battery","group":"Battery and GPS","desc":"Battery voltage and charge","list":false},{"id":"battery_bar","group":"Battery and GPS","desc":"Battery charge as a bar","list":false},{"id":"gps","group":"Battery and GPS","desc":"GPS state, fix and satellites","list":false},{"id":"gps_position","group":"Battery and GPS","desc":"Latitude, longitude","list":false},{"id":"gps_altitude","group":"Battery and GPS","desc":"Altitude","list":false},{"id":"gps_speed","group":"Battery and GPS","desc":"Speed and heading","list":false},{"id":"gps_satellites","group":"Battery and GPS","desc":"Satellites used and in view","list":false},{"id":"gps_time","group":"Battery and GPS","desc":"GPS time (UTC)","list":false},{"id":"lora","group":"LoRa","desc":"LoRa state, chip and modem","list":false},{"id":"lora_stats","group":"LoRa","desc":"LoRa packets and last signal","list":false},{"id":"blank","group":"Layout","desc":"An empty row","list":false},{"id":"line","group":"Layout","desc":"A horizontal line","list":false}];
+  var MAX_DISPLAY_PAGES = 8, MAX_DISPLAY_ITEMS = 16, DISPLAY_TITLE_MAX = 15;
+  function displayPage(title, items) { return { title: title, size: 1, labels: true, items: items.slice() }; }
+  function displayDefaults() {
+    return { enabled: false, flip: false, brightness: 80, sleep_s: 0, page_s: 8, refresh_s: 5, spi_mhz: 8,
+             pins: { sck: 17, mosi: 38, cs: 39, dc: 16, rst: 4, en: 6, bl: 5 },
+             pages: [displayPage('', ['wan', 'halow', 'ethernet', 'wifi', 'usb', 'clients', 'nodes', 'battery', 'gps', 'cpu', 'memory', 'uptime', 'date_time']),
+                     displayPage('HaLow', ['halow', 'halow_ssid', 'halow_channel', 'halow_ip', 'halow_signal', 'halow_stations', 'halow_station_list']),
+                     displayPage('Clients', ['clients', 'client_list']),
+                     displayPage('Traffic', ['rate_wan', 'total_wan', 'line', 'traffic']),
+                     displayPage('Network', ['uplinks', 'line', 'lans', 'nodes', 'node_list'])] };
+  }
+  function displayPins(d) { var p = d.pins; return [p.sck, p.mosi, p.cs, p.dc, p.rst, p.en, p.bl]; }
+  function displayUsesPin(c, p) { return !!c.display && c.display.enabled && p >= 0 && displayPins(c.display).indexOf(p) >= 0; }
+  function displayValidate(c, board) {
+    var d = c.display;
+    if (!d || !d.enabled) return '';
+    if (board === 'xiao') return 'This board has no display connector (the HaLow module uses its free GPIOs)';
+    if (c.eth.mode !== 'off') return 'The display needs the SPI bus and header pins the Ethernet hat uses: set Ethernet to off to use the display';
+    if (c.lora.enabled) return 'The display needs the SPI bus and header pins the LoRa module uses: turn LoRa off to use the display';
+    var pins = displayPins(d), pn = ['SCK', 'MOSI', 'CS', 'DC', 'RST', 'EN', 'BL'];
+    for (var i = 0; i < 7; i++) {
+      var p = pins[i];
+      if (p < 0) {
+        if (i < 4 || i === 6) return 'Display ' + pn[i] + ' pin is required (only RST and EN may be -1)';
+        continue;
+      }
+      if (p > 48 || (p >= 22 && p <= 25) || RESERVED_PINS.indexOf(p) >= 0)
+        return 'Display ' + pn[i] + ' pin ' + p + ' is reserved (HaLow 1,3,8-14, BOOT 0, USB 19/20, flash/PSRAM 26-37) or invalid';
+      for (var j = 0; j < i; j++) if (pins[j] === p) return 'Display ' + pn[i] + ' and ' + pn[j] + ' use the same GPIO';
+      var g = c.gps;
+      if (g.enabled && (p === g.pins.rx || p === g.pins.tx || p === g.pins.en)) return 'Display ' + pn[i] + ' pin ' + p + ' is used by GPS';
+      if (c.battery.pin >= 0 && (p === c.battery.pin || p === c.battery.ctrl_pin)) return 'Display ' + pn[i] + ' pin ' + p + ' is used by the battery monitor';
     }
     return '';
   }
@@ -571,7 +619,7 @@
              wan_watchdog_min: 0, mdns: true, share_clients: true, auto_update: false, update_hour: 4 },
       wan: wanDefaults(),
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
-             pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20 },
+             pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20, speed: 0 },
       wifi: { mode: 'ap', ap_ssid: 'HaLowRouter-' + suffix, ap_pass: 'halowsetup', ap_channel: 6, ap_hidden: false,
               ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0 },
       halow: { mode: 'ap', region: 'US', ssid: HALOW_DEFAULT_SSID, pass: HALOW_DEFAULT_PASS, channel: 28, bw: 8, max_stas: 8,
@@ -585,6 +633,7 @@
       lora: loraDefaults(board),
       gps: gpsDefaults(board),
       battery: batteryDefaults(board),
+      display: displayDefaults(),
       port_forwards: []
     };
     if (backendOf(board, backend) === 'morse') {
@@ -718,7 +767,7 @@
       wan: wanToJson(c),
       eth: { mode: e.mode, chip: e.chip, lan: lanToJson(e.lan),
              pins: { cs: e.pins.cs, sck: e.pins.sck, mosi: e.pins.mosi, miso: e.pins.miso, rst: e.pins.rst, 'int': e.pins['int'] },
-             spi_mhz: e.spi_mhz },
+             spi_mhz: e.spi_mhz, speed: e.speed === 10 ? '10' : e.speed === 100 ? '100' : 'auto' },
       wifi: { mode: f.mode, ap_ssid: f.ap_ssid, ap_pass: f.ap_pass, ap_channel: f.ap_channel, ap_hidden: !!f.ap_hidden,
               ap_max_clients: f.ap_max_clients, lan: lanToJson(f.lan), sta_ssid: f.sta_ssid, sta_pass: f.sta_pass,
               tx_power_qdbm: f.tx_power_qdbm },
@@ -740,6 +789,11 @@
              baud: c.gps.baud, set_clock: !!c.gps.set_clock },
       battery: { pin: c.battery.pin, divider: Math.round(c.battery.divider * 100) / 100, ctrl_pin: c.battery.ctrl_pin,
                  ctrl_high: !!c.battery.ctrl_high },
+      display: (function (d) {
+        return { enabled: !!d.enabled, flip: !!d.flip, brightness: d.brightness, sleep_s: d.sleep_s, page_s: d.page_s, refresh_s: d.refresh_s,
+                 spi_mhz: d.spi_mhz, pins: { sck: d.pins.sck, mosi: d.pins.mosi, cs: d.pins.cs, dc: d.pins.dc, rst: d.pins.rst, en: d.pins.en, bl: d.pins.bl },
+                 pages: d.pages.map(function (pg) { return { title: pg.title, size: pg.size, labels: !!pg.labels, items: pg.items.slice() }; }) };
+      })(c.display || displayDefaults()),
       port_forwards: (c.port_forwards || []).map(function (p) {
         return { enabled: !!p.enabled, name: p.name, proto: p.proto === 'udp' ? 'udp' : 'tcp', ext_port: p.ext_port,
                  ip: ipNorm(p.ip), port: p.port };
@@ -954,6 +1008,7 @@
     if ((v = loraValidate(c, board))) return v;
     if ((v = gpsValidate(c, board))) return v;
     if ((v = batteryValidate(c, board))) return v;
+    if ((v = displayValidate(c, board))) return v;
     var pf = c.port_forwards;
     for (i = 0; i < pf.length; i++) {
       var p = pf[i], udp = p.proto === 'udp';
@@ -1208,6 +1263,13 @@
              getNum(p, 'rst', c.eth.pins, 'rst', -1, 48) && getNum(p, 'int', c.eth.pins, 'int', -1, 48);
       }
       ok = ok && getNum(o, 'spi_mhz', c.eth, 'spi_mhz', 1, 40);
+      var spd = ok ? item(o, 'speed') : null;   // "auto", "100", "10" (numbers 0/100/10 too)
+      if (spd) {
+        if (spd.t === 's' && strcasecmpEq(cstr(spd.v), 'auto')) c.eth.speed = 0;
+        else if (spd.t === 's' && (cstr(spd.v) === '100' || cstr(spd.v) === '10')) c.eth.speed = +cstr(spd.v);
+        else if (spd.t === 'n' && (spd.v === 0 || spd.v === 10 || spd.v === 100)) c.eth.speed = spd.v;
+        else { err = 'eth.speed: use auto, 100 or 10'; ok = false; }
+      }
     }
     if (ok && (o = item(root, 'wifi'))) {
       if ((s = jstr(o, 'mode')) !== null) {
@@ -1359,6 +1421,44 @@
         var dvv = dvi.t === 'n' ? dvi.v : -1;
         if (dvv < 1 || dvv > 20) { err = 'battery.divider must be 1.00-20.00'; ok = false; }
         else Bt.divider = Math.round(dvv * 100) / 100;
+      }
+    }
+    if (ok && (o = item(root, 'display'))) {
+      if (!c.display) c.display = displayDefaults();
+      var D = c.display;
+      if (!isObj(o)) { err = 'display must be an object'; ok = false; }
+      if (ok) { getBool(o, 'enabled', D, 'enabled'); getBool(o, 'flip', D, 'flip'); }
+      ok = ok && getNum(o, 'brightness', D, 'brightness', 1, 100) && getNum(o, 'sleep_s', D, 'sleep_s', 0, 3600) &&
+           getNum(o, 'page_s', D, 'page_s', 0, 60) && getNum(o, 'refresh_s', D, 'refresh_s', 2, 60) && getNum(o, 'spi_mhz', D, 'spi_mhz', 1, 40);
+      var dpn = ok ? item(o, 'pins') : null;
+      if (ok && dpn && !isObj(dpn)) { err = 'display.pins must be an object'; ok = false; }
+      if (ok && dpn) ok = getNum(dpn, 'sck', D.pins, 'sck', -1, 48) && getNum(dpn, 'mosi', D.pins, 'mosi', -1, 48) &&
+                          getNum(dpn, 'cs', D.pins, 'cs', -1, 48) && getNum(dpn, 'dc', D.pins, 'dc', -1, 48) &&
+                          getNum(dpn, 'rst', D.pins, 'rst', -1, 48) && getNum(dpn, 'en', D.pins, 'en', -1, 48) &&
+                          getNum(dpn, 'bl', D.pins, 'bl', -1, 48);
+      var dpg = ok ? item(o, 'pages') : null;
+      if (ok && dpg) {
+        var np = dpg.t === 'a' ? dpg.v.length : -1;
+        if (np < 1 || np > MAX_DISPLAY_PAGES) { err = 'display.pages must be a list of 1-' + MAX_DISPLAY_PAGES + ' pages'; ok = false; }
+        var pages = [];
+        for (var q = 0; ok && q < np; q++) {
+          var po = dpg.v[q], where = 'display.pages[' + (q + 1) + ']', pg = { title: '', size: 1, labels: true, items: [] };
+          if (!isObj(po)) { err = where + ' must be an object'; ok = false; break; }
+          var tt = item(po, 'title');
+          if (tt && (tt.t !== 's' || u8len(cstr(tt.v)) > DISPLAY_TITLE_MAX)) { err = where + '.title must be text of up to ' + DISPLAY_TITLE_MAX + ' characters'; ok = false; break; }
+          if (tt) pg.title = cstr(tt.v);
+          if (!getNum(po, 'size', pg, 'size', 1, 3)) { err = where + ': ' + err; ok = false; break; }
+          getBool(po, 'labels', pg, 'labels');
+          var it = item(po, 'items'), m = it && it.t === 'a' ? it.v.length : -1;
+          if (m < 0 || m > MAX_DISPLAY_ITEMS) { err = where + '.items must be a list of up to ' + MAX_DISPLAY_ITEMS + ' items'; ok = false; break; }
+          for (var z = 0; z < m; z++) {
+            var iv = it.v[z], nm = iv.t === 's' ? cstr(iv.v) : null;
+            if (nm === null || DISPLAY_ITEMS.indexOf(nm) < 0) { err = where + ".items: unknown item '" + (nm === null ? '?' : nm) + "'"; ok = false; break; }
+            pg.items.push(nm);
+          }
+          pages.push(pg);
+        }
+        if (ok) D.pages = pages;
       }
     }
     if (ok && (o = item(root, 'port_forwards')) && o.t === 'a') {
@@ -1740,6 +1840,7 @@
   HLR.halowDefaultCreds = function (c) { return halowDefaultCreds(c); };
   HLR.baseWdMinMinutes = function (c) { return baseWdMinMinutes(c); };
   HLR.loraChip = function (board) { return loraChip(boardOf(board)); };
+  HLR.displayItems = function () { return JSON.parse(JSON.stringify(DISPLAY_CATALOG)); };
   HLR.loraRf = function (c, board, chan) { return loraRf(canon(c, boardOf(board)), boardOf(board), chan); };
   HLR.loraRegion = function (code) { return loraRegion(code); };
   HLR.loraMaxDbm = function (r, f, bwHz) { return loraMaxDbm(r, f, bwHz); };

@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.8.0 (2026-12-20)
+
+### Fixed
+- **Fragmented IPv4 packets did not pass through the router.** The prebuilt ESP-IDF network stack
+  has no IP reassembly, so every fragment addressed to the router was dropped and NAT could not
+  translate fragments (only the first one carries the ports): UDP datagrams larger than one frame
+  and big pings failed on every LAN and through HaLow hops (seen on Ethernet and USB LANs and HaLow paths). Fragments
+  are now reassembled before the stack sees them (up to 16 KB per datagram, 4 at a time, 5 s to
+  complete), then NAT handles the whole datagram and it is fragmented again on the way out. Status
+  has a new `ipfrag` object (fragments, reassembled, drops by cause). Every router on the path needs
+  this version.
+
+### Hardware
+- **The W5500 Ethernet hat PCB (v1.0) is built, tested and working** on three RC32s. JLCPCB assembly files
+  for its SMD parts are in `hardware/fab/jlc/`. Bridge JP1 (pads 1–2) before use, or the module is unpowered.
+
+### Added
+- **Status and API additions:** `traffic` (bytes since boot and rates in bytes per second, per interface) and `cpu` (load per core) in
+  `/api/status`, `sys.caps.display`, and the endpoints `GET /api/display/items` and `POST /api/display`
+  (`{"cmd": "next" | "page N" | "test" | "wake" | "sleep"}`).
+- **RS-T108 TFT display** (Heltec 1.08" 128×220, NV3001B) on the RC32 header: router status on
+  configurable pages (by default overview, HaLow, clients, traffic, network), BOOT button turns pages, optional sleep
+  timer; web UI **Display** page, console `display`, status `display` object. Off by default; needs
+  Ethernet and LoRa off (it shares their header pins and SPI bus). Drawing pauses while free internal
+  RAM is under 60 KB and starts 60 s after boot, so it never competes with the HaLow data path.
+  Per-interface traffic counters and a CPU-load estimate feed its pages. See SETUP.md → TFT display.
+- **Ethernet link speed** (`eth.speed`: `auto`, `100` or `10`; web UI: Ethernet → Hardware → Link
+  speed). A forced speed turns auto-negotiation off and uses half duplex, which is what an
+  auto-negotiating partner picks; 10 Mbit/s needs less power and copes with poorer cables. W5500 only.
+
+### Known issues
+- A HaLow AP with many stations runs short of internal RAM under load: every associated station costs the AP
+  several KB (about 5.5 KB when a sixth joined), and with six stations and heavy downloads it drops HaLow frames
+  (`mem.halow_tx_dropped_lowmem`). With the AP's 2.4 GHz Wi-Fi off it had about 72-80 KB free against 46-51 KB
+  with it on. Details in the test report.
+- Updating such a busy AP over HaLow can fail (the upload drops while its RAM is low); update it over USB or
+  its Wi-Fi/Ethernet uplink instead.
+
 ## v1.7.1 (2026-12-17)
 
 ### Fixed
