@@ -489,7 +489,7 @@ complete, 4.85 Mbit/s in total.
 Findings, not fixed in 1.8.0:
 
 - **The HaLow AP runs short of internal RAM with six stations under load.** Each associated station costs the AP
-  several KB (free RAM fell by about 5.5 KB when a sixth joined); with six, free internal RAM sat at 46 to 51 KB, under the RAM guard's 48 KB bulk-TX floor, and during
+  several KB (free RAM fell by about 5.5 KB when a sixth joined); with six, free internal RAM sat at 46 to 51 KB, around the RAM guard's 48 KB bulk-TX floor, and during
   the three-PC download the AP dropped 2,746 HaLow frames (`halow_tx_dropped_lowmem`; the AP's lowest free
   internal RAM in the fleet check was 18.6 KB). Traffic
   still flowed. With the AP's 2.4 GHz Wi-Fi off its idle free RAM was about 72 to 80 KB, but the drops under the three-PC
@@ -504,15 +504,17 @@ Findings, not fixed in 1.8.0:
 - A faulty NXG-W5500-MOD module (links at 100 Mbit/s, never answers on SPI) was found in manual checks before the
   matrix; the fault followed the module when it was moved to another board.
 
-**Release images** (the published `HaLowRouter-v1.8.0.bin` and `HaLowRouter-xiao-v1.8.0.bin`, flashed over the web upload
-with settings kept, the AP over its USB uplink): four RC32s and the Seeed XIAO came up on 1.8.0 with `ipfrag` active,
+**Release images** (the release's `HaLowRouter-v1.8.0.bin`, `HaLowRouter-xiao-v1.8.0.bin` and
+`HaLowRouter-xiao-elecrow-v1.8.0.bin`, flashed over the web upload with settings kept, the AP over its USB uplink):
+four RC32s and the two working XIAOs (Seeed and Elecrow) came up on 1.8.0 with `ipfrag` active,
 HaLow associated and internet from the unit itself (5 of 5 pings each). The non-disruptive half of the Ethernet matrix
 on two hat boards: 15 of 18 passed on each. Fragments on every path passed (to the AP 4 or 5 of 5), as did the web UI,
 DNS, internet (2.7 and 5.1 Mbit/s HTTPS), validation (24 cases) and latency (about 1 ms or less). The failures were
-pings through the AP while it was short of internal RAM after the load tests (18 and 14 of 20 to the AP; 100 of 100
-and 99 of 100 once idle), the station-to-station path (12 to 18 of 20), and on one board the DHCP lease list (below).
+pings through the AP while it was short of internal RAM after the load tests (18 and 14 of 20 to the AP, 17 of 20
+to the internet over the Ethernet LAN with the USB LAN busy too; 100 of 100 and 99 of 100 to the AP once idle), the station-to-station path (12 to 18 of 20), and on one board the DHCP lease list (below).
 The display API answered every command as designed (`/api/display/items` 67 items, 401 without login, an empty
-command gets the usage error). Three PCs downloading at once through the AP: 4.97 Mbit/s in total.
+command gets an error naming the expected form, an unknown one the usage). Three PCs downloading at once through
+the AP: two finished (4.97 Mbit/s together); the third PC's adapter had dropped off USB and its download never started.
 
 Also seen with the release images, not caused by 1.8.0 code:
 
@@ -520,6 +522,17 @@ Also seen with the release images, not caused by 1.8.0 code:
   recorded reason: how this firmware sees an assert inside the HaLow driver) and rejoined by itself.
 - After that unplanned restart its status listed no DHCP leases although the PC kept its address: the list is filled
   when an address is handed out, and the PC's lease was still valid, so it did not ask again until renewal.
-- The Elecrow XIAO dropped off USB during its web upload (like the other XIAO drop-outs above), so the Elecrow release
-  image did not run on a board before publishing.
+- The Elecrow XIAO dropped off USB during its first web upload (like the other XIAO drop-outs above) and stayed on
+  1.7.1. After it was plugged in again it took the upload (23 s).
+
+**Elecrow XIAO release image** (USB LAN to the PC, HaLow station of the AP): 22 of 22 checks passed. Status showed the
+`xiaoe` image tag, no Ethernet, 125 KB free internal RAM (120 KB lowest), internet from the unit (5 of 5). Over its USB
+LAN: the PC's DHCP lease listed, 100 of 100 pings, 1472- and 4000-byte pings 20 of 20, fragments on every path 5 of 5
+(12000 bytes to the router, 4000 to the AP and to another station, 3000 to 1.1.1.1; more than 16 KB dropped and
+counted), web UI and API (401 without login, 0.55 MB/s), DNS proxy, the client list shared to the AP, the AP 20 of 20
+and another HaLow station 20 of 20 (with its web UI), internet (20 of 20 pings, 5 MB HTTPS at 4.4 Mbit/s), under 1 ms
+to the router. The display API answered as a board without a display connector should (67 items, commands refused with
+"the display is not running", enabling it refused). Validation over `config check`: the 6 cases scoped to the XIAO plus
+3 Ethernet cases (Ethernet refused on the XIAO). Then 10 minutes without a restart, HaLow up, USB present, 190 of 190
+internet pings, and no panic, assert, watchdog or brownout line in the log.
 

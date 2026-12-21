@@ -433,11 +433,11 @@ and give the PC (or Raspberry Pi, or phone) it is plugged into a network connect
   after 3 resets in a row during the HaLow start it keeps HaLow off for one boot, so it stays
   reachable either way.
 - **Elecrow module:** a XIAO with the Elecrow *Wireless Module for Wi-Fi HaLow V1.0* needs the Elecrow
-  image instead: `HaLowRouter-xiao-elecrow-v1.5.0-merged.bin` (esptool, at `0x0`), or the XIAO +
+  image instead: `HaLowRouter-xiao-elecrow-v1.8.0-merged.bin` (esptool, at `0x0`), or the XIAO +
   Elecrow choice in the web flasher, or `firmware\build.ps1 -Board xiao -XiaoModule elecrow`. The
   Seeed and Elecrow images do not run on each other's module, and the web upload refuses the other
   one's image. Tested on one unit: HaLow client of an RC32 base station and the USB network on
-  Windows 11; web OTA was not tested on it.
+  Windows 11; the v1.8.0 release image was installed on it with the web upload.
 - **Never upload a XIAO image (`*-xiao*.bin`) to an RC32.** RC32 units refuse it only from v1.2.0 on;
   an RC32 on v1.1.0 or older installs it and loses HaLow, Wi-Fi and Ethernet until it is reflashed over
   USB on site. Update every RC32 to an RC32 image of 1.2.0 or later (for example 1.3.0) first.
