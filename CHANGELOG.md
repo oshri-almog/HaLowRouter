@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.8.1 (2026-12-21)
+
+### Added
+- **Router details on the network map.** Every router box on Clients & Leases now shows icons of its enabled
+  interfaces with their role (HaLow AP / STA / mesh gate / mesh point, Wi-Fi AP / STA / AP+STA, Ethernet and USB LAN or
+  WAN; faded and struck through while down), its battery level, GPS state and uptime, with a tooltip spelling them out.
+  The routers share these over the client-list protocol (new optional unit fields `if`, `bt`, `gp`, `gs`, `up`; older
+  units ignore them and are drawn as before), and `/api/clients` units gain `ifs`, `battery`, `gps` and `uptime_s`.
+
+### Changed
+- **Default names follow the hardware.** A factory-reset unit is now named `rc32-xxxx`, `xiao-xxxx` or
+  `xiao-elecrow-xxxx` (the last two bytes of its MAC) instead of `halow-router-xxxx` / `halow-xiao-xxxx`. Units that
+  have saved their settings keep their name; a unit still on factory settings takes the new name after the
+  update (its `.local` and `.lan` names change with it).
+
 ## v1.8.0 (2026-12-20)
 
 ### Fixed

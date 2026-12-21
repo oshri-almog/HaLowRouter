@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: SIMULATION of the firmware's status output.
  *
- * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.8.0 unit
+ * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.8.1 unit
  * would return, from the demo's configuration, so the real web UI (served from GitHub Pages
  * with demo.js intercepting /api/*) behaves like a live unit:
  *
@@ -73,7 +73,7 @@
   'use strict';
   var HLR = window.HLR = window.HLR || {};
 
-  var FW = '1.8.0';
+  var FW = '1.8.1';
   var ZERO = '0.0.0.0';
   var ZERO_MAC = '00:00:00:00:00:00';
 
@@ -1442,7 +1442,20 @@
   }
   function withLink(o, d, seed, t) { var k = devLink(d, seed, t); o.rtt = k.rtt; o.loss = k.loss; return o; }
 
+  // a unit's details for the map (clients.cpp, 1.8.1): its enabled interfaces [iface, role, up], battery %, GPS, uptime
+  function ownIfs(c, M) {
+    var r = [], hm = c.halow.mode, wm = c.wifi.mode;
+    if (hm !== 'off') r.push(['halow', { ap: 'ap', sta: 'sta', mesh_gw: 'gate', mesh_point: 'mesh' }[hm] || hm, hm === 'ap' || hm === 'mesh_gw' || M.wan.up]);
+    if (wm && wm !== 'off') r.push(['wifi', wm, true]);
+    if (c.eth.mode !== 'off') r.push(['eth', c.eth.mode, true]);
+    if (c.usb && c.usb.mode !== 'off') r.push(['usb', c.usb.mode, !rt0.usbPaused]);
+    return r;
+  }
+  var rt0 = {};
+  function det(o, ifs, bat, gps, up) { o.ifs = ifs; o.battery = bat; o.gps = gps; o.uptime_s = up; return o; }
+
   HLR.clients = function (cfg, board, rt) {
+    rt0 = rt || {};
     var M = model(cfg, board, rt), t = M.t, me = M.me, wan = M.wan;
     var units = [], devices = [];
     var upFresh = M.share && !!M.upBase && lc(M.upBase.name) !== lc(me);
@@ -1451,7 +1464,7 @@
                  parent: upFresh ? M.upBase.name : '', gw: wan.up ? wan.gw : '', fw: FW, self: true, age_s: 0 };
     // the top of the network sends no up_* (nothing above it but its gateway)
     if (upFresh) withUp(own, M.halow.net.linkRssi + wob(31, t, 2), rttMs(1, t, 4, 10), 0, t % 5);
-    units.push(own);
+    units.push(det(own, ownIfs(M.c, M), null, null, rt0.uptimeS != null ? rt0.uptimeS : t));
 
     M.devs.forEach(function (d) {
       devices.push(withLink({ mac: d.mac, ip: d.ip, iface: d.iface, host: d.host, rssi: d.rssi, noise: d.noise, state: d.state,
@@ -1461,8 +1474,9 @@
     // downstream: the remote unit's REPORT (it shares too; it needs an address on our HaLow LAN)
     if (M.share && M.remote && lc(me) !== REMOTE.name) {
       var age = 2 + (t % 9);
-      units.push(withUp({ name: REMOTE.name, ip: M.remote.ip, mac: REMOTE.mac, parent: me, gw: norm(M.remote.gw), fw: FW,
-                         self: false, age_s: age }, -61 + wob(42, t, 2), rttMs(2, t, 4, 10), 0, age + t % 5));
+      units.push(det(withUp({ name: REMOTE.name, ip: M.remote.ip, mac: REMOTE.mac, parent: me, gw: norm(M.remote.gw), fw: FW,
+                         self: false, age_s: age }, -61 + wob(42, t, 2), rttMs(2, t, 4, 10), 0, age + t % 5),
+                     [['halow', 'sta', true], ['wifi', 'ap', true], ['eth', 'lan', true]], 87 - Math.floor(t / 600) % 40, { state: 'fix', sats: 9 }, 26460 + t));
       REMOTE.devices.forEach(function (d, i) {
         devices.push(withLink({ mac: d.mac, ip: d.ip, iface: d.iface, host: d.host, rssi: d.rssi ? d.rssi + wob(41, t, 2) : 0,
                                 unit: REMOTE.name, dhcp: d.dhcp, seen: d.seen + age, lease: null, local: false }, d, 20 + i, t));
@@ -1472,8 +1486,9 @@
     M.devs.forEach(function (d) { if (d.mac === XIAO.mac && d.ip) xd = d; });
     if (M.share && xd) {   // the XIAO's REPORT
       var xage = 1 + (t % 6);
-      units.push(withUp({ name: XIAO.name, ip: xd.ip, mac: XIAO.mac, parent: me, gw: norm(M.c.halow.lan.ip), fw: FW,
-                         self: false, age_s: xage }, -82 + wob(43, t, 2), 30 + (t % 8) * 4, xiaoLoss(t), xage + t % 5));
+      units.push(det(withUp({ name: XIAO.name, ip: xd.ip, mac: XIAO.mac, parent: me, gw: norm(M.c.halow.lan.ip), fw: FW,
+                         self: false, age_s: xage }, -82 + wob(43, t, 2), 30 + (t % 8) * 4, xiaoLoss(t), xage + t % 5),
+                     [['halow', 'sta', true], ['usb', 'lan', true]], 18, { state: 'no fix', sats: 2 }, 540 + t));
       XIAO.devices.forEach(function (d, i) {
         devices.push(withLink({ mac: d.mac, ip: d.ip, iface: d.iface, host: d.host, unit: XIAO.name, dhcp: d.dhcp,
                                 seen: d.seen + xage, lease: null, local: false }, d, 30 + i, t));
@@ -1486,10 +1501,12 @@
     if (upFresh) {
       var b = M.upBase, bage = 1 + (t % 7);
       var dd60 = b.hasDd60 && lc(me) !== REMOTE.name, dage = bage + 2 + (t % 9);
-      units.push({ name: b.name, ip: HOME.ip, mac: b.wanMac, parent: '', gw: HOME.gw, fw: FW, self: false, age_s: bage });
+      units.push(det({ name: b.name, ip: HOME.ip, mac: b.wanMac, parent: '', gw: HOME.gw, fw: FW, self: false, age_s: bage },
+                     [['halow', 'ap', true], ['wifi', 'ap', true], ['eth', 'wan', true]], null, null, 190800 + t));
       if (dd60) {
-        units.push(withUp({ name: REMOTE.name, ip: DD60_ON_BASE, mac: REMOTE.mac, parent: b.name, gw: BASE_LAN.ip, fw: FW,
-                           self: false, age_s: dage }, -61 + wob(42, t, 2), rttMs(2, t, 4, 10), 0, dage + t % 5));
+        units.push(det(withUp({ name: REMOTE.name, ip: DD60_ON_BASE, mac: REMOTE.mac, parent: b.name, gw: BASE_LAN.ip, fw: FW,
+                           self: false, age_s: dage }, -61 + wob(42, t, 2), rttMs(2, t, 4, 10), 0, dage + t % 5),
+                       [['halow', 'sta', true], ['wifi', 'ap', true], ['eth', 'lan', true]], 87 - Math.floor(t / 600) % 40, { state: 'fix', sats: 9 }, 26460 + t));
         devices.push(withLink({ mac: REMOTE.mac, ip: DD60_ON_BASE, iface: 'halow', host: REMOTE.name, rssi: REMOTE.rssi + wob(53, t, 2),
                                 unit: b.name, dhcp: true, seen: 1 + bage, lease: null, local: false }, REMOTE, 40, t));
       }

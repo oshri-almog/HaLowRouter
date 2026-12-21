@@ -122,6 +122,8 @@ void batteryLoop() {
   sample();
 }
 
+int batteryPercent() { return cfg.battery.pin >= 0 && s_v >= 2.5f ? percentFor(s_v) : -1; }
+
 void batteryStatusJson(void *parent) {
   cJSON *o = cJSON_AddObjectToObject((cJSON *)parent, "battery");
   bool on = cfg.battery.pin >= 0;

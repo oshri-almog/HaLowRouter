@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: configuration model.
  *
- * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.8.0) to browser JavaScript, so the
+ * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.8.1) to browser JavaScript, so the
  * static demo accepts and rejects settings exactly like a real unit: factory defaults
  * (configDefaults), GET /api/config (configToJson), POST /api/config (configParse + validate, with
  * the same error messages) and the boot-time repair that sets sys.config_warning (configLoad /
@@ -614,7 +614,7 @@
     board = boardOf(board);
     var suffix = MAC_SUFFIX[board];
     var c = {
-      sys: { hostname: ('halow-router-' + suffix).toLowerCase(), admin_user: 'admin', admin_pass: 'admin',
+      sys: { hostname: ('rc32-' + suffix).toLowerCase(), admin_user: 'admin', admin_pass: 'admin',
              ntp: 'pool.ntp.org', tz: 'UTC0', remote_admin: false, dns_proxy: true, dns1: '0.0.0.0', dns2: '0.0.0.0',
              wan_watchdog_min: 0, mdns: true, share_clients: true, auto_update: false, update_hour: 4 },
       wan: wanDefaults(),
@@ -644,7 +644,7 @@
     if (board === 'xiao') {
       // XIAO: HaLow uplink -> USB network LAN, no Ethernet, 2.4 GHz radio off (release build:
       // not HLR_XIAO_STAGING).
-      c.sys.hostname = ('halow-xiao-' + suffix).toLowerCase();
+      c.sys.hostname = ('xiao-' + suffix).toLowerCase();
       c.eth.mode = 'off';
       c.eth.pins = { cs: -1, sck: -1, mosi: -1, miso: -1, rst: -1, 'int': -1 };
       c.wifi.mode = 'off';

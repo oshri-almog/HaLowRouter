@@ -491,6 +491,13 @@ static void addNum(cJSON *o, const char *k, double v, int dec) {
   cJSON_AddNumberToObject(o, k, round(v * p) / p);
 }
 
+int gpsSummary(int *sats) {
+  if (sats) *sats = s_state == GS_RUN ? F.used : 0;
+  if (!cfg.gps.enabled || s_state == GS_OFF) return 0;
+  if (s_state != GS_RUN) return 1;
+  return F.have && millis() - F.fixMs < 5000 ? 3 : 2;
+}
+
 static void fill(cJSON *o) {
   uint32_t now = millis();
   cJSON_AddBoolToObject(o, "enabled", cfg.gps.enabled);

@@ -410,7 +410,7 @@ did (also one SegAP set to *Phone is the router*) needs its USB uplink reset fir
 | USB network | RC32: off; when turned on, a LAN on this unit's own subnet 192.168.N.0/24 (see [USB network adapter](#usb-network-adapter)). XIAO: LAN. As an uplink: `wan.ifs.usb` DHCP client, last in `wan.order`, admin from the USB host allowed |
 | GPS | RC32: on, NMEA on GPIO 44, power switch GPIO 45 (high = on), bit rate measured, sets the clock. XIAO: off |
 | Battery monitor | RC32: GPIO 7, divider 4.9, switch GPIO 15. XIAO: none |
-| Web UI | http://192.168.4.1 from the Wi-Fi AP, http://halow-router-xxxx.local, or the Ethernet WAN IP if remote admin is on |
+| Web UI | http://192.168.4.1 from the Wi-Fi AP, http://rc32-xxxx.local (xiao-xxxx / xiao-elecrow-xxxx on a XIAO), or the Ethernet WAN IP if remote admin is on |
 
 **Set the HaLow region for your country before you use it.** The sub-GHz bands differ by country
 (US 902-928 MHz, EU 863-868 MHz, and so on).
@@ -951,7 +951,7 @@ The same backend builds for the RC32 with `.\build.ps1 -HalowBackend morse`
 
 **Defaults (first boot / factory reset):** HaLow client to SSID `HaLowRouter`, password
 `halowrouter`, region US (the RC32 *Base station* defaults), DHCP on the HaLow uplink, USB network on,
-hostname `halow-xiao-XXXX`. Connect the XIAO to a PC and open http://192.168.N.1/ (login `admin` /
+hostname `xiao-xxxx` (`xiao-elecrow-xxxx` with the Elecrow module). Connect the XIAO to a PC and open http://192.168.N.1/ (login `admin` /
 `admin`): N is the XIAO's own (170-249, see [USB network adapter](#usb-network-adapter)); the address
 is the PC's gateway / DHCP server on the new adapter, and http://router.lan works when the PC uses the
 XIAO's DNS. Set the region and the HaLow network, and apply. *Quick Setup* offers a *USB HaLow
