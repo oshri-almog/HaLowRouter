@@ -387,8 +387,15 @@ void configDefaults(RouterConfig &c) {
   char suffix[8];
   snprintf(suffix, sizeof(suffix), "%02X%02X", mac[4], mac[5]);
 
-  // System
-  snprintf(c.sys.hostname, sizeof(c.sys.hostname), "halow-router-%s", suffix);
+  // System: the default name says the hardware (rc32-ddc4, xiao-3f10, xiao-elecrow-0720)
+#if defined(HLR_BOARD_XIAO) && defined(HLR_XIAO_ELECROW)
+  static const char *const kNamePrefix = "xiao-elecrow";
+#elif defined(HLR_BOARD_XIAO)
+  static const char *const kNamePrefix = "xiao";
+#else
+  static const char *const kNamePrefix = "rc32";
+#endif
+  snprintf(c.sys.hostname, sizeof(c.sys.hostname), "%s-%s", kNamePrefix, suffix);
   for (char *p = c.sys.hostname; *p; p++) *p = tolower(*p);
   scpy(c.sys.adminUser, sizeof(c.sys.adminUser), "admin");
   scpy(c.sys.adminPass, sizeof(c.sys.adminPass), "admin");
@@ -552,8 +559,6 @@ void configDefaults(RouterConfig &c) {
 #endif
 #ifdef HLR_BOARD_XIAO
   // XIAO: HaLow client uplink -> USB network LAN. No Ethernet, 2.4 GHz radio off.
-  snprintf(c.sys.hostname, sizeof(c.sys.hostname), "halow-xiao-%s", suffix);
-  for (char *p = c.sys.hostname; *p; p++) *p = tolower(*p);
   c.eth.mode = ETH_OFF;
   c.eth.pinCs = c.eth.pinSck = c.eth.pinMosi = c.eth.pinMiso = c.eth.pinRst = c.eth.pinInt = -1;
   c.wifi.mode = WIFI_OFF_M;

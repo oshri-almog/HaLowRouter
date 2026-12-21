@@ -272,7 +272,7 @@ After flashing, every unit starts with this configuration:
 | | |
 |---|---|
 | Wi-Fi 2.4 GHz AP | SSID `HaLowRouter-XXXX` (XXXX = end of the MAC address), password `halowsetup`, 192.168.4.1 |
-| Web UI | http://192.168.4.1/, or http://halow-router-xxxx.local/ |
+| Web UI | http://192.168.4.1/, or http://rc32-xxxx.local/ (xiao-xxxx or xiao-elecrow-xxxx on a XIAO) |
 | Admin login | `admin` / `admin` |
 | Ethernet | WAN, DHCP client |
 | HaLow | Access point, region **US**, SSID `HaLowRouter`, password `halowrouter`, channel 28 (8 MHz), 192.168.150.1 |

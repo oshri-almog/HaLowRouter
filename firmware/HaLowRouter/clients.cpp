@@ -30,10 +30,16 @@
 //        loss over its last probes (0..100), "lg" their age in s (0..255); each only when known.
 //  dev   [8] the owning unit's RTT to it in ms, [9] the loss (0..100), -1 = unknown; appended
 //        only when one of them is known (old parsers read f[0..7] of >= 8).
+// Unit details for the map (optional, older units send none and ignore them):
+//  unit  "if" the enabled interfaces, space separated: letter h(alow) w(ifi) e(th) u(sb), role ap sta
+//        apsta gate mesh lan wan, then + (up) or - (down): "hap+ wsta- elan+"; "bt" battery % (0..100,
+//        only with a cell); "gp" GPS 1 no receiver, 2 no fix, 3 fix and "gs" its satellites (only when
+//        GPS is on); "up" uptime in s when the record was made.
 #include "halow_if.h"   // must come first: lwIP struct layout (see netmgr.cpp)
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <lwip/tcpip.h>
 #include <lwip/udp.h>
 #include <lwip/ip.h>
@@ -54,6 +60,8 @@
 #include "uplink_wrap.h"
 #include "meshgw.h"
 #include "linkprobe.h"
+#include "battery.h"
+#include "gps.h"
 
 static const char *const kIfName[CIF_COUNT] = {"eth", "wifi", "halow", "usb"};
 const char *clientIfName(uint8_t iface) { return iface < CIF_COUNT ? kIfName[iface] : "?"; }
@@ -689,7 +697,73 @@ struct URec {
   uint8_t lHas, lLoss;
   uint16_t lRtt;     // ms
   uint16_t lAgeS;    // age of those values when this record was made
+  // details for the map (see the protocol notes): has = the unit sent them (older firmware does not)
+  bool has;
+  uint8_t ifRole[4];  // per ClientIf: IR_* | IR_UP
+  int8_t bat;         // %, -1 = none
+  uint8_t gps, gpsSats;
+  uint32_t upS;       // uptime when this record was made
 };
+
+enum : uint8_t { IR_OFF = 0, IR_AP, IR_STA, IR_APSTA, IR_GATE, IR_MESH, IR_LAN, IR_WAN, IR_COUNT, IR_UP = 0x80 };
+static const char *const kRoleName[IR_COUNT] = {"", "ap", "sta", "apsta", "gate", "mesh", "lan", "wan"};
+static const char kIfLetter[4] = {'e', 'w', 'h', 'u'};   // by ClientIf
+
+// this unit's interfaces, by ClientIf (CIF_ETH 0, CIF_WIFI 1, CIF_HALOW 2, CIF_USB 3; the same order as netmgr's LANs)
+static void ownRoles(uint8_t r[4]) {
+  auto lanUp = [](int i) { return netLanUp(i); };
+  auto upl = [](WanIf w) { return netUplinkLinked(w); };
+  r[CIF_ETH] = cfg.eth.mode == ETH_LAN ? IR_LAN | (lanUp(CIF_ETH) ? IR_UP : 0)
+             : cfg.eth.mode == ETH_WAN ? IR_WAN | (upl(WAN_ETH) ? IR_UP : 0) : IR_OFF;
+  r[CIF_USB] = cfg.usb.mode == USB_LAN ? IR_LAN | (lanUp(CIF_USB) ? IR_UP : 0)
+             : cfg.usb.mode == USB_WAN ? IR_WAN | (upl(WAN_USB) ? IR_UP : 0) : IR_OFF;
+  switch (cfg.wifi.mode) {
+    case WIFI_AP_M: r[CIF_WIFI] = IR_AP | (lanUp(CIF_WIFI) ? IR_UP : 0); break;
+    case WIFI_STA_M: r[CIF_WIFI] = IR_STA | (upl(WAN_WIFI) ? IR_UP : 0); break;
+    case WIFI_APSTA_M: r[CIF_WIFI] = IR_APSTA | (lanUp(CIF_WIFI) || upl(WAN_WIFI) ? IR_UP : 0); break;
+    default: r[CIF_WIFI] = IR_OFF;
+  }
+  switch (cfg.halow.mode) {
+    case HALOW_AP: r[CIF_HALOW] = IR_AP | (lanUp(CIF_HALOW) ? IR_UP : 0); break;
+    case HALOW_MESH_GW: r[CIF_HALOW] = IR_GATE | (lanUp(CIF_HALOW) ? IR_UP : 0); break;
+    case HALOW_STA: r[CIF_HALOW] = IR_STA | (upl(WAN_HALOW) ? IR_UP : 0); break;
+    case HALOW_MESH_POINT: r[CIF_HALOW] = IR_MESH | (upl(WAN_HALOW) ? IR_UP : 0); break;
+    default: r[CIF_HALOW] = IR_OFF;
+  }
+}
+
+// "hap+ wsta-" <-> ifRole; unknown tokens are skipped
+static void rolesStr(const uint8_t r[4], char *b, size_t n) {
+  size_t l = 0;
+  b[0] = 0;
+  static const uint8_t order[4] = {CIF_HALOW, CIF_WIFI, CIF_ETH, CIF_USB};
+  for (uint8_t i : order) {
+    uint8_t k = r[i] & ~IR_UP;
+    if (!k || k >= IR_COUNT) continue;
+    int w = snprintf(b + l, n - l, "%s%c%s%c", l ? " " : "", kIfLetter[i], kRoleName[k], r[i] & IR_UP ? '+' : '-');
+    if (w < 0 || (size_t)w >= n - l) { b[l] = 0; return; }
+    l += w;
+  }
+}
+static void rolesParse(const char *s, uint8_t r[4]) {
+  memset(r, 0, 4);
+  while (s && *s) {
+    while (*s == ' ') s++;
+    const char *e = s;
+    while (*e && *e != ' ') e++;
+    size_t len = e - s;
+    if (len >= 3 && (e[-1] == '+' || e[-1] == '-')) {
+      int i = -1;
+      for (int j = 0; j < 4; j++) if (kIfLetter[j] == s[0]) i = j;
+      for (int k = 1; i >= 0 && k < IR_COUNT; k++)
+        if (strlen(kRoleName[k]) == len - 2 && !strncmp(s + 1, kRoleName[k], len - 2)) {
+          r[i] = k | (e[-1] == '+' ? IR_UP : 0);
+          break;
+        }
+    }
+    s = e;
+  }
+}
 
 enum : uint8_t { WF_DHCP = 1, WF_ACTIVE = 2, WF_ASSOC = 4 };   // wire device flags
 
@@ -883,6 +957,14 @@ static void buildMerged(bool withUp, uint32_t now) {
     if (lr.hasLoss) { me.u.lLoss = lr.lossPct; me.u.lHas |= LK_LOSS; }
     me.u.lAgeS = sat16(lr.ageS);
   }
+  me.u.has = true;
+  ownRoles(me.u.ifRole);
+  int bp = batteryPercent();
+  me.u.bat = (int8_t)bp;
+  int sats = 0;
+  me.u.gps = (uint8_t)gpsSummary(&sats);
+  me.u.gpsSats = (uint8_t)(sats > 99 ? 99 : sats);
+  me.u.upS = (uint32_t)(esp_timer_get_time() / 1000000ULL);   // millis() wraps after 49.7 days
 
   // our own devices
   portENTER_CRITICAL(&s_regMux);
@@ -943,6 +1025,7 @@ static uint32_t mergedSignature() {
     mix(u.name, strlen(u.name) + 1);
     mix(u.parent, strlen(u.parent) + 1);
     mix(&u.ip, 4);
+    mix(u.ifRole, 4);   // an interface going up or down reports soon
   }
   for (int i = 0; i < s_mdn; i++) {
     const DRec &d = s_md[i].d;
@@ -1041,7 +1124,7 @@ static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const ch
   w.id = ++s_msgId;
   w.watch = linkProbeWatchLeftS();
   bool skipU[M_UNITS];
-  char e[256], ip[16], gw[16], mac[18];
+  char e[320], ip[16], gw[16], mac[18];
   for (int k = 0; k < s_mun; k++) {
     const URec &u = s_mu[k].u;
     skipU[k] = skip && viewFind(*skip, u.name) >= 0;
@@ -1055,6 +1138,13 @@ static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const ch
     if (u.lHas & LK_RTT) catf(e, sizeof(e), ",\"lt\":%u", (unsigned)u.lRtt);
     if (u.lHas & LK_LOSS) catf(e, sizeof(e), ",\"ll\":%u", (unsigned)u.lLoss);
     if (u.lHas) catf(e, sizeof(e), ",\"lg\":%u", (unsigned)(u.lAgeS > 255 ? 255 : u.lAgeS));
+    if (u.has) {
+      char rs[40];
+      rolesStr(u.ifRole, rs, sizeof(rs));
+      catf(e, sizeof(e), ",\"if\":\"%s\",\"up\":%u", rs, (unsigned)u.upS);
+      if (u.bat >= 0) catf(e, sizeof(e), ",\"bt\":%d", u.bat);
+      if (u.gps) catf(e, sizeof(e), ",\"gp\":%u,\"gs\":%u", (unsigned)u.gps, (unsigned)u.gpsSats);
+    }
     catf(e, sizeof(e), "}");
     if (!w.add(e, false)) break;
   }
@@ -1138,6 +1228,14 @@ static void parsePart(const cJSON *root, View &v) {
       if (jint(cJSON_GetObjectItemCaseSensitive(it, "lt"), 0, 60000, &a)) { r.lRtt = (uint16_t)a; r.lHas |= LK_RTT; }
       if (jint(cJSON_GetObjectItemCaseSensitive(it, "ll"), 0, 100, &a)) { r.lLoss = (uint8_t)a; r.lHas |= LK_LOSS; }
       r.lAgeS = r.lHas && jint(cJSON_GetObjectItemCaseSensitive(it, "lg"), 0, 255, &a) ? (uint16_t)a : 0;
+      // optional map details: "if" marks a unit that sends them
+      const char *rs = jstr(it, "if");
+      r.has = rs != nullptr;
+      rolesParse(rs, r.ifRole);
+      r.upS = r.has && jint(cJSON_GetObjectItemCaseSensitive(it, "up"), 0, 2147483647.0, &a) ? (uint32_t)a : 0;
+      r.bat = r.has && jint(cJSON_GetObjectItemCaseSensitive(it, "bt"), 0, 100, &a) ? (int8_t)a : -1;
+      r.gps = r.has && jint(cJSON_GetObjectItemCaseSensitive(it, "gp"), 1, 3, &a) ? (uint8_t)a : 0;
+      r.gpsSats = r.gps && jint(cJSON_GetObjectItemCaseSensitive(it, "gs"), 0, 99, &a) ? (uint8_t)a : 0;
     }
   }
   const cJSON *d = cJSON_GetObjectItemCaseSensitive(root, "d");
@@ -1446,10 +1544,31 @@ String clientsJson(bool watch) {
     if (u.lHas) snprintf(ug, sizeof(ug), "%u", (unsigned)u.lAgeS);
     snprintf(b, sizeof(b),
              "%s{\"name\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"parent\":\"%s\",\"gw\":\"%s\",\"fw\":\"%s\",\"self\":%s,\"age_s\":%u,"
-             "\"up_rssi\":%s,\"up_rtt_ms\":%s,\"up_loss\":%s,\"up_age_s\":%s}",
+             "\"up_rssi\":%s,\"up_rtt_ms\":%s,\"up_loss\":%s,\"up_age_s\":%s",
              k ? "," : "", u.name, ip, mac, u.parent, gw, u.fw, s_mu[k].self ? "true" : "false", (unsigned)u.ageS, ur, ut,
              ul, ug);
     o += b;
+    // map details (none from older units): "ifs" [[iface, role, up]...], battery %, GPS, uptime now
+    if (u.has) {
+      o += ",\"ifs\":[";
+      static const uint8_t order[4] = {CIF_HALOW, CIF_WIFI, CIF_ETH, CIF_USB};
+      bool first = true;
+      for (uint8_t i : order) {
+        uint8_t r = u.ifRole[i] & ~IR_UP;
+        if (!r || r >= IR_COUNT) continue;
+        snprintf(b, sizeof(b), "%s[\"%s\",\"%s\",%s]", first ? "" : ",", kIfName[i], kRoleName[r],
+                 u.ifRole[i] & IR_UP ? "true" : "false");
+        o += b;
+        first = false;
+      }
+      static const char *const gpsName[] = {"off", "no receiver", "no fix", "fix"};
+      char bt[8] = "null", gp[48] = "null";
+      if (u.bat >= 0) snprintf(bt, sizeof(bt), "%d", u.bat);
+      if (u.gps) snprintf(gp, sizeof(gp), "{\"state\":\"%s\",\"sats\":%u}", gpsName[u.gps & 3], (unsigned)u.gpsSats);
+      snprintf(b, sizeof(b), "],\"battery\":%s,\"gps\":%s,\"uptime_s\":%lu", bt, gp, (unsigned long)u.upS + u.ageS);
+      o += b;
+    }
+    o += "}";
   }
   o += "],\"devices\":[";
   for (int i = 0; i < s_mdn; i++) {

@@ -536,3 +536,21 @@ to the router. The display API answered as a board without a display connector s
 3 Ethernet cases (Ethernet refused on the XIAO). Then 10 minutes without a restart, HaLow up, USB present, 190 of 190
 internet pings, and no panic, assert, watchdog or brownout line in the log.
 
+## v1.8.1 runs (2026-12-21)
+
+Bench: four RC32s (rc32-ed28 the HaLow AP, three stations, two with the W5500 hat) and three XIAOs (two Seeed, one
+Elecrow).
+
+- **Unit tests:** `clients_table_test.js` 8 groups passed (including the new map-details group: tooltip, stable map key
+  while values change, short labels for wide rows), `flasher_test.js` 92 of 92, and the demo's config validation port
+  matches the firmware's.
+- **Pre-release build** (before the review fixes for uptime wrap and icon fit): installed over the web upload on all
+  seven units with settings kept. The AP's `/api/clients` listed every unit with its interfaces and roles, battery, GPS
+  state and uptime; a station's unplugged Ethernet LAN was reported down. The four RC32s were renamed to `rc32-xxxx`
+  over `/api/config`; the three XIAOs, still on factory settings, took `xiao-xxxx` / `xiao-elecrow-xxxx` by themselves.
+- **Release images:** installed over the web upload on the four RC32s and two XIAOs (one XIAO stayed on the
+  pre-release build for the online-update check). Each came back on 1.8.1 with restart cause
+  `ota`, name kept. About a minute later the AP's `/api/clients` listed all seven units, each with its HaLow link up and
+  its interfaces, battery (RC32s), GPS state (RC32s) and uptime.
+- **Not tested:** the hardware-in-the-loop suite (`hil.py`); the map with a GPS fix or with a HaLow mesh.
+

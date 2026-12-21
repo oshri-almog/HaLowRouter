@@ -18,6 +18,8 @@ bool gpsBoardHas();                                      // every board can take
 bool gpsValidate(const RouterConfig &c, String &err);    // pins vs. reserved / Ethernet / LoRa
 void gpsBegin();
 void gpsLoop();
+// client sharing: 0 off, 1 no receiver (searching / not found), 2 receiver without a fix, 3 fix; sats = satellites used
+int gpsSummary(int *sats);
 void gpsStatusJson(void *cjsonParent);                   // adds "gps" to the status object (a cJSON *)
 String gpsJson();                                        // the same object on its own (GET /api/gps)
 String gpsRawJson();                                     // {"lines":[...]}: the last NMEA sentences (GET /api/gps/raw)

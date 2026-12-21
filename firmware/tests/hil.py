@@ -1106,7 +1106,7 @@ def g_fwd():
           lambda: ([p["listening"] for p in st["port_forwards"]] == [True, True, False], st["port_forwards"]))
     out = phone_http("192.168.4.1", 8080, "/api/status")
     check("TCP forward :8080 reaches REMOTE web server",
-          lambda: (("403" in out and "Admin access from the WAN" in out) or ("200 OK" in out and "halow-router" in out),
+          lambda: (("403" in out and "Admin access from the WAN" in out) or ("200 OK" in out and '"hostname"' in out),
                    out[:80].replace("\r", " ").replace("\n", " ")))
     ok = 0
     for _ in range(15):
@@ -1338,10 +1338,11 @@ def g_sys():
     check("admin password change (old rejected, new accepted, reverted)", pw)
 
     def host():
+        name = BASE.status()["sys"]["hostname"]
         BASE.apply({"sys": {"hostname": "base-test"}})
         st = BASE.status()
         r = phone_dns("192.168.4.1", "base-test.lan")
-        BASE.apply({"sys": {"hostname": "halow-router-ddc4"}})
+        BASE.apply({"sys": {"hostname": name}})
         return (st["sys"]["hostname"] == "base-test" and r and r[1] == ["192.168.4.1"], f"status {st['sys']['hostname']}, dns {r}")
     check("hostname change (status + DNS name)", host)
 

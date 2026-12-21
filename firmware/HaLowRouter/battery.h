@@ -12,5 +12,6 @@
 bool batteryValidate(const RouterConfig &c, String &err);
 void batteryBegin();
 void batteryLoop();
+int batteryPercent();                        // 0..100, -1 when off or no cell is read (client sharing)
 void batteryStatusJson(void *cjsonParent);   // adds "battery" to the status object (a cJSON *)
 String batteryConsole(const String &args);   // serial `battery [scan]`

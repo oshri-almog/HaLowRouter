@@ -87,7 +87,7 @@ MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
 USB_WAN = False   # --usb-wan
 ADMIN_PASS = ["admin"]   # the running admin password (GET /api/config hides it): the factory one until changed
-FW = "1.8.0"
+FW = "1.8.1"
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {
@@ -489,8 +489,13 @@ def clients():
     me, rem = CFG["sys"]["hostname"], "halow-router-dd60"
     share = CFG["sys"].get("share_clients", True)
     hl, wf, wd, (xr, xl) = link_now()   # this unit is the top of the network: no up_* fields
+    up = int(time.time() - T0)
+    usb = CFG.get("usb", {}).get("mode", "off")
     units = [{"name": me, "ip": "192.168.1.57", "mac": "2A:84:85:9D:DD:C7", "parent": "", "gw": "192.168.1.1",
-              "fw": FW, "self": True, "age_s": 0}]
+              "fw": FW, "self": True, "age_s": 0,
+              # map details (1.8.1): enabled interfaces [iface, role, up], battery %, GPS, uptime
+              "ifs": [["halow", "ap", True], ["wifi", "ap", True], ["eth", "wan", True]] + ([["usb", usb, True]] if usb != "off" else []),
+              "battery": None, "gps": None, "uptime_s": 86400 * 2 + 3600 * 5 + up}]
     devices = [
         dev("78:72:64:ED:DD:60", "192.168.150.100", "halow", rem, me, -58, -91, "authorized", 1, kind="router",
             lease=2519, local=True, rtt=hl + 1, loss=0),
@@ -502,7 +507,9 @@ def clients():
                            local=True, rtt=wd, loss=0))
     if share:
         units.append({"name": rem, "ip": "192.168.150.100", "mac": "78:72:64:ED:DD:60", "parent": me,
-                      "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 4, **up_link(-61, hl, 0, 7)})
+                      "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 4, **up_link(-61, hl, 0, 7),
+                      "ifs": [["halow", "sta", True], ["wifi", "ap", True], ["eth", "lan", True]],
+                      "battery": max(5, 87 - up // 120), "gps": {"state": "fix", "sats": 9}, "uptime_s": 3600 * 7 + 1260 + up})
         devices += [
             dev("02:1A:7D:30:44:10", "192.168.120.100", "eth", "camera", rem, seen=6, rtt=wd, loss=0),
             dev("02:1A:7D:30:44:11", "192.168.120.20", "eth", "nas", rem, dhcp=False, seen=4, rtt=1, loss=0),
@@ -520,7 +527,9 @@ def clients():
         ]
         if share:   # a1b2 runs 1.2.0: its readings and pings are not sent (no up_*, no rtt_ms on its devices)
             units += [{"name": xiao, "ip": "192.168.150.101", "mac": "7A:72:64:ED:3F:10", "parent": me,
-                       "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 3, **up_link(-82, xr, xl, 5)},
+                       "gw": "192.168.150.1", "fw": FW, "self": False, "age_s": 3, **up_link(-82, xr, xl, 5),
+                       "ifs": [["halow", "sta", True], ["wifi", "apsta", False], ["usb", "lan", True]],
+                       "battery": 18, "gps": {"state": "no fix", "sats": 2}, "uptime_s": 540 + up},
                       {"name": a1b2, "ip": "192.168.120.101", "mac": "02:1A:7D:30:A1:B2", "parent": rem,
                        "gw": "192.168.120.1", "fw": "1.2.0", "self": False, "age_s": 7}]
             devices += [

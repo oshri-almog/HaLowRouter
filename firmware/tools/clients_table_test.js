@@ -5,7 +5,8 @@
  * case-insensitively, blanks last) and filter (excluded values, contains search) and the network
  * map layout (topo: tree order, a link loop, pseudo parents) and the rows built from /api/clients (devRows:
  * parents from the unit records, a mesh point's own mesh links) and the link status (lnk: both signal sides
- * and the ping on the map, values that change without rebuilding it, older firmware drawn as before).
+ * and the ping on the map, values that change without rebuilding it, older firmware drawn as before) and the units'
+ * details on the map (interface icons with their role and state, battery, GPS and uptime in value slots).
  *
  *     node firmware/tools/clients_table_test.js
  *
@@ -26,8 +27,9 @@ function block(re) {
 }
 const code = [line(/^const esc=/), line(/^const ifName=/), line(/^const HOST_RE=/), line(/^function hostLink\(/),
   line(/^function ipNum\(/), block(/^function cmpV\(/), line(/^function sortRows\(/), line(/^function rowOk\(/),
-  line(/^const MC=/), block(/^function lnk\(/), block(/^function topo\(/), block(/^function devRows\(/)].join('\n') +
-  '\nthis.T={HOST_RE,hostLink,ipNum,cmpV,sortRows,rowOk,lnk,topo,devRows};';
+  line(/^const MC=/), block(/^function lnk\(/), block(/^function topo\(/), block(/^function devRows\(/), line(/^function dur\(/),
+  block(/^const MI=/), block(/^const IFL=/), block(/^function detVals\(/), line(/^const IFS=/), block(/^function detSvg\(/)].join('\n') +
+  '\nthis.T={HOST_RE,hostLink,ipNum,cmpV,sortRows,rowOk,lnk,topo,devRows,detVals};';
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(code, ctx);
@@ -203,6 +205,36 @@ ok('link status', () => {
   r = by(T.devRows(m, pr, true, 'halow').rows);
   assert.deepStrictEqual([r.A.lr, r.A.ra, T.lnk(r.A).s], [-51, null, '-51/— dBm'], 'no up_rssi: its peer reading, in the remote slot');
   assert.ok(T.lnk(r.A).tip.startsWith('Signal: A hears BASE at -51 dBm\n'),T.lnk(r.A).tip);
+});
+
+ok('unit details on the map', () => {
+  const U = (name, parent, mac, self, x) => Object.assign({ name, parent, mac, ip: '', fw: '1.8.1', self: !!self, age_s: self ? 0 : 3 }, x || {});
+  const det = { ifs: [['halow', 'ap', true], ['wifi', 'sta', false], ['usb', 'lan', true]], battery: 18, gps: { state: 'fix', sats: 7 }, uptime_s: 93784 };
+  const k = { self: 'A', units: [U('A', '', '02:00:00:00:00:0a', 1, det), U('OLD', 'A', '02:00:00:00:00:0b')],
+    devices: [{ mac: '02:00:00:00:00:0b', ip: '', iface: 'halow', host: 'OLD', rssi: null, noise: null, state: null, aid: null, unit: 'A', kind: 'router', dhcp: false, active: true, last_seen_s: 1, lease_s: null, local: true }] };
+  const rows = T.devRows(k, [], false, 'eth').rows, by = Object.fromEntries(rows.map(r => [r.host, r]));
+  assert.strictEqual(JSON.stringify(by.A.det), JSON.stringify({ ifs: det.ifs, bat: 18, gps: det.gps, up: 93784 }));
+  assert.strictEqual(by.OLD.det, undefined, 'older firmware: no details');
+  const v = T.detVals(by.A.det);
+  assert.strictEqual([v.bt, v.bc, v.gp, v.gc, v.ut].join(), ['18%', 'warn', 'fix 7', '', '1d 2h'].join());
+  assert.strictEqual(T.detVals({ ifs: [], bat: null, gps: null, up: 3720 }).ut, '1h 2m');
+  assert.ok(/<title>A[^<]*\nInterfaces: /.test(T.topo(rows).svg), 'the tooltip keeps the name');
+  assert.ok(v.tip.includes('Interfaces: HaLow access point, Wi-Fi client (down), USB LAN') && v.tip.includes('GPS: fix, 7 satellites'), v.tip);
+  const t = T.topo(rows);
+  assert.ok(t.svg.includes('<symbol id="mi-h"') && t.svg.includes('href="#mi-u"') && t.svg.includes('>AP<') && t.svg.includes('>STA<'));
+  assert.ok(/<g class="dn"><use href="#mi-w"/.test(t.svg), 'a down interface is faded');
+  assert.ok(t.svg.includes('>18%<') && t.svg.includes('>fix 7<') && !t.on, 'details without link status');
+  assert.ok(!t.key.includes('18%') && !t.key.includes('1d 2h'), 'the key leaves the changing values out');
+  // battery, GPS and uptime change: same key (patched in place)
+  k.units[0] = U('A', '', '02:00:00:00:00:0a', 1, Object.assign({}, det, { battery: 17, uptime_s: 93844 }));
+  const t2 = T.topo(T.devRows(k, [], false, 'eth').rows);
+  assert.strictEqual(t2.key, t.key);
+  assert.ok(t2.svg.includes('>17%<') && t2.svg.includes('Up 1d 2h 4m'));
+  // four long roles: short labels, squeezed into the box
+  const wide = T.topo(T.devRows({ self: 'A', units: [U('A', '', '', 1, { ifs: [['halow', 'gate', true], ['wifi', 'apsta', true], ['eth', 'wan', true], ['usb', 'lan', true]], uptime_s: 5 })], devices: [] }, [], false, 'eth').rows).svg;
+  assert.ok(wide.includes('>GW<') && wide.includes('>A+S<') && !wide.includes('>AP+STA<'), 'short role labels when the row is too wide');
+  // no unit sends details: drawn as before
+  assert.ok(!T.topo(T.devRows({ self: 'A', units: [U('A', '', '', 1)], devices: [] }, [], false, 'eth').rows).svg.includes('<defs>'));
 });
 
 console.log('clients_table_test: ' + n + ' groups passed');
