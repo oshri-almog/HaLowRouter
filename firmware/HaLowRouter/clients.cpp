@@ -1556,6 +1556,25 @@ int clientsNetworkCounts(int *devices, char (*names)[24], int maxNames) {
   return s_mun;
 }
 
+int clientsUnitAddrs(uint32_t *out, int max) {
+  if (!s_mu) return 0;
+  buildMerged(true, millis());
+  int n = 0;
+  auto add = [&](uint32_t ip) {
+    if (!ip || ip == 0xFFFFFFFF) return;
+    for (int i = 0; i < n; i++) if (out[i] == ip) return;
+    if (n < max) out[n++] = ip;
+  };
+  for (int k = 0; k < s_mun; k++) {
+    const URec &u = s_mu[k].u;
+    if (!s_mu[k].self) add(u.ip);
+    if (u.parent[0] && mUnitFind(u.parent) >= 0) add(u.gw);   // that unit's parent, as it reaches it
+  }
+  for (int i = 0; i < s_mdn; i++)
+    if (s_md[i].router) add(s_md[i].d.ip);   // a unit as a client of another (or of this) unit
+  return n;
+}
+
 String clientsJson(bool watch) {
   if (!s_mu) return "{\"self\":\"\",\"share\":false,\"units\":[],\"devices\":[]}";
   // GET /api/clients?watch=1 is a viewer: the link probes run while it is polled (and for 60 s

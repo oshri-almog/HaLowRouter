@@ -17,6 +17,7 @@
 #include "config.h"
 #include "logbuf.h"
 #include "mgmtstore.h"
+#include "tunnel.h"
 
 static uint8_t s_key[32];
 static bool s_paired = false;
@@ -264,6 +265,11 @@ String mgmtCanonical(const char *method, const String &path, const String *keys,
                      const String &ctype, const uint8_t *body, size_t blen, const char *nonce, const char *kid) {
   char bh[65];
   mgmtSha256Hex(body ? body : (const uint8_t *)"", blen, bh);
+  return mgmtCanonicalH(method, path, keys, vals, nArgs, ctype, blen, bh, nonce, kid);
+}
+
+String mgmtCanonicalH(const char *method, const String &path, const String *keys, const String *vals, int nArgs,
+                      const String &ctype, size_t blen, const char *bh, const char *nonce, const char *kid) {
   String c;
   c.reserve(160 + path.length() + ctype.length() + nArgs * 24);
   c += "HLR1\n";
@@ -443,6 +449,7 @@ bool mgmtPair(const String &serverPubHex, String &json, String &err) {
     bool rekey = s_paired;
     keySet(key);
     for (Nonce &n : s_nonce) n.used = false;   // nonces issued before belong to the old pairing
+    if (rekey) tunnelCloseAll();               // and so do the tunnel leases
     logf("mgmt: %s, key id %s", rekey ? "re-keyed" : "paired", s_kid);
     char b[256];
     snprintf(b, sizeof(b), "{\"ok\":true,\"pub\":\"%s\",\"kid\":\"%s\",\"fm\":\"%s\",\"proof\":\"%s\"}", upub, s_kid, s_fm, proof);
@@ -455,6 +462,7 @@ bool mgmtPair(const String &serverPubHex, String &json, String &err) {
 bool mgmtUnpair() {
   bool was = s_paired;
   keySet(nullptr);
+  tunnelCloseAll();
   bool ok = mstoreErase(MS_KEY);
   for (Nonce &n : s_nonce) n.used = false;
   if (was) logf("mgmt: unpaired, key erased");
@@ -643,7 +651,8 @@ void mgmtCapsJson(void *capsObj) {
   cJSON_AddBoolToObject(m, "rev", true);
   cJSON_AddBoolToObject(m, "mask", true);
   cJSON_AddBoolToObject(m, "fw_verify", true);
-  cJSON_AddBoolToObject(m, "tunnel", false);
+  cJSON_AddBoolToObject(m, "tunnel", mstoreReady());   // 1.10: tunnels (tunnel.h, MGMT.md §12)
+  cJSON_AddBoolToObject(m, "ota", mstoreReady());      // 1.10: signed uploads to /api/ota
 }
 
 static void stateInto(cJSON *m) {
@@ -661,6 +670,7 @@ static void stateInto(cJSON *m) {
   cJSON_AddBoolToObject(pp, "open", open);
   cJSON_AddNumberToObject(pp, "remaining_s", mgmtParentPairRemainingS());
   cJSON_AddStringToObject(pp, "blocked", why);   // "" open, else paired|disabled|expired|default_pass|default_halow
+  tunnelStatusJson(m);                           // 1.10: leases, connections and their counters
 }
 
 void mgmtStateJson(void *sysObj) { stateInto(cJSON_AddObjectToObject((cJSON *)sysObj, "mgmt")); }
@@ -697,6 +707,24 @@ static String selftest() {
     c = mgmtCanonical("GET", "/api/status", nullptr, nullptr, 0, "", nullptr, 0, "00112233445566778899aabb", kid);
     hmacHex(key, c, hex);
     expect("GET sig", hex, "81524da077ea28f128acbf15b506f8ab9d1890a78d1c8c0d4930c8b524cdaa15");
+    // a signed upload (1.10, "ota-confirm"): fields 5-7 fixed, the image's hash streamed as it arrives
+    const char *img = "d67c656e01756650d77717b0839985a056ec28ffe174601d690fc407a2ceffca";
+    {
+      mbedtls_sha256_context h;
+      mbedtls_sha256_init(&h);
+      mbedtls_sha256_starts(&h, 0);
+      uint8_t chunk[251], d[32];
+      for (int i = 0; i < 251; i++) chunk[i] = (uint8_t)i;
+      for (int left = 4096; left > 0; left -= 251) mbedtls_sha256_update(&h, chunk, left < 251 ? left : 251);
+      mbedtls_sha256_finish(&h, d);
+      mbedtls_sha256_free(&h);
+      hexOf(d, 32, hex);
+      expect("upload image hash", hex, img);
+    }
+    String k3[3] = {"confirm_s", "sha256", "size"}, v3[3] = {"300", img, "4096"};
+    c = mgmtCanonicalH("POST", "/api/ota", k3, v3, 3, "multipart/form-data", 0, img, "00112233445566778899aabb", kid);
+    hmacHex(key, c, hex);
+    expect("upload sig", hex, "367ecd9611d3d77a0bc5a17b5136a463d3579247103f5567cbac8b9ee420b65f");
     strcpy(s_fm, fm);
   }
   // a reply and the /api/mgmt signature
@@ -754,7 +782,7 @@ static String selftest() {
     if (decField(key, "wifi.ap_pass", "oKCgoKCgoKCgoKCgQiNvJQQ1T1cbFlBsX+5F87Sw67sgifjVPKL2anc=", back))
       bad += String(bad.length() ? ", " : "") + "dec with the wrong AAD accepted";
   }
-  return bad.length() ? "ERR vectors differ: " + bad : String("OK all vectors match (kid, requests, replies, /api/mgmt, pairing, secret fields)");
+  return bad.length() ? "ERR vectors differ: " + bad : String("OK all vectors match (kid, requests, uploads, replies, /api/mgmt, pairing, secret fields)");
 }
 
 String mgmtConsole(const String &args) {
@@ -782,5 +810,18 @@ String mgmtConsole(const String &args) {
                                     : String("OK window armed for 30 min, but closed: ") + why;
   }
   if (a == "selftest") return selftest();
-  return "ERR usage: mgmt [pair <server pub hex> | unpair | arm | selftest]";
+  if (a == "tunnel") {
+    cJSON *o = cJSON_CreateObject();
+    tunnelStatusJson(o);
+    char *s = cJSON_PrintUnformatted(cJSON_GetObjectItem(o, "tunnel"));
+    String r = s ? s : "{}";
+    cJSON_free(s);
+    cJSON_Delete(o);
+    return r;
+  }
+  if (a == "tunnel close") {
+    int n = tunnelCloseAll();
+    return "OK " + String(n) + " tunnel lease" + (n == 1 ? "" : "s") + " closed";
+  }
+  return "ERR usage: mgmt [pair <server pub hex> | unpair | arm | selftest | tunnel [close]]";
 }

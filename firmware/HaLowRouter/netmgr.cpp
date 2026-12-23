@@ -2323,9 +2323,10 @@ void *netStatusTree() {
       if (configUsbModeAllowed((UsbMode)m)) cJSON_AddItemToArray(um, cJSON_CreateString(usbModeName((UsbMode)m)));
     mgmtCapsJson(caps);                                                // signed management (docs/MGMT.md §10)
   }
-  mgmtStateJson(sys);         // sys.mgmt: paired, kid, auth_fail, last_ok_s
+  mgmtStateJson(sys);         // sys.mgmt: paired, kid, auth_fail, last_ok_s, parent_pair, tunnel
   cfgsafeStatusJson(sys);     // sys.config_pending (commit-confirm), sys.restart_pending
   cJSON_AddStringToObject(sys, "rev", configSavedRev());
+  cJSON_AddStringToObject(sys, "boot", mgmtBootId());   // 1.10: GET /api/mgmt's boot id, for signed readers (MGMT.md §12)
 
   addUplinkStatus(root);
 

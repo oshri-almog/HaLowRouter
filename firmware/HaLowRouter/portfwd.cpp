@@ -12,6 +12,7 @@
 #include "logbuf.h"
 #include "netmgr.h"
 #include "uplinks.h"
+#include "tcprelay.h"
 
 // Everything below runs in the lwIP tcpip thread (lwIP callbacks, startCb,
 // the sweep timer). The only cross-thread access is portFwdStatusJson(),
@@ -38,219 +39,21 @@ struct FwdStats { uint32_t in, out, back, conns, errs; };
 static FwdStats s_stats[MAX_PORT_FORWARDS];
 
 // ---------------------------------------------------------------------------
-// TCP relay
-//
-// Each relayed connection has two sides: `out` (the client that connected to
-// the router) and `in` (our connection to the LAN host). Data received on one
-// side is queued in that side's `pending` chain and acknowledged (tcp_recved)
-// only once it has been handed to the other side's send buffer.
-//
-// Close handling: when a side's FIN arrives (eof) and everything it sent has
-// been forwarded, the other side's TX is shut (tcp_shutdown). Once a side has
-// both received FIN and had its TX shut, its pcb is closed and forgotten
-// immediately, so we never hold a pointer to a pcb lwIP may later free on its
-// own (TIME_WAIT reaping). The connection slot is freed when both pcbs are gone.
+// TCP relay (tcprelay.h): `out` is the client that connected to the router, `in` our
+// connection to the LAN host.
 // ---------------------------------------------------------------------------
 
-struct TcpConn;
-struct Side {
-  struct tcp_pcb *pcb;
-  struct pbuf *pending;   // received on this side, not yet written to the peer
-  uint16_t off;           // bytes of pending->payload already written
-  bool eof;               // FIN received on this side
-  bool txShut;            // we shut our TX toward this side
-  TcpConn *conn;
-};
-struct TcpConn {
-  bool used;
-  int rule;
-  bool inConnected;
-  uint32_t lastActive;
-  Side out;
-  Side in;
-};
-
-static TcpConn s_conns[MAX_TCP_CONNS];
+static RelayConn s_conns[MAX_TCP_CONNS];
 static struct tcp_pcb *s_tcpListen[MAX_PORT_FORWARDS];
 static struct udp_pcb *s_udpListen[MAX_PORT_FORWARDS];
 
-static Side &peerOf(Side *s) { return s == &s->conn->out ? s->conn->in : s->conn->out; }
-
-static void detach(struct tcp_pcb *pcb) {
-  tcp_arg(pcb, nullptr);
-  tcp_recv(pcb, nullptr);
-  tcp_sent(pcb, nullptr);
-  tcp_err(pcb, nullptr);
-  tcp_poll(pcb, nullptr, 0);
-}
-
-static void freePending(Side *s) {
-  if (s->pending) { pbuf_free(s->pending); s->pending = nullptr; }
-  s->off = 0;
-}
-
-// Close one side gracefully once it is finished in both directions.
-static void closeIfDone(Side *s) {
-  if (!s->pcb || !s->eof || !s->txShut) return;
-  detach(s->pcb);
-  if (tcp_close(s->pcb) == ERR_OK) {
-    s->pcb = nullptr;
-  } else {
-    // out of memory for the FIN: keep the pcb, reattach and retry on the next poll
-    tcp_arg(s->pcb, s);
-  }
-}
-
-static void maybeFreeConn(TcpConn *c) {
-  if (c->used && !c->out.pcb && !c->in.pcb) {
-    freePending(&c->out);
-    freePending(&c->in);
-    c->used = false;
-  }
-}
-
-// Hard teardown of every pcb except `self` (which the caller aborts or which
-// lwIP has already freed).
-static void connAbort(TcpConn *c, struct tcp_pcb *self) {
-  for (Side *s : {&c->out, &c->in}) {
-    if (s->pcb && s->pcb != self) {
-      detach(s->pcb);
-      tcp_abort(s->pcb);
-    }
-    s->pcb = nullptr;
-    freePending(s);
-  }
-  c->used = false;
-}
-
-static void pump(Side *src) {
-  TcpConn *c = src->conn;
-  if (!c->used) return;
-  Side &dst = peerOf(src);
-  bool dstReady = dst.pcb && !dst.txShut && (&dst == &c->out || c->inConnected);
-  if (dstReady) {
-    bool wrote = false;
-    while (src->pending) {
-      struct pbuf *q = src->pending;
-      uint16_t chunk = q->len - src->off;
-      uint16_t avail = tcp_sndbuf(dst.pcb);
-      if (chunk > avail) chunk = avail;
-      if (!chunk && q->len) break;
-      if (chunk && tcp_write(dst.pcb, (uint8_t *)q->payload + src->off, chunk, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
-      wrote = wrote || chunk;
-      if (src->pcb && chunk) tcp_recved(src->pcb, chunk);
-      src->off += chunk;
-      if (src->off >= q->len) {
-        src->pending = q->next;
-        if (q->next) pbuf_ref(q->next);
-        pbuf_free(q);
-        src->off = 0;
-      }
-      c->lastActive = sys_now();
-    }
-    if (wrote) tcp_output(dst.pcb);
-  }
-  // Propagate a half-close once everything from src has been forwarded
-  if (src->eof && !src->pending && dst.pcb && !dst.txShut && (&dst == &c->out || c->inConnected)) {
-    tcp_shutdown(dst.pcb, 0, 1);
-    dst.txShut = true;
-  }
-  // A side whose peer is gone can never deliver what it still holds
-  if (!dst.pcb && src->pending) freePending(src);
-  if (!dst.pcb && !dst.pending && src->pcb && !src->txShut) {
-    tcp_shutdown(src->pcb, 0, 1);
-    src->txShut = true;
-  }
-  closeIfDone(&dst);
-  closeIfDone(src);
-  maybeFreeConn(c);
-}
-
-static err_t onRecv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
-  Side *s = (Side *)arg;
-  if (!s) { if (p) { tcp_recved(pcb, p->tot_len); pbuf_free(p); } return ERR_OK; }
-  s->conn->lastActive = sys_now();
-  if (!p) {
-    s->eof = true;
-  } else {
-    if (s->pending) pbuf_cat(s->pending, p);
-    else s->pending = p;
-  }
-  pump(s);
-  return ERR_OK;
-}
-
-static err_t onSent(void *arg, struct tcp_pcb *, u16_t) {
-  Side *s = (Side *)arg;   // room in s's send buffer -> push data waiting on the peer
-  if (s && s->conn->used) pump(&peerOf(s));
-  return ERR_OK;
-}
-
-static void onErr(void *arg, err_t err) {
-  Side *s = (Side *)arg;   // lwIP has already freed s->pcb
-  if (!s || !s->conn->used) return;
-  s->pcb = nullptr;
-  TcpConn *c = s->conn;
-  if (err == ERR_CLSD) {
-    // Graceful end (our FIN on this side was ACKed in LAST_ACK): keep delivering
-    // whatever this side already sent us to the peer.
-    s->eof = true;
-    s->txShut = true;
-    pump(s);
-    maybeFreeConn(c);
-    return;
-  }
-  if (c->used) s_stats[c->rule].errs++;
-  connAbort(c, nullptr);
-}
-
-static err_t onPoll(void *arg, struct tcp_pcb *pcb) {
-  Side *s = (Side *)arg;
-  if (!s || !s->conn->used) return ERR_OK;
-  TcpConn *c = s->conn;
-  if (sys_now() - c->lastActive > TCP_IDLE_MS) {
-    connAbort(c, pcb);
-    detach(pcb);
-    tcp_abort(pcb);
-    return ERR_ABRT;
-  }
-  closeIfDone(s);          // retry a close that previously ran out of memory
-  if (c->used) pump(s);
-  if (c->used) pump(&peerOf(s));
-  return ERR_OK;
-}
-
-static void setupSide(Side *s, TcpConn *c, struct tcp_pcb *pcb) {
-  memset(s, 0, sizeof(*s));
-  s->pcb = pcb;
-  s->conn = c;
-  tcp_arg(pcb, s);
-  tcp_recv(pcb, onRecv);
-  tcp_sent(pcb, onSent);
-  tcp_err(pcb, onErr);
-  tcp_poll(pcb, onPoll, 4);   // every 2 s
-#if LWIP_TCP_KEEPALIVE
-  // Detect peers that vanished on the lossy radio link
-  ip_set_option(pcb, SOF_KEEPALIVE);
-  pcb->keep_idle = 120000;
-  pcb->keep_intvl = 15000;
-  pcb->keep_cnt = 4;
-#endif
-}
-
-static err_t onInConnected(void *arg, struct tcp_pcb *, err_t err) {
-  Side *s = (Side *)arg;
-  if (!s || !s->conn->used) return ERR_OK;
-  s->conn->inConnected = true;
-  s->conn->lastActive = sys_now();
-  pump(&s->conn->out);   // flush anything the client already sent
-  return ERR_OK;
-}
+static void onRelayErr(RelayConn *c) { s_stats[c->tag].errs++; }
+static const RelayOps kRelayOps = {TCP_IDLE_MS, nullptr, onRelayErr};
 
 static err_t onAccept(void *arg, struct tcp_pcb *newpcb, err_t err) {
   int rule = (int)(intptr_t)arg;
   if (err != ERR_OK || !newpcb) return ERR_VAL;
-  TcpConn *c = nullptr;
+  RelayConn *c = nullptr;
   for (auto &x : s_conns) if (!x.used) { c = &x; break; }
   struct tcp_pcb *in = c ? tcp_new_ip_type(IPADDR_TYPE_V4) : nullptr;
   if (!in) {
@@ -258,20 +61,17 @@ static err_t onAccept(void *arg, struct tcp_pcb *newpcb, err_t err) {
     tcp_abort(newpcb);
     return ERR_ABRT;
   }
-  memset(c, 0, sizeof(*c));
-  c->used = true;
-  c->rule = rule;
-  c->lastActive = sys_now();
+  relayInit(c, &kRelayOps, rule);
   s_stats[rule].conns++;
-  setupSide(&c->out, c, newpcb);
-  setupSide(&c->in, c, in);
+  relayAttach(c, &c->out, newpcb);
+  relayAttach(c, &c->in, in);
   ip_addr_t dst;
   ip_addr_set_ip4_u32(&dst, s_rules[rule].dstIp);
   IP_SET_TYPE(&dst, IPADDR_TYPE_V4);
-  if (tcp_connect(in, &dst, s_rules[rule].dstPort, onInConnected) != ERR_OK) {
+  if (relayConnectIn(c, &dst, s_rules[rule].dstPort) != ERR_OK) {
     s_stats[rule].errs++;
-    connAbort(c, newpcb);   // aborts `in`
-    detach(newpcb);
+    relayAbort(c, newpcb);   // aborts `in`
+    relayDetach(newpcb);
     tcp_abort(newpcb);
     return ERR_ABRT;
   }
@@ -429,7 +229,7 @@ String portFwdStatusJson() {
   String out = "[";
   for (int i = 0; i < s_ruleCount; i++) {
     int active = 0;
-    for (auto &c : s_conns) if (c.used && c.rule == i) active++;
+    for (auto &c : s_conns) if (c.used && c.tag == i) active++;
     for (auto &u : s_udp) if (u.used && u.rule == i) active++;
     bool listening = s_rules[i].udp ? s_udpListen[i] != nullptr : s_tcpListen[i] != nullptr;
     const FwdStats &st = s_stats[i];

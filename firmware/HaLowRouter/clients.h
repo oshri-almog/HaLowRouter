@@ -47,6 +47,12 @@ bool clientsDnsLookup(const char *qname, uint32_t *ip);
 // the link probes run while it polls (and for 60 s after).
 String clientsJson(bool watch = false);
 
+// Loop task (the management tunnels, tunnel.h): the addresses of the other units in the merged view
+// (their WAN addresses, a child unit's address as its parent lists it, and the parent's address of
+// each unit whose parent is a unit in the view: its WAN gateway), network order, at most max; the
+// count written.
+int clientsUnitAddrs(uint32_t *out, int max);
+
 // Loop task (the TFT display): the routers (units, this one first) and devices in the merged
 // network view, without building the JSON. names may be nullptr; up to maxNames are copied.
 int clientsNetworkCounts(int *devices, char (*names)[24], int maxNames);

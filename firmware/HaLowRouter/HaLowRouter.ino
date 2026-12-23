@@ -48,6 +48,7 @@
 #include "halow_sta.h"   // halowtest stall
 #include "mgmt.h"
 #include "cfgsafe.h"
+#include "tunnel.h"
 
 static const int RESET_BUTTON_PIN = 0;   // BOOT button
 static const uint32_t RESET_HOLD_MS = 6000;
@@ -291,6 +292,7 @@ void loop() {
   clientsLoop();
   dhcpKeepLoop();
   webLoop();
+  tunnelLoop();
   cfgsafeLoop();
   loraLoop();
   gpsLoop();

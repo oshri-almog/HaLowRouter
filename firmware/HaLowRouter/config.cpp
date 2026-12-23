@@ -416,6 +416,7 @@ void configDefaults(RouterConfig &c) {
   c.sys.autoUpdate = false;
   c.sys.updateHour = 4;
   c.sys.mgmtParentPair = true;   // the parent may pair a unit it reaches over HaLow (30 min after boot, docs/MGMT.md)
+  c.sys.raFromN = 0;             // remote admin (when on) from everywhere
 
   // WAN: the legacy mirror of the primary uplink, and the template of every uplink below
   wanTemplate(c.wan);
@@ -643,6 +644,14 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddBoolToObject(sys, "auto_update", c.sys.autoUpdate);
   cJSON_AddNumberToObject(sys, "update_hour", c.sys.updateHour);
   cJSON_AddBoolToObject(sys, "mgmt_parent_pair", c.sys.mgmtParentPair);
+  cJSON *raf = cJSON_AddArrayToObject(sys, "remote_admin_from");
+  for (int i = 0; i < c.sys.raFromN; i++) {
+    char b[24];
+    uint32_t n = c.sys.raFromNet[i];
+    snprintf(b, sizeof(b), "%u.%u.%u.%u/%u", (unsigned)(n & 255), (unsigned)(n >> 8 & 255), (unsigned)(n >> 16 & 255),
+             (unsigned)(n >> 24), (unsigned)c.sys.raFromBits[i]);
+    cJSON_AddItemToArray(raf, cJSON_CreateString(b));
+  }
 
   // The legacy keys keep addressing the primary uplink, for older tools and firmware.
   cJSON *wan = cJSON_AddObjectToObject(root, "wan");
@@ -872,6 +881,53 @@ static bool getIp(cJSON *o, const char *k, IPAddress &dst, String &err) {
   if (!ip.fromString(s) || ip.type() != IPv4) { err = String("invalid IPv4 address for ") + k + ": " + s; return false; }
   dst = ip;
   return true;
+}
+
+// network-order mask of a prefix length (the ESP32 is little-endian)
+static uint32_t prefixMask(uint8_t bits) { return bits ? __builtin_bswap32(0xFFFFFFFFu << (32 - bits)) : 0; }
+
+// sys.remote_admin_from: a list of at most MAX_REMOTE_FROM "a.b.c.d/n" (n 0-32) or "a.b.c.d" (/32);
+// the host bits are dropped. The list given replaces the saved one.
+static bool getRemoteFrom(cJSON *o, SysCfg &s, String &err) {
+  cJSON *a = cJSON_GetObjectItemCaseSensitive(o, "remote_admin_from");
+  if (!a) return true;
+  if (!cJSON_IsArray(a)) { err = "sys.remote_admin_from must be a list of CIDRs (\"a.b.c.d/n\")"; return false; }
+  if (cJSON_GetArraySize(a) > MAX_REMOTE_FROM) { err = "sys.remote_admin_from: at most " + String(MAX_REMOTE_FROM) + " entries"; return false; }
+  uint8_t n = 0;
+  cJSON *e;
+  cJSON_ArrayForEach(e, a) {
+    const char *v = cJSON_IsString(e) ? e->valuestring : nullptr;
+    char ip[16];
+    const char *slash = v ? strchr(v, '/') : nullptr;
+    size_t len = v ? (slash ? (size_t)(slash - v) : strlen(v)) : 0;
+    long bits = 32;
+    char *end = nullptr;
+    if (slash) bits = strtol(slash + 1, &end, 10);
+    IPAddress addr;
+    bool ok = v && len && len < sizeof(ip) && (!slash || (slash[1] >= '0' && slash[1] <= '9' && end && !*end && bits >= 0 && bits <= 32));
+    if (ok) {
+      memcpy(ip, v, len);
+      ip[len] = 0;
+      ok = addr.fromString(ip) && addr.type() == IPv4;
+    }
+    if (!ok) {
+      err = v ? String("sys.remote_admin_from: \"") + v + "\" is not a CIDR (a.b.c.d/n)"
+              : String("sys.remote_admin_from: entries are strings (\"a.b.c.d/n\")");
+      return false;
+    }
+    s.raFromBits[n] = (uint8_t)bits;
+    s.raFromNet[n] = (uint32_t)addr & prefixMask((uint8_t)bits);
+    n++;
+  }
+  s.raFromN = n;
+  return true;
+}
+
+bool configRemoteAdminFrom(const RouterConfig &c, uint32_t peer) {
+  if (!c.sys.raFromN) return true;
+  for (int i = 0; i < c.sys.raFromN; i++)
+    if ((peer & prefixMask(c.sys.raFromBits[i])) == c.sys.raFromNet[i]) return true;
+  return false;
 }
 
 static bool lanFromJson(cJSON *o, LanCfg &l, String &err) {
@@ -1421,7 +1477,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     getBool(o, "auto_update", c->sys.autoUpdate);
     ok = ok && getIp(o, "dns1", c->sys.dns1, err) && getIp(o, "dns2", c->sys.dns2, err) &&
          getNum(o, "wan_watchdog_min", c->sys.wanWatchdogMin, 0, 1440, err) &&
-         getNum(o, "update_hour", c->sys.updateHour, 0, 23, err);
+         getNum(o, "update_hour", c->sys.updateHour, 0, 23, err) && getRemoteFrom(o, c->sys, err);
   }
   if (ok && (o = cJSON_GetObjectItem(root, "wan"))) {
     for (const char *k : {"dhcp", "ip", "mask", "gw", "dns1", "dns2"})
@@ -2282,7 +2338,9 @@ bool configCheckJson(const char *json, String &err, String *warnings) {
     if (n->halow.mode != HALOW_OFF && configHalowDefaultCreds(*n)) add("the HaLow SSID or password is the factory one");
     if (n->halow.mode != HALOW_OFF && !n->halow.pass[0]) add("the HaLow network is open (no password)");
     if ((n->wifi.mode == WIFI_AP_M || n->wifi.mode == WIFI_APSTA_M) && !n->wifi.apPass[0]) add("the Wi-Fi AP is open (no password)");
-    if (n->sys.remoteAdmin) add("remote admin is on: the web UI answers on the uplinks too");
+    if (n->sys.remoteAdmin)
+      add(n->sys.raFromN ? "remote admin is on: the web UI answers on the uplinks to the sys.remote_admin_from networks"
+                         : "remote admin is on: the web UI answers on the uplinks too");
     *warnings = w;
   }
   delete b;

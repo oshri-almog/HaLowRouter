@@ -143,6 +143,12 @@ extern "C" struct mmpkt *__wrap_mmhal_wlan_alloc_mmpkt_for_rx(uint8_t pkt_class,
 
 void memguardHalowUp() { s_halowUp = true; }
 
+bool memguardTunnelRoom() {
+  if (freeInternal() < HLR_MG_TX_FLOOR) return false;
+  size_t ps = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+  return !ps || heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= 1024 * 1024;
+}
+
 void memguardTxHold(bool on) { s_txHold = on; }
 
 void memguardJson(cJSON *o) {
