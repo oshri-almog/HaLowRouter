@@ -554,3 +554,77 @@ Elecrow).
   its interfaces, battery (RC32s), GPS state (RC32s) and uptime.
 - **Not tested:** the hardware-in-the-loop suite (`hil.py`); the map with a GPS fix or with a HaLow mesh.
 
+## v1.9.0 runs (2026-12-23)
+
+Signed management (docs/MGMT.md). Bench: two RC32s (Heltec backend) and two Seeed XIAOs, all on USB to one Windows PC.
+**Test bed:** rc32-d8ec became a HaLow AP on a private test network (its own SSID and password, channel 44 / 8 MHz,
+away from the network of the other units) with TCP port forwards 8081 and 8082 to the static HaLow addresses of two
+stations: xiao-44f8 (USB LAN to the PC, console) and rc32-dd60 (console only; a second uplink, a Wi-Fi client of the
+AP's 2.4 GHz AP, so it runs several uplinks). Through the forwards the PC reaches each station from its uplink side
+(the station sees the AP's HaLow address), without any route on the PC. xiao-d2d8 stayed a station of the other
+network on the factory HaLow credentials. `tools/mgmt_ref.py` was the signing client.
+
+- **Shared vectors on the units:** `mgmt selftest` (kid, canonical strings incl. UTF-8 arguments, request and reply
+  signatures, the `/api/mgmt` signature, X25519 pairing with the vectors' keys, AES-GCM fields) printed "all vectors
+  match" on both RC32s and both XIAOs.
+- **Baseline:** with 1.8.1 on xiao-44f8, an admin request from its uplink side answered 403.
+- **Firmware verify:** every OTA upload of 1.9 (over 1.8.1 and over 1.9) booted with `pending_verify` and
+  `verify.rollback` `bootloader`: the bootloaders on these boards were built with rollback. Each image was kept after
+  60 s healthy. On rc32-d8ec the HaLow station took 136 s to associate after the update, so the trial window became
+  `max(confirm_s, 600)` s instead of 300. An upload with `confirm_s` was kept only after `POST /api/fwup/confirm`.
+  Config POSTs during a trial answered 409 `fw_pending_verify`.
+- **hil.py mgmt, final XIAO build on xiao-44f8 through its uplink side:** tiers basic, config, confirm, slow and
+  factory passed in full: the pairing paths and refusals (default admin password, `sys.mgmt_parent_pair` off, missing
+  login or CSRF header, already paired), signed requests with chained nonces, `/api/mgmt?c=`, the signed re-key (reply
+  under the old key, proof under the new), LAN and console pairing, signed and refused unpair; rev, if_rev 409, check,
+  apply=0 merge and `?saved=1`, live apply; commit-confirm (live keep, live revert after 60 s, the revert endpoint, a
+  restart change kept, apply=0 with the timer at the restart, 409 while pending, wrong rev 409, idempotent confirm); a
+  nonce 125 s old refused; a change never confirmed reverted on the 4th boot; a wrong `halow.pass` sent encrypted with
+  `confirm_s=120`: the station dropped off, reverted by itself at 122 s of uptime (cause `config_revert`) and was back
+  over HaLow 137 s after the POST, listed by the AP with `fm` and `mg` 2; a signed factory reset answered signed, left
+  the unit unpaired, and the LAN export restored everything. The window tier: 30 minutes after the boot pairing from
+  the uplink side answered 403 `expired`; `POST /api/mgmt/arm` on the LAN opened a new window and parent pairing
+  worked again; arming from the uplink side was refused. Final XIAO build, all tiers: 70 + 47 + 11 checks passed, 0
+  failed (two tier aborts in the first final run were the bench relay below; re-run with the retrying client: attacks
+  and secrets 47 of 47).
+- **The attacks and secrets tiers** passed in full on the earlier XIAO build through the uplink side (78 checks with
+  basic and config): replay, unknown, expired and evicted nonces, wrong kid (nonce kept), bad signature (counted),
+  form and multipart bodies, a `plain` argument, NUL bytes in the body and in an argument, duplicate and empty keys,
+  an unsignable path, a malformed header, tampered argument / body / method / fm, the Host and CSRF refusals signed,
+  404 signed, UTF-8 and spaces in arguments, the Basic block (429 after 5 failures, a signature from the same peer
+  still admitted, released after 30 s), heap steady over 40 signed requests; masking with `*_set` and open flags, the
+  clear LAN export, the encrypted signed export, encrypted secrets in a signed check, wrong AAD / wrong key refused,
+  an unsigned `{"enc"}` refused, the masked document posted back keeping every secret. On the final build both tiers
+  passed again (47 of 47), with a bodyless `application/json` POST as the relays send it and the 406 for a signed `GET
+  /`.
+- **rc32-dd60 (RC32 station with two uplinks):** an unsigned admin request to its HaLow uplink address answered 403
+  (the several-uplinks rule); signed requests were admitted; console pairing printed one JSON line; parent pairing
+  over HaLow inside the window paired it; encrypted `wifi.sta_pass` in a signed check, a signed live change with a
+  confirm, a signed export that decrypts, signed unpair. Final RC32 build: 10 of 11 and 5 of 5 (the miss: `mg` in the
+  AP's merged client list still 1 seconds after pairing, one sharing round behind); with a forward to its Wi-Fi uplink
+  address, parent pairing there was refused inside an open window (HaLow uplink only) while the same pairing over
+  HaLow worked, and a signed request over the Wi-Fi uplink was admitted (6 of 6).
+- **xiao-d2d8 (factory HaLow credentials):** the window stayed closed with reason `default_halow` once the admin
+  password was changed (the open `/api/mgmt` gives no reason); a console factory reset erased the key (signed requests
+  then 401 `unpaired`, a new rev salt). The real web UI (Edge, Playwright): the HaLow password field empty with
+  "unchanged (set)", the Management card, and the document Save would post (captured, not sent) had every secret `""`
+  with its flags; it validated on the unit and, saved, kept every secret, with no restart pending.
+- **Validation cases:** `validate_morse` on xiao-d2d8 12 of 12 (with the 1.9 cases); the 13 cases tagged 1.9 on
+  rc32-dd60 13 of 13 (`config check`). The demo port matches: 177 of 177. `ui_smoke.py`: 32 of 33 in the mock; the one
+  failure (bignet: the Internet box height) also fails on the v1.8.1 UI.
+- **Rollback of a broken image:** a XIAO image built with `-DHLR_TEST_HALOW_OFF=1` (HaLow never started), uploaded
+  over the USB LAN, booted on trial and rolled back by itself 603 s after its boot (restart cause `fw_rollback`); the
+  unit came back on the previous image with HaLow up and nothing on trial. The ota tier also started a signed
+  `/api/fwup/install` with `force` and `confirm_s` (it failed for want of internet, as expected) and refused
+  `confirm_s` below 60 (11 of 11).
+- **The RC32 AP (rc32-d8ec, final build) over its LAN:** attacks, secrets, config and confirm 71 of 71. Its heap with
+  two HaLow stations, its 2.4 GHz AP on and three port forwards relaying the tests: 59 KB free, 46 KB minimum
+  (`sys.heap_min`); a XIAO station: 120 KB free, 109 KB minimum. Not measured with 6 stations.
+- **Bench artifact:** the AP's port-forward relay refused about 2% of the connections under the test's rapid
+  connection churn (`port_forwards[].errors` 7 of 332); the test client retries a refused connection (the request
+  never reached the station).
+- **Not tested:** the app-level rollback fallback (every bootloader here supports rollback); an online install with
+  `confirm_s` that downloads (the test network has no internet: the job started and failed with "cannot connect to
+  GitHub"); the NVS room refusal (NVS was never full); `lat` / `lon` / `fix_s` (no GPS fix indoors); pairing through a
+  phone (SegAP) and the management server; the USB-WAN pairing path (no RC32 in usb.mode wan on this bench); the
+  Elecrow and RC32-Morse builds on hardware (built only); an AP with 6 stations.

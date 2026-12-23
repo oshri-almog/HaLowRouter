@@ -501,7 +501,9 @@ show the same values. Units with older firmware send no link status: their links
 - **Mode**: Disabled, Access point (LAN), Client (WAN uplink), Mesh gateway (LAN), Mesh point (WAN uplink).
 - **Region** and **Channel**: the channel list comes from the radio's regulatory database for the region,
   with frequency, bandwidth and maximum power. 1 MHz channels reach farthest; 8 MHz is fastest.
-- **Password**: WPA3-SAE, at least 8 characters, or empty for an open network.
+- **Password**: WPA3-SAE, at least 8 characters. The page never shows a saved password: it says
+  *unchanged (set)*, and leaving the field empty keeps it. Tick **Open network (no password)** for an open
+  network (from 1.9 an empty password no longer means open).
 - **Max TX power**: lower it when two units sit close together on a bench. At full power they saturate
   each other's receiver.
 - **Max stations**, **Beacon interval**, **DTIM** (limited to 1; larger values caused heavy loss).
@@ -528,8 +530,9 @@ show the same values. Units with older firmware send no link status: their links
 
 ![Wi-Fi 2.4 GHz](screenshots/05-wifi.png)
 
-Access point (SSID, WPA2 password, channel, hidden SSID, max clients), its LAN settings, TX power, and in
-client modes the uplink network with a **Scan** button. In AP + client mode, the AP follows the uplink's
+Access point (SSID, WPA2 password or **Open network**, channel, hidden SSID, max clients), its LAN settings,
+TX power, and in client modes the uplink network with a **Scan** button (its saved password is not shown;
+tick **No password (open network)** for an open uplink network). In AP + client mode, the AP follows the uplink's
 channel. AP channels are 1-11 (channels 12 and 13 are not supported).
 
 ### Ethernet
@@ -687,6 +690,14 @@ Hostname (also used for `<hostname>.local` and `<hostname>.lan`), mDNS, NTP serv
 example `CET-1CEST,M3.5.0,M10.5.0/3`), and the admin username and password. The **Battery** card has
 the battery monitor's ADC pin (-1 = none), divider factor and divider switch pin (RC32: 7, 4.9, 15).
 
+The **Management server** card (1.9) shows whether the unit is paired with the SegAP management server,
+its key id and when the server last reached it. The server pairs a unit from its LAN with the admin login,
+or through the unit's parent (the HaLow AP above it) for 30 minutes after a restart or after **Open
+pairing window**, and only while the admin password and the HaLow SSID and password are not the factory
+ones (*Allow pairing through the parent*, on by default). **Unpair** erases the key. When the server
+changes a setting with a confirm, every page shows **Keep these settings?** with a countdown: without
+**Keep** the unit goes back to its previous settings by itself (see [docs/MGMT.md](MGMT.md)).
+
 ### Backup & Firmware
 
 ![Backup and firmware](screenshots/11-backup-firmware.png)
@@ -702,7 +713,9 @@ random minute in the chosen **Update time** hour (the unit's local time, so set 
 System page); pre-releases are never installed automatically. Under **Upload a file** you can still
 upload `HaLowRouter-vX.Y.Z.bin` from a release, or `HaLowRouter-xiao-vX.Y.Z.bin` on a XIAO (the build
 calls them `build\HaLowRouter.ino.bin` and `build\xiao\HaLowRouter-xiao.bin`). From v1.2.0 on the upload
-refuses an image for another board.
+refuses an image for another board. From 1.9 a new firmware runs on trial: it is kept once it has run
+healthy (uplink up, access point serving) for a minute, and goes back to the previous firmware by itself
+within 10 minutes otherwise; a restart before it is kept goes back too.
 
 ### Diagnostics
 

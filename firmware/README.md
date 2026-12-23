@@ -34,7 +34,8 @@ segment** with its own subnet and DHCP server, NAT'd (or plainly routed) out of 
   address as the source.
 - **DNS proxy**: LAN clients use the router as their DNS server. It answers `router.lan` and `<hostname>.lan` itself, `<device>.lan` / `<unit>.lan` for the devices and routers reachable from this unit, and forwards everything else upstream. You can override the upstream servers.
 - **mDNS** (`http://<hostname>.local/`), **NTP** with a POSIX timezone
-- **Admin**: HTTP Basic auth, CSRF protection, optional remote admin from the WAN (off by default); with a USB uplink, admin from the USB host itself (`usb.wan_admin`, on by default)
+- **Admin**: HTTP Basic auth (failed logins blocked per address), CSRF protection, optional remote admin from the WAN (off by default); with a USB uplink, admin from the USB host itself (`usb.wan_admin`, on by default)
+- **Signed management** (1.9): the SegAP management server configures a paired unit with signed requests from wherever it reaches it (over HaLow through the AP above it too) without remote admin; secrets cross the network encrypted, the web UI and `GET /api/config` never show a saved password, a config change can wait for a confirm and revert by itself, and a new firmware image rolls back unless it proves healthy. See [Signed management](#signed-management) and [docs/MGMT.md](../docs/MGMT.md).
 - **USB network adapter** (optional, off by default): the USB-C port becomes a CDC-NCM network adapter plus a CDC-ACM console. The USB host gets its own routed LAN (192.168.N.1/24 by default, N = 170-249 and different per unit) with DHCP, NAT and DNS proxy, at USB full speed (about 5 Mbit/s). On the RC32 the USB host can instead be an uplink: a phone that
   routes for the unit. See [USB network adapter](#usb-network-adapter),
   [USB uplink](#usb-uplink-phone-as-the-router) and [docs/USB.md](../docs/USB.md).
@@ -567,6 +568,98 @@ for this board, keeping the settings like an upload does.
   (`/api/ota`) is refused while an online update is being installed.
 - **Serial console:** `update` (status), `update check`, `update install X.Y.Z [force]`. `force`
   installs any published release, the same version or an older one too (for tests and downgrades).
+
+## Signed management
+
+From 1.9 a unit can be paired with the SegAP management server, which then configures it with
+requests signed with that unit's own key, from any address it reaches the unit at: through the HaLow AP
+above it, through a phone, over USB. `sys.remote_admin` stays off and secrets never cross the network in
+clear. The contract (wire format, check order, error codes) is [docs/MGMT.md](../docs/MGMT.md);
+`tools/mgmt_ref.py` is the reference implementation and `tests/mgmt_vectors.json` holds the vectors every
+implementation reproduces. `mgmt selftest` on the console checks the firmware against them. Code:
+`mgmt.cpp` (key, nonces, signatures, pairing, secret fields), `mgmtstore.cpp` (the key and the other
+records in flash), `cfgsafe.cpp` (rev, commit-confirm), `fwupdate.cpp` (firmware verify), `webui.cpp`
+(admission and the endpoints).
+
+- **Key storage:** 32 bytes per unit, in A/B records with a CRC in the `spiffs` partition (only its first
+  128 KB; the RC32's HaLow license at 0x7D0000 is never touched), never in NVS, the config, an export or a
+  revert. A factory reset (web, console, BOOT button) erases it, with the rev salt and any pending change.
+  The random numbers (keys, nonces, IVs) come from a pool seeded at boot from the hardware RNG with its
+  ADC entropy source on (the XIAO keeps the 2.4 GHz radio off).
+- **Admission:** a request with `X-HLR-Auth: v1 kid= nonce= sig=` is checked before anything else:
+  header syntax and the canonicalisation rules (400 `canonical`: a body only as `application/json`,
+  received whole; no form or multipart; no duplicate, empty or `plain` argument; no NUL byte in an
+  argument; a signable path), then paired (401 `unpaired`), key id (401 `kid`), nonce (401 `nonce`,
+  consumed whatever happens next) and the HMAC in constant time (401 `signature`, counted in
+  `sys.mgmt.auth_fail`). A valid signature admits the request from any source, skips Basic auth and is
+  never rate-limited; the Host check and `X-Requested-With` stay. Every reply to it, errors included,
+  carries `X-HLR-Next` (the next nonce) and `X-HLR-RSig` under the key that admitted it (also for an
+  unpair, a factory reset or a re-key) and is never compressed (`GET /` answers a signed request with
+  406); every refusal of a signed request (400 `canonical`, 401) carries a fresh, unsigned `X-HLR-Next`. Requests without the header work as
+  before (LAN or USB host with Basic, or remote admin). Five failed Basic logins block that address for
+  30 s, doubling up to 15 min (429 with `Retry-After`); a good login clears it.
+- **Nonces:** `GET /api/mgmt` (open, no login) answers the unit's identity, whether it is paired, its key
+  id, a random boot id, a nonce and the parent-pairing state; with `?c=<16-64 hex>` a paired unit signs
+  the answer. Nonces are single use, valid 120 s, at most 4 outstanding (a fifth evicts the oldest, the
+  same client's first), in RAM only.
+- **Pairing** (`POST /api/mgmt/pair {"pub":"<server X25519 key>"}`, answer `{"ok","pub","kid","fm","proof"}`):
+  from a LAN or USB-host client with Basic auth (also to re-pair), on the console (`mgmt pair <hex>`, one
+  line of JSON), signed with the current key (a re-key: the reply is signed with the old key, `proof`
+  with the new one), or from the HaLow uplink side (the unit reached at its HaLow station address) with
+  Basic auth only in the parent-pairing window: unpaired,
+  within 30 minutes of the boot (or of **Open pairing window** / `POST /api/mgmt/arm` from the LAN),
+  `sys.mgmt_parent_pair` on (the default), and neither the admin password nor the HaLow SSID / password
+  the factory ones. `POST /api/mgmt/unpair` (signed, or LAN with Basic, or `mgmt unpair`) erases the key.
+- **Secrets:** `GET /api/config` returns `""` for `sys.admin_pass`, `halow.pass`, `wifi.ap_pass`,
+  `wifi.sta_pass` and `lora.link.key`, with `halow.pass_set`, `wifi.ap_pass_set`, `wifi.sta_pass_set`
+  and `lora.link.key_set` in their sections; `halow.open`, `wifi.ap_open` and `wifi.sta_open` say whether
+  those networks are open. In a POST `""` keeps a secret, an open network is `halow.open` / `wifi.ap_open` /
+  `wifi.sta_open` true (a password beside it is refused), and `lora.link.key_clear` true puts the LoRa link
+  key back to "derived from the HaLow network". A
+  signed POST may send any secret as `{"enc":"<base64(iv || ciphertext || tag)>"}` (AES-256-GCM under
+  `HMAC(key, "HLR1 enc")`, the field's path as AAD); a value that is not a string in an unsigned request
+  is refused. `?export=1` gives the secrets in clear to a LAN or USB-host caller with Basic auth,
+  encrypted to a signed caller, and refuses others (403). The console's `config` is masked too;
+  `config export` prints everything. The saved config (NVS) keeps the old form, so a downgrade still
+  reads it.
+- **Config changes:** `GET /api/config` and `/api/status` (`sys.rev`) carry `rev`, an HMAC of the saved
+  config under a per-unit salt (it changes with every change, secrets included, and reveals nothing
+  about them). `POST /api/config?if_rev=<rev>` answers 409 `{"error":"conflict","rev"}` when the saved
+  config moved; while a restart is pending (`sys.restart_pending`: an `apply=0` save, or a save whose
+  reboot is due) a POST merges onto the saved config, and `?saved=1` returns that one. Every POST answer
+  carries the new `rev` and `live` (applied without a restart). `POST /api/config/check` validates without
+  saving: `{"ok","errors","warnings","rev"}`. A save that would not fit in NVS (`nvs_get_stats`, one page
+  kept for its garbage collection) is refused before anything is written.
+- **Commit-confirm:** `POST /api/config?confirm_s=<60-900>` keeps the config it replaces in the spiffs
+  store. After the apply (and its reboot, if any) the unit waits `confirm_s` seconds for
+  `POST /api/config/confirm?rev=<new rev>`; without it the old config goes back into NVS and the unit
+  restarts (`sys.last_restart.cause` `config_revert`). A live change (only `halow.ap_isolate`,
+  `sys.auto_update`, `sys.update_hour`) reverts live. A pending change counts its boots and is reverted
+  on the fourth boot without a confirm, before the config is loaded. `POST /api/config/revert` reverts
+  now. `sys.config_pending` (`rev`, `prev_rev`, `remaining_s`, `boots`, `confirm_s`, `live`, `started`)
+  shows it; while it waits, config changes (web, console) and firmware installs are refused (409
+  `pending_confirm`). The web UI shows **Keep these settings?** with a countdown.
+- **Firmware verify:** a new image boots on trial (the core's bootloader is built with
+  `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`; with a bootloader without it the image points the boot
+  partition back at the previous one itself until verified). It is kept once it has been healthy for
+  60 s (its uplink up, its HaLow or Wi-Fi AP serving if it is an AP, the loop and web server running)
+  and, when the install asked for one, after `POST /api/fwup/confirm`; otherwise it rolls back to the
+  previous image `max(confirm_s, 600)` seconds after its boot (`sys.last_restart.cause` `fw_rollback`).
+  Any restart before it is kept rolls back too, and config changes wait meanwhile (409
+  `fw_pending_verify`). `GET /api/fwup` adds `pending_verify`, `remaining_s`, `verify` and `verify_note`.
+  `POST /api/fwup/install?version=&force=1&confirm_s=` (force and confirm_s for signed or LAN callers)
+  reinstalls or downgrades from the release channel; a web upload takes `?confirm_s=` too.
+- **Status:** `sys.caps.mgmt` (`api`, `sign`, `enc`, `confirm`, `check`, `rev`, `mask`, `fw_verify`, and
+  `tunnel` false: the tunnel is Phase 2), `sys.mgmt` (`paired`, `kid`, `auth_fail`, `last_ok_s`, `fm`,
+  `parent_pair`), `sys.config_pending`, `sys.restart_pending`, `sys.rev`, `sys.halow_default_creds`. The
+  client-sharing record gains `fm` (factory MAC), `mg` (1 capable, 2 paired) and, with a GPS position,
+  `lat` / `lon` / `fix_s`; `/api/clients` units show them (`"v"` stays 1).
+- **Web UI:** System → **Management server** (paired, key id, last signed request, the parent-pairing
+  window and its setting, **Open pairing window**, **Unpair**); passwords show *unchanged (set)* and have
+  *Open network* boxes (the LoRa link key a *from HaLow* button); the **Keep these settings?** and *new firmware on trial*
+  banners.
+- **Console:** `mgmt` (state), `mgmt pair <server pub hex>`, `mgmt unpair`, `mgmt arm`, `mgmt selftest`,
+  `config export`, `update confirm`.
 
 ## Stable DHCP addresses
 

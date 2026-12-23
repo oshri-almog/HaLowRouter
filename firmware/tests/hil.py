@@ -7046,6 +7046,20 @@ def _mref():
     return mgmt_ref
 
 
+def _mg_http(method, url, **kw):
+    """requests.request, retried when the connection is refused or reset before an answer: the bench's
+    uplink path is a TCP port forward on the parent AP, whose relay now and then refuses a connection
+    under rapid churn (counted in its status port_forwards[].errors); such a request never reached the
+    unit under test, so its nonce is still unused."""
+    for i in range(4):
+        try:
+            return requests.request(method, url, **kw)
+        except requests.ConnectionError:
+            if i == 3:
+                raise
+            time.sleep(2)
+
+
 class MgmtUnit:
     """A unit reached on its uplink side (signed) and on its LAN (Basic)."""
 
@@ -7062,8 +7076,7 @@ class MgmtUnit:
 
     # --- open endpoint / LAN Basic
     def info(self, base=None, c=None):
-        r = requests.get((base or self.url) + "/api/mgmt" + (f"?c={c}" if c else ""), timeout=15)
-        return r
+        return _mg_http("GET", (base or self.url) + "/api/mgmt" + (f"?c={c}" if c else ""), timeout=15)
 
     def nonce(self):
         return self.info().json()["nonce"]
@@ -7100,7 +7113,7 @@ class MgmtUnit:
         if ct:
             h["Content-Type"] = ct
         h.update(headers or {})
-        r = requests.request(method, (base or self.url) + path + ("?" + q if q else ""), data=b, headers=h, timeout=60)
+        r = _mg_http(method, (base or self.url) + path + ("?" + q if q else ""), data=b, headers=h, timeout=60)
         nx, rs = r.headers.get("X-HLR-Next"), r.headers.get("X-HLR-RSig")
         ok = bool(nx and rs) and rs == self.M.reply_sig(key, n, r.status_code, nx, r.content)
         if nx and self.M.NONCE_RE.match(nx):
