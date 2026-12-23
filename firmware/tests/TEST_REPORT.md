@@ -726,5 +726,34 @@ plus the watchdog task's ~3.4 KB at run time: about 19 KB more free internal RAM
 - **Builds** (3476a5a): every variant passed its post-link checks; each image carries `HaLowRouter/1.10.1` and its one
   board tag. App images (SHA-256): RC32 `21c012d2…f150` (2845632 B), XIAO `f63a819c…cb1d` (2717488 B), XIAO Elecrow
   `e80cb99e…5610` (2717536 B), RC32-Morse `419200e2…31cb` (2782656 B). Host tests: relay 7 of 7, parser 11 of 11.
-- **Not tested on hardware** yet: the rerun of the tunnel upload on the bench, and the AP's free internal RAM on 1.10.1.
+- On hardware: see the bench runs below.
+
+## Bench runs of 1.10.0 and 1.10.1, 2026-12-23 (with the SegAP management server)
+
+Bench: a private HaLow network, AP rc32-d8ec (RC32, Wi-Fi AP, three stations) and the stations rc32-ddc4 (on a
+GL-MT1300's USB, the server's way in), xiao-44f8 and rc32-dd60; all paired with the management server, which works
+through the router's agent (segapd 0.7.0-1).
+- **1.9.0 to 1.10.0:** ddc4 by its web upload from the router (Basic `/api/ota`, 27.7 s, `confirm_s` 600, kept);
+  d8ec, 44f8 and dd60 by the server's rollout from the GitHub pre-release (installed with force: not the newest stable
+  release), one at a time, the stations first and the AP last, each kept once back healthy (363 s in all).
+- **caps, `sys.boot`:** `caps.mgmt.tunnel` and `ota` true; the server tells a restart by the boot id.
+- **Tunnel:** the AP reached through ddc4's tunnel (the lease from the router's USB address); live signed calls 0.3 s.
+- **Signed upload:** the server's image to ddc4 over USB (about 46 s with the hand-over to the router), kept; a
+  reinstall of the running version followed by its boot id.
+- **Parser** (ddc4, 1.10.0): a multipart request stopped after its first boundary and closed: the unit answered 2 s
+  later; the same kept open and silent: 400 after the 20 s stall limit, another request answered meanwhile (after
+  17 s); the console answered throughout. (1.9 froze in both cases until a power cycle.)
+- **Found on 1.10.0, fixed in 1.10.1:** the signed upload through the tunnel to the AP stopped after 104,828 B (above).
+  With 1.10.1 on the via unit: 2.84 MB through the tunnel to the AP in about 45 s, ddc4's `int_min` stayed at
+  58.8 KB, no HaLow frame dropped.
+- **Found on 1.10.0, fixed in 1.10.1:** the AP under the guard (above): pings of 1000 B and more from the router to
+  the stations (through the AP) were all lost while small ones passed, and the stations' larger answers (status, log,
+  configuration) timed out. On 1.10.1 the AP idles at 67.7 KB free with three stations (Wi-Fi AP only); every packet
+  size reaches the stations; live configuration reads of all four units took 0.4-1.7 s. While it relays a bulk upload
+  to a station it still dips under the floor (`int_min` about 37 KB): the upload is slower but completes.
+- **1.10.1 on all four** from the server's images: ddc4 over USB, the AP through the tunnel, 44f8 and dd60 over two
+  HaLow hops (43.6 s and 78 s). dd60 needed a restart first: on 1.10.0, after an hour up, its `int_min` was 4-10 KB and
+  three uploads timed out.
+- **Not run on hardware:** `sys.remote_admin_from` on a unit (the change sent to dd60 went unconfirmed while its link
+  was failing), the loop watchdog (never triggered), the Elecrow and RC32-Morse images.
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.10.1 (unreleased)
+## v1.10.1 (2026-12-23)
 
 ### Fixed
 - **A firmware upload through a management tunnel died after about 100 KB** (1.10.0, bench: the server's image to the
