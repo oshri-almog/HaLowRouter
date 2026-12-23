@@ -77,7 +77,7 @@ void netUsbLinkChanged(bool up);
 
 // Restart the router, recording why (status sys.last_restart after the restart)
 enum RestartCause : uint8_t { RST_NONE, RST_HALOW_WD, RST_WAN_WD, RST_CONFIG, RST_REBOOT, RST_FACTORY, RST_OTA, RST_DFU, RST_MESH_REPEER,
-                              RST_HALOW_DOWN, RST_COUNT };
+                              RST_HALOW_DOWN, RST_CONFIG_REVERT, RST_FW_ROLLBACK, RST_COUNT };
 void netRestart(uint8_t cause);
 void netRestartRecord(uint8_t cause);   // the record only, right before a restart made elsewhere (usbnet)
 uint8_t netLastRestartCause();          // the record this boot started from (RST_NONE: none)
@@ -85,6 +85,7 @@ uint8_t netLastRestartCause();          // the record this boot started from (RS
 // HaLow station driver calls for the BASE selector (basesel.cpp), loop task: made directly on
 // Heltec, queued to the halow task on Morse. true = accepted (applied or queued).
 bool netHalowRunning();                          // the station runs (Morse: the backend is RUNNING)
+bool netHalowApServing();                        // a HaLow AP / mesh gateway is up (firmware verify)
 bool netHalowRetarget(const uint8_t b[6]);       // pin the station to b (false: nothing changed)
 bool netHalowSelScan();                          // claim and start (or queue) a directed selector scan
 bool netHalowReassociate(const char *why, bool fromSelector);   // counted in halow.wd.reassocs

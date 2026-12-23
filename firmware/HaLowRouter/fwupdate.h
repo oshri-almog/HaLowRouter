@@ -20,7 +20,17 @@ bool fwupBusy();   // a download or flash is running (the web upload refuses mea
 // Start a check. false + err (code 409) while busy.
 bool fwupStartCheck(String &err, int &code);
 // Install release `ver` (must be the newest stable one found by the last check and newer than
-// this firmware, unless force: serial console only, any published release). false + err.
-bool fwupStartInstall(const char *ver, bool force, String &err, int &code);
+// this firmware, unless force: any published release, the same or an older one too; the console,
+// and on the web a signed or LAN caller). confirmS (60-900, 0 = none): the new image also waits
+// that long for POST /api/fwup/confirm before it is kept. false + err.
+bool fwupStartInstall(const char *ver, bool force, uint16_t confirmS, String &err, int &code);
 String fwupStatusJson();
+// Pending verify (docs/MGMT.md §9): a new image is kept only after it has been healthy for 60 s
+// (its uplink up, its AP serving if it is an AP, the loop and web server running) and, when the
+// install asked for one, after POST /api/fwup/confirm; otherwise it rolls back to the previous
+// image when max(confirm_s, 600) s have passed since its boot. Any restart before that rolls back too.
+bool fwupPendingVerify();
+bool fwupConfirm(String &msg, int &code);
+// A web upload made with confirm_s (0 = none): the next image to boot waits for the confirm too
+void fwupNoteUploadConfirm(uint16_t confirmS);
 String fwupConsole(const String &args);   // serial `update [check|install <ver>]`

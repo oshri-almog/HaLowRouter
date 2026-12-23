@@ -20,6 +20,8 @@ void gpsBegin();
 void gpsLoop();
 // client sharing: 0 off, 1 no receiver (searching / not found), 2 receiver without a fix, 3 fix; sats = satellites used
 int gpsSummary(int *sats);
+// client sharing: the last position (also once the fix is gone) and its age in s; false without one or with GPS off
+bool gpsPosition(double *lat, double *lon, uint32_t *ageS);
 void gpsStatusJson(void *cjsonParent);                   // adds "gps" to the status object (a cJSON *)
 String gpsJson();                                        // the same object on its own (GET /api/gps)
 String gpsRawJson();                                     // {"lines":[...]}: the last NMEA sentences (GET /api/gps/raw)

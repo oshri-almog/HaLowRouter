@@ -46,6 +46,8 @@
 #include "display.h"
 #include "netstats.h"
 #include "halow_sta.h"   // halowtest stall
+#include "mgmt.h"
+#include "cfgsafe.h"
 
 static const int RESET_BUTTON_PIN = 0;   // BOOT button
 static const uint32_t RESET_HOLD_MS = 6000;
@@ -90,7 +92,8 @@ static void timeAndMdnsLoop() {
 
 // Serial console (115200): recovery and provisioning without the web UI. It is the
 // USB-Serial/JTAG port, or the new USB serial port while USB networking is on.
-//   help | status | clients | config | config set {json} | config check {json} | log | log clear | uplink ... |
+//   help | status | clients | config | config export | config set {json} | config check {json} | log | log clear | uplink ... |
+//   mgmt [pair <hex> | unpair | arm | selftest] |
 //   halow base ... | mesh ... | ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | display [next|page <n>|test|wake|sleep] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory
 static void serialConsole() {
   static String line;
@@ -107,7 +110,8 @@ static void serialConsole() {
     line = "";
     if (cmd.isEmpty()) continue;
     if (cmd == "help") {
-      con.println("commands: status | clients | config | config set {json} | config check {json} | log | log clear | "
+      con.println("commands: status | clients | config | config export | config set {json} | config check {json} | log | log clear | "
+                  "mgmt [pair <server pub hex> | unpair | arm | selftest] | "
                   "uplink | halow base [switch|fault|clear|scan] | mesh [use|set|fault|leases|inject|poke|renew] ... | "
                   "ping <host> [n] | update [check|install <ver> [force]] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | display [next|page <n>|test|wake|sleep] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory");
       if (usbnetActive())
@@ -117,12 +121,21 @@ static void serialConsole() {
       con.println(netStatusJson());
     } else if (cmd == "clients") {
       con.println(clientsJson());
-    } else if (cmd == "config") {
+    } else if (cmd == "config") {   // secrets masked, as GET /api/config
       con.println(configToJson(false));
+    } else if (cmd == "config export") {   // with the secrets, as a LAN export (the console is local)
+      con.println(configToJson(true));
+    } else if (cmd == "mgmt" || cmd.startsWith("mgmt ")) {   // signed management: state, pairing (docs/MGMT.md)
+      con.println(mgmtConsole(cmd.substring(4)));
     } else if (cmd.startsWith("config set ")) {
       String err;
       bool live = false;
-      if (configSaveJson(cmd.c_str() + 11, err, &live)) {
+      if (fwupPendingVerify()) {
+        con.println("ERR the new firmware is on trial (pending verify): config changes wait until it is kept");
+      } else if (cfgsafePending()) {
+        con.printf("ERR a config change waits for its confirm (rev %s): POST /api/config/confirm or /api/config/revert first\n",
+                   cfgsafePendingRev());
+      } else if (configSaveJson(cmd.c_str() + 11, err, &live)) {
         if (live) {   // only halow.ap_isolate changed: applied without a restart
           con.println("OK saved, applied");
           continue;
@@ -236,6 +249,8 @@ void setup() {
   delay(200);
   logInit();
   logf("%s %s booting (reset: %d) %s", FW_NAME, FW_VERSION, (int)esp_reset_reason(), hlr_image_tag);
+  // before anything starts the radios or the ADC: the RNG seed needs its entropy source alone
+  mgmtEarlyInit();
   if (phyFixed) logf("usb: PHY was still on USB-OTG after the reset, handed back to USB-Serial/JTAG");
   pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
 
@@ -254,6 +269,7 @@ void setup() {
 
   cJSON_Hooks jsonHooks = {jsonAlloc, free};   // before configLoad(), the first cJSON user
   cJSON_InitHooks(&jsonHooks);
+  cfgsafeBoot();   // the rev salt; a change waiting for its confirm counts this boot (reverted on the 4th)
   configLoad();
   dhcpKeepBegin();
   netBegin();
@@ -275,6 +291,7 @@ void loop() {
   clientsLoop();
   dhcpKeepLoop();
   webLoop();
+  cfgsafeLoop();
   loraLoop();
   gpsLoop();
   batteryLoop();

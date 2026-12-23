@@ -3,7 +3,10 @@
 #include "board.h"
 
 #include <Preferences.h>
+#include <nvs.h>
 #include "dhcpkeep.h"
+#include "mgmt.h"
+#include "cfgsafe.h"
 #include <esp_mac.h>
 #include "cJSON.h"
 #include "lora.h"
@@ -16,6 +19,8 @@
 
 RouterConfig cfg;
 String configWarning;
+static char s_rev[17] = "";      // rev of the saved config (NVS blob)
+static char s_runRev[17] = "";   // rev of the config the unit runs (the boot blob, or the last live save)
 
 static const char *NVS_NS = "router";
 static const char *NVS_KEY = "cfg";
@@ -410,6 +415,7 @@ void configDefaults(RouterConfig &c) {
   c.sys.shareClients = true;
   c.sys.autoUpdate = false;
   c.sys.updateHour = 4;
+  c.sys.mgmtParentPair = true;   // the parent may pair a unit it reaches over HaLow (30 min after boot, docs/MGMT.md)
 
   // WAN: the legacy mirror of the primary uplink, and the template of every uplink below
   wanTemplate(c.wan);
@@ -636,6 +642,7 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddBoolToObject(sys, "share_clients", c.sys.shareClients);
   cJSON_AddBoolToObject(sys, "auto_update", c.sys.autoUpdate);
   cJSON_AddNumberToObject(sys, "update_hour", c.sys.updateHour);
+  cJSON_AddBoolToObject(sys, "mgmt_parent_pair", c.sys.mgmtParentPair);
 
   // The legacy keys keep addressing the primary uplink, for older tools and firmware.
   cJSON *wan = cJSON_AddObjectToObject(root, "wan");
@@ -675,20 +682,26 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON *wifi = cJSON_AddObjectToObject(root, "wifi");
   cJSON_AddStringToObject(wifi, "mode", wifiModeName(c.wifi.mode));
   cJSON_AddStringToObject(wifi, "ap_ssid", c.wifi.apSsid);
-  cJSON_AddStringToObject(wifi, "ap_pass", c.wifi.apPass);
+  // secrets: "" plus <key>_set unless includeSecrets; the open-network flags are always there
+  cJSON_AddStringToObject(wifi, "ap_pass", includeSecrets ? c.wifi.apPass : "");
+  if (!includeSecrets) cJSON_AddBoolToObject(wifi, "ap_pass_set", c.wifi.apPass[0] != 0);
+  cJSON_AddBoolToObject(wifi, "ap_open", !c.wifi.apPass[0]);
   cJSON_AddNumberToObject(wifi, "ap_channel", c.wifi.apChannel);
   cJSON_AddBoolToObject(wifi, "ap_hidden", c.wifi.apHidden);
   cJSON_AddNumberToObject(wifi, "ap_max_clients", c.wifi.apMaxClients);
   cJSON_AddItemToObject(wifi, "lan", lanToJson(c.wifi.lan));
   cJSON_AddStringToObject(wifi, "sta_ssid", c.wifi.staSsid);
-  cJSON_AddStringToObject(wifi, "sta_pass", c.wifi.staPass);
+  cJSON_AddStringToObject(wifi, "sta_pass", includeSecrets ? c.wifi.staPass : "");
+  if (!includeSecrets) cJSON_AddBoolToObject(wifi, "sta_pass_set", c.wifi.staPass[0] != 0);
   cJSON_AddNumberToObject(wifi, "tx_power_qdbm", c.wifi.txPowerQdBm);
 
   cJSON *hl = cJSON_AddObjectToObject(root, "halow");
   cJSON_AddStringToObject(hl, "mode", halowModeName(c.halow.mode));
   cJSON_AddStringToObject(hl, "region", c.halow.region);
   cJSON_AddStringToObject(hl, "ssid", c.halow.ssid);
-  cJSON_AddStringToObject(hl, "pass", c.halow.pass);
+  cJSON_AddStringToObject(hl, "pass", includeSecrets ? c.halow.pass : "");
+  if (!includeSecrets) cJSON_AddBoolToObject(hl, "pass_set", c.halow.pass[0] != 0);
+  cJSON_AddBoolToObject(hl, "open", !c.halow.pass[0]);
   cJSON_AddNumberToObject(hl, "channel", c.halow.channel);
   cJSON_AddNumberToObject(hl, "bw", c.halow.bwMhz);
   cJSON_AddNumberToObject(hl, "max_stas", c.halow.maxStas);
@@ -749,7 +762,8 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON *ll = cJSON_AddObjectToObject(lo, "link");
   cJSON_AddStringToObject(ll, "modem", c.lora.linkModem == LINK_MODEM_FLRC ? "flrc" : c.lora.linkModem == LINK_MODEM_LORA ? "lora" : "auto");
   cJSON_AddNumberToObject(ll, "flrc_kbps", c.lora.flrcKbps);
-  cJSON_AddStringToObject(ll, "key", c.lora.linkKey);
+  cJSON_AddStringToObject(ll, "key", includeSecrets ? c.lora.linkKey : "");
+  if (!includeSecrets) cJSON_AddBoolToObject(ll, "key_set", c.lora.linkKey[0] != 0);
   cJSON_AddNumberToObject(ll, "beacon_s", c.lora.beaconS);
   cJSON_AddBoolToObject(ll, "remote_cmds", c.lora.linkCmds);
   cJSON *lm = cJSON_AddObjectToObject(lo, "meshcore");
@@ -1321,6 +1335,62 @@ static bool hasEnabledUdpForward(const RouterConfig &c, uint16_t port) {
   return false;
 }
 
+// ---- secrets (signed management, docs/MGMT.md §7) ----
+// A secret is a string or absent: anything else (an encrypted {"enc":...} value that reached the
+// parser, i.e. one sent without a signature) is an error rather than silently ignored.
+static bool secretIn(cJSON *o, const char *k, const char *path, const char *&val, String &err) {
+  cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
+  val = nullptr;
+  if (!v) return true;
+  if (!cJSON_IsString(v)) { err = String(path) + " must be a string (an encrypted value needs a signed request)"; return false; }
+  val = v->valuestring;
+  return true;
+}
+static int triBool(cJSON *o, const char *k) {   // -1 absent / not a bool, 0 false, 1 true
+  cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
+  return cJSON_IsBool(v) ? (cJSON_IsTrue(v) ? 1 : 0) : -1;
+}
+// A network password with an explicit open flag (halow.pass + halow.open, wifi.ap_pass +
+// wifi.ap_open). Posted: a non-empty password sets it, "" keeps it, the flag true opens the network
+// (and may not come with a password), false needs a password. Stored: "" is an open network, as
+// in every earlier version (the flag only confirms it).
+static bool netPassIn(cJSON *o, const char *k, const char *openKey, const char *path, const char *openPath, char *dst,
+                      size_t n, bool posted, String &err) {
+  const char *v;
+  if (!secretIn(o, k, path, v, err)) return false;
+  int open = triBool(o, openKey);
+  if (!posted) {
+    if (v) scpy(dst, n, v);
+    if (open == 1) dst[0] = 0;
+    return true;
+  }
+  if (v && *v) {
+    if (open == 1) { err = String(openPath) + " is true but " + path + " is set: send one of them"; return false; }
+    scpy(dst, n, v);
+  } else if (open == 1) {
+    dst[0] = 0;
+  } else if (open == 0 && !dst[0]) {
+    err = String(path) + " is required: the network is open now (send a password, or " + openPath + " true)";
+    return false;
+  }
+  return true;
+}
+// A secret without an open flag (wifi.sta_pass, lora.link.key): posted, "" keeps it and
+// <key>_set false clears it; stored, the value as it is.
+static bool plainSecretIn(cJSON *o, const char *k, const char *setKey, const char *path, char *dst, size_t n, bool posted,
+                          String &err) {
+  const char *v;
+  if (!secretIn(o, k, path, v, err)) return false;
+  if (!posted) {
+    if (v) scpy(dst, n, v);
+  } else if (v && *v) {
+    scpy(dst, n, v);
+  } else if (triBool(o, setKey) == 0) {
+    dst[0] = 0;
+  }
+  return true;
+}
+
 // Every section of `root` on top of `c` (a copy of `base`): type and range checks only,
 // the cross-field rules are in validate(). posted: see configParse.
 static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, String &err, bool posted) {
@@ -1331,12 +1401,12 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
   bool msGiven = false, failSGiven = false;   // halow.mesh_select / halow.fail_s in this document
 
   if ((o = cJSON_GetObjectItem(root, "sys"))) {
-    char oldPass[64];
-    scpy(oldPass, sizeof(oldPass), c->sys.adminPass);
     getStr(o, "hostname", c->sys.hostname, sizeof(c->sys.hostname));
     getStr(o, "admin_user", c->sys.adminUser, sizeof(c->sys.adminUser));
-    getStr(o, "admin_pass", c->sys.adminPass, sizeof(c->sys.adminPass));
-    if (!c->sys.adminPass[0]) scpy(c->sys.adminPass, sizeof(c->sys.adminPass), oldPass);  // empty = unchanged
+    const char *ap = nullptr;
+    ok = secretIn(o, "admin_pass", "sys.admin_pass", ap, err);
+    if (ap && *ap) scpy(c->sys.adminPass, sizeof(c->sys.adminPass), ap);   // empty = unchanged (stored or posted)
+    getBool(o, "mgmt_parent_pair", c->sys.mgmtParentPair);
     getStr(o, "ntp", c->sys.ntpServer, sizeof(c->sys.ntpServer));
     getStr(o, "tz", c->sys.tz, sizeof(c->sys.tz));
     getBool(o, "remote_admin", c->sys.remoteAdmin);
@@ -1344,7 +1414,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     getBool(o, "mdns", c->sys.mdns);
     getBool(o, "share_clients", c->sys.shareClients);
     getBool(o, "auto_update", c->sys.autoUpdate);
-    ok = getIp(o, "dns1", c->sys.dns1, err) && getIp(o, "dns2", c->sys.dns2, err) &&
+    ok = ok && getIp(o, "dns1", c->sys.dns1, err) && getIp(o, "dns2", c->sys.dns2, err) &&
          getNum(o, "wan_watchdog_min", c->sys.wanWatchdogMin, 0, 1440, err) &&
          getNum(o, "update_hour", c->sys.updateHour, 0, 23, err);
   }
@@ -1379,10 +1449,10 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
   if (ok && (o = cJSON_GetObjectItem(root, "wifi"))) {
     if ((s = jstr(o, "mode")) && !wifiModeFrom(s, c->wifi.mode)) { err = String("wifi.mode: unknown value '") + s + "'"; ok = false; }
     getStr(o, "ap_ssid", c->wifi.apSsid, sizeof(c->wifi.apSsid));
-    getStr(o, "ap_pass", c->wifi.apPass, sizeof(c->wifi.apPass));
+    ok = ok && netPassIn(o, "ap_pass", "ap_open", "wifi.ap_pass", "wifi.ap_open", c->wifi.apPass, sizeof(c->wifi.apPass), posted, err);
     getBool(o, "ap_hidden", c->wifi.apHidden);
     getStr(o, "sta_ssid", c->wifi.staSsid, sizeof(c->wifi.staSsid));
-    getStr(o, "sta_pass", c->wifi.staPass, sizeof(c->wifi.staPass));
+    ok = ok && plainSecretIn(o, "sta_pass", "sta_pass_set", "wifi.sta_pass", c->wifi.staPass, sizeof(c->wifi.staPass), posted, err);
     ok = ok && getNum(o, "ap_channel", c->wifi.apChannel, 1, WIFI_MAX_CHANNEL, err) &&
          getNum(o, "ap_max_clients", c->wifi.apMaxClients, 1, 10, err) &&
          getNum(o, "tx_power_qdbm", c->wifi.txPowerQdBm, 0, 84, err) &&
@@ -1393,7 +1463,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     getStr(o, "region", c->halow.region, sizeof(c->halow.region));
     for (char *r = c->halow.region; *r; r++) *r = toupper(*r);
     getStr(o, "ssid", c->halow.ssid, sizeof(c->halow.ssid));
-    getStr(o, "pass", c->halow.pass, sizeof(c->halow.pass));
+    ok = ok && netPassIn(o, "pass", "open", "halow.pass", "halow.open", c->halow.pass, sizeof(c->halow.pass), posted, err);
     getBool(o, "ap_isolate", c->halow.apIsolate);
     ok = ok && getNum(o, "channel", c->halow.channel, 0, 255, err) && getNum(o, "bw", c->halow.bwMhz, 0, 8, err) &&
          getNum(o, "max_stas", c->halow.maxStas, 1, 8, err) && getNum(o, "tx_power_dbm", c->halow.txPowerDbm, 0, 36, err) &&
@@ -1470,7 +1540,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     if (ok && l && !cJSON_IsObject(l)) { err = "lora.link must be an object"; ok = false; }
     if (ok && l) {
       ok = getNum(l, "flrc_kbps", c->lora.flrcKbps, 260, 2600, err) && getNum(l, "beacon_s", c->lora.beaconS, 5, 600, err);
-      getStr(l, "key", c->lora.linkKey, sizeof(c->lora.linkKey));
+      ok = ok && plainSecretIn(l, "key", "key_set", "lora.link.key", c->lora.linkKey, sizeof(c->lora.linkKey), posted, err);
       if (ok && cJSON_GetObjectItem(l, "modem")) {
         const char *mv = jstr(l, "modem");
         if (mv && !strcmp(mv, "auto")) c->lora.linkModem = LINK_MODEM_AUTO;
@@ -2016,26 +2086,38 @@ static bool configRepair(const char *json, const RouterConfig &def, String &err)
 
 // ---- NVS ---------------------------------------------------------------------
 
-bool configLoad() {
-  configDefaults(cfg);
+// The saved blob as stored (configLoad's limits)
+bool configReadBlob(String &out) {
+  out = "";
   Preferences p;
-  if (!p.begin(NVS_NS, true)) {
-    logf("config: no saved config, using defaults");
-    return false;
-  }
+  if (!p.begin(NVS_NS, true)) return false;
   // Stored as a blob: NVS strings are limited to 4000 bytes.
   size_t len = p.getBytesLength(NVS_KEY);
-  String s;
   if (len > 0 && len < 16384) {
     char *buf = (char *)malloc(len + 1);
     if (buf) {
       p.getBytes(NVS_KEY, buf, len);
       buf[len] = 0;
-      s = buf;
+      out = buf;
       free(buf);
     }
   }
   p.end();
+  return out.length() > 0;
+}
+
+static void noteRev(const String &blob) { cfgsafeRev(blob.c_str(), blob.length(), s_rev); }
+
+const char *configSavedRev() { return s_rev; }
+bool configRestartPending() { return strcmp(s_rev, s_runRev) != 0; }
+void configNoteRunning() { memcpy(s_runRev, s_rev, sizeof(s_rev)); }
+
+bool configLoad() {
+  configDefaults(cfg);
+  String s;
+  configReadBlob(s);
+  noteRev(s);
+  configNoteRunning();
   if (s.isEmpty()) {
     logf("config: no saved config, using defaults");
     return false;
@@ -2059,35 +2141,96 @@ bool configLoad() {
     configDefaults(cfg);
     return false;
   }
-  logf("config: loaded (%u bytes)%s", (unsigned)s.length(), configWarning.length() ? " after repair" : "");
+  logf("config: loaded (%u bytes, rev %s)%s", (unsigned)s.length(), s_rev, configWarning.length() ? " after repair" : "");
   return true;
 }
 
-static bool saveConfig(const RouterConfig &c) {
-  String s = configToJson(c, true);
-  if (s.length() < 20) { logf("config: serialization failed, not saved"); return false; }
-  Preferences p;
-  if (!p.begin(NVS_NS, false)) return false;
-  bool ok = p.putBytes(NVS_KEY, s.c_str(), s.length()) == s.length();
-  p.end();
-  logf("config: saved (%s)", ok ? "ok" : "FAILED");
+bool configLoadSaved(RouterConfig &out, String &err) {
+  String s;
+  configDefaults(out);
+  if (!configReadBlob(s)) return true;   // nothing saved: the factory defaults
+  RouterConfig *def = new RouterConfig();
+  configDefaults(*def);
+  bool ok = configParse(s.c_str(), *def, out, err);
+  delete def;
+  if (!ok) err = "the saved config does not validate (" + err + ")";
   return ok;
 }
 
-bool configSave() { return saveConfig(cfg); }
+// Room for a new blob of len bytes: NVS writes the new blob before it frees the old one, a blob
+// takes one 32-byte entry per 32 bytes plus an index entry and a header entry per chunk (a chunk
+// fills at most one 4 KB page), and one page (126 entries) always stays free for its garbage
+// collection. The partition (0x5000) is shared with the DHCP leases, fwup and MeshCore.
+static bool nvsRoomFor(size_t len, String &err) {
+  nvs_stats_t st;
+  if (nvs_get_stats(nullptr, &st) != ESP_OK) return true;   // cannot tell: let the write decide
+  size_t need = (len + 31) / 32 + 2 * ((len + 3999) / 4000) + 2;
+  size_t avail = st.free_entries > 126 ? st.free_entries - 126 : 0;
+  if (need <= avail) return true;
+  err = "saving to flash refused: the config needs " + String((unsigned)need) + " NVS entries, " + String((unsigned)avail) +
+        " are free (NVS is shared with the DHCP lease table and MeshCore)";
+  return false;
+}
 
-// Validate `json` on top of the running config and write the result to flash.
+static bool writeBlob(const String &s, String &err) {
+  if (s.length() && !nvsRoomFor(s.length(), err)) return false;
+  Preferences p;
+  if (!p.begin(NVS_NS, false)) { err = "saving to flash failed (NVS)"; return false; }
+  bool ok = s.length() ? p.putBytes(NVS_KEY, s.c_str(), s.length()) == s.length() : (p.remove(NVS_KEY), true);
+  p.end();
+  if (!ok) err = "saving to flash failed";
+  if (ok) noteRev(s);
+  return ok;
+}
+
+bool configWriteBlob(const String &blob) {
+  String err;
+  bool ok = writeBlob(blob, err);
+  logf("config: %s written back (%s, rev %s)", blob.length() ? "saved config" : "factory defaults", ok ? "ok" : err.c_str(), s_rev);
+  return ok;
+}
+
+static bool saveConfig(const RouterConfig &c, String &err) {
+  String s = configToJson(c, true);
+  if (s.length() < 20) { err = "saving to flash failed (serialization)"; logf("config: serialization failed, not saved"); return false; }
+  bool ok = writeBlob(s, err);
+  logf("config: saved (%s)", ok ? "ok" : err.c_str());
+  return ok;
+}
+
+bool configSave() {
+  String err;
+  return saveConfig(cfg, err);
+}
+
+// The base a posted change goes on: the running config, or the saved one while a restart is
+// pending (an apply=0 save, or a save whose reboot is due), so that change is not lost.
+static RouterConfig *postBase(String &err) {
+  RouterConfig *b = new RouterConfig(cfg);
+  if (configRestartPending() && !configLoadSaved(*b, err)) {
+    logf("config: %s; changes go on the running config", err.c_str());
+    *b = cfg;
+    err = "";
+  }
+  return b;
+}
+
+// Validate `json` on top of the saved config and write the result to flash.
 // The running config is NOT modified: the new settings take effect at the next
 // boot (callers reboot right away), so tasks reading cfg never see a half-copied
 // struct and a "save without reboot" cannot leave the device in a mixed state.
-bool configSaveJson(const char *json, String &err, bool *live) {
+bool configSaveJson(const char *json, String &err, bool *live, String *prevBlob) {
   if (live) *live = false;
+  RouterConfig *b = postBase(err);
   RouterConfig *n = new RouterConfig();
-  bool ok = configParse(json, cfg, *n, err, true);
-  if (ok && !saveConfig(*n)) { err = "saving to flash failed"; ok = false; }
+  bool ok = configParse(json, *b, *n, err, true);
+  bool wasPending = configRestartPending();
+  delete b;
+  if (ok && prevBlob) configReadBlob(*prevBlob);
+  if (ok && !saveConfig(*n, err)) ok = false;
   bool liveChange = n->halow.apIsolate != cfg.halow.apIsolate || n->sys.autoUpdate != cfg.sys.autoUpdate ||
                     n->sys.updateHour != cfg.sys.updateHour;
-  if (ok && live && liveChange) {
+  if (ok && live && liveChange && !wasPending) {
     // Only live settings changed: halow.ap_isolate (the station relay reads it on every loop
     // pass), sys.auto_update and sys.update_hour (the update scheduler reads them on every
     // pass). The running config takes them now. Each is written in one store, so readers see
@@ -2109,18 +2252,34 @@ bool configSaveJson(const char *json, String &err, bool *live) {
         logf("config: sys.auto_update=%s, sys.update_hour=%u applied without a restart",
              cfg.sys.autoUpdate ? "true" : "false", (unsigned)cfg.sys.updateHour);
       }
+      configNoteRunning();
     }
     delete t;
   }
+  // a save that changed nothing the unit runs (the same settings again, or the first save after an
+  // update re-writing an older blob with the new keys) leaves no restart pending
+  if (ok && !(live && *live) && !wasPending && configToJson(*n, true) == configToJson(cfg, true)) configNoteRunning();
   delete n;
   return ok;
 }
 
-// A dry run of configSaveJson (the same parse on top of the running config, the same
-// validation), so a test can try a config that must not end up in flash.
-bool configCheckJson(const char *json, String &err) {
+// A dry run of configSaveJson (the same parse on top of the same base, the same validation), so a
+// test or the management server can try a config that must not end up in flash.
+bool configCheckJson(const char *json, String &err, String *warnings) {
+  RouterConfig *b = postBase(err);
   RouterConfig *n = new RouterConfig();
-  bool ok = configParse(json, cfg, *n, err, true);
+  bool ok = configParse(json, *b, *n, err, true);
+  if (ok && warnings) {
+    String w;
+    auto add = [&](const char *t) { w += String(w.length() ? "\n" : "") + t; };
+    if (!strcmp(n->sys.adminPass, "admin")) add("the admin password is the default one");
+    if (n->halow.mode != HALOW_OFF && configHalowDefaultCreds(*n)) add("the HaLow SSID or password is the factory one");
+    if (n->halow.mode != HALOW_OFF && !n->halow.pass[0]) add("the HaLow network is open (no password)");
+    if ((n->wifi.mode == WIFI_AP_M || n->wifi.mode == WIFI_APSTA_M) && !n->wifi.apPass[0]) add("the Wi-Fi AP is open (no password)");
+    if (n->sys.remoteAdmin) add("remote admin is on: the web UI answers on the uplinks too");
+    *warnings = w;
+  }
+  delete b;
   delete n;
   return ok;
 }
@@ -2132,4 +2291,5 @@ void configErase() {
     p.clear();
     p.end();
   }
+  mgmtFactoryErase();   // the management key, the rev salt and any pending change (spiffs records)
 }

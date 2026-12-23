@@ -27,6 +27,8 @@
 #include "cJSON.h"
 
 #include "netmgr.h"
+#include "mgmt.h"
+#include "cfgsafe.h"
 #include "logbuf.h"
 #include "portfwd.h"
 #include "clients.h"
@@ -1044,6 +1046,12 @@ static void halowEvent(HlrHalowEvent ev) {
 static void halowBegin() {
   HalowCfg &h = cfg.halow;
   if (h.mode == HALOW_OFF) return;
+#ifdef HLR_TEST_HALOW_OFF
+  // a deliberately broken test image (build.ps1 -ExtraDefines "-DHLR_TEST_HALOW_OFF=1"): its firmware
+  // verify must fail (no HaLow uplink / AP) and roll it back (tests/hil.py mgmt, tier ota)
+  logf("halow: TEST IMAGE (HLR_TEST_HALOW_OFF): HaLow left off");
+  return;
+#endif
 
 #ifdef HT_RC3268
   pinMode(HALOW_LDO_CTRL, OUTPUT);
@@ -1118,6 +1126,12 @@ static void halowReconcile(void *, esp_event_base_t, int32_t, void *) {
 static void halowBegin() {
   HalowCfg &h = cfg.halow;
   if (h.mode == HALOW_OFF) return;
+#ifdef HLR_TEST_HALOW_OFF
+  // a deliberately broken test image (build.ps1 -ExtraDefines "-DHLR_TEST_HALOW_OFF=1"): its firmware
+  // verify must fail (no HaLow uplink / AP) and roll it back (tests/hil.py mgmt, tier ota)
+  logf("halow: TEST IMAGE (HLR_TEST_HALOW_OFF): HaLow left off");
+  return;
+#endif
 
 #ifdef HT_RC3268
   pinMode(HALOW_LDO_CTRL, OUTPUT);
@@ -1261,7 +1275,7 @@ RTC_NOINIT_ATTR static uint32_t s_rstMagic;
 RTC_NOINIT_ATTR static uint32_t s_rstCause;
 RTC_NOINIT_ATTR static uint32_t s_rstUptime;
 static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota", "dfu",
-                                                          "mesh_repeer", "halow_down"};
+                                                          "mesh_repeer", "halow_down", "config_revert", "fw_rollback"};
 static uint8_t s_lastRstCause = RST_NONE;   // the record this boot started from (RST_NONE = none)
 static uint32_t s_lastRstUptime = 0;
 
@@ -1407,6 +1421,10 @@ bool netHalowRunning() {
 #else
   return s_halowStarted && cfg.halow.mode == HALOW_STA && halowStaRunning();
 #endif
+}
+
+bool netHalowApServing() {
+  return s_halowStarted && (cfg.halow.mode == HALOW_AP || cfg.halow.mode == HALOW_MESH_GW) && HLR_HALOW.status() == WL_CONNECTED;
 }
 
 bool netHalowRetarget(const uint8_t b[6]) {
@@ -2267,6 +2285,7 @@ void *netStatusTree() {
     cJSON_AddStringToObject(sys, "mac", macStr(m).c_str());
   }
   cJSON_AddBoolToObject(sys, "default_pass", !strcmp(cfg.sys.adminPass, "admin"));   // apps ask for a new one
+  cJSON_AddBoolToObject(sys, "halow_default_creds", configHalowDefaultCreds(cfg));   // the HaLow password is masked in the config
   cJSON_AddNumberToObject(sys, "temp_c", temperatureRead());
   time_t t = time(nullptr);
   cJSON_AddNumberToObject(sys, "time", t > 1700000000 ? (double)t : 0);
@@ -2297,7 +2316,11 @@ void *netStatusTree() {
     cJSON *um = cJSON_AddArrayToObject(caps, "usb_modes");             // "wan" (USB uplink): Heltec backend only
     for (int m = USB_OFF; m <= USB_WAN; m++)
       if (configUsbModeAllowed((UsbMode)m)) cJSON_AddItemToArray(um, cJSON_CreateString(usbModeName((UsbMode)m)));
+    mgmtCapsJson(caps);                                                // signed management (docs/MGMT.md §10)
   }
+  mgmtStateJson(sys);         // sys.mgmt: paired, kid, auth_fail, last_ok_s
+  cfgsafeStatusJson(sys);     // sys.config_pending (commit-confirm), sys.restart_pending
+  cJSON_AddStringToObject(sys, "rev", configSavedRev());
 
   addUplinkStatus(root);
 
