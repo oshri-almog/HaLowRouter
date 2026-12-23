@@ -138,7 +138,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # passwords: the value of a SECRET_KEYS key in any dict, and every value given to secret(), never
 # reach the console or results.jsonl (record() runs everything through redact()); they live in this
 # process only
-SECRET_KEYS = ("sta_pass", "ap_pass", "pass", "admin_pass")
+SECRET_KEYS = ("sta_pass", "ap_pass", "pass", "admin_pass", "token")   # token: a tunnel lease's (1.10)
 _SECRETS = set()
 
 
@@ -7066,7 +7066,7 @@ class MgmtUnit:
     def __init__(self):
         self.url = os.environ["HIL_MGMT_URL"].rstrip("/")
         self.lan = os.environ["HIL_MGMT_LAN"].rstrip("/")
-        self.com = os.environ["HIL_MGMT_COM"]
+        self.com = os.environ.get("HIL_MGMT_COM", "")
         self.M = _mref()
         self.key = None
         self.fm = None
@@ -7125,6 +7125,41 @@ class MgmtUnit:
 
     def spost(self, path, body=None, args=(), **kw):
         return self.sreq("POST", path, args, body=body if body is not None else None, **kw)
+
+    def supload(self, image, args=None, sign_args=None, nonce=None, key=None, base=None, ctype=None, csrf=True,
+                filename="firmware.bin", timeout=900, sock_req=None):
+        """A signed upload (MGMT.md §12): POST /api/ota with the image as the file part of multipart/form-data,
+        signed over the query (size, sha256[, confirm_s], sorted) with fields 5-7 fixed. sign_args: sign other
+        arguments than those sent. sock_req: send it with this function (method, path, query, headers, body) ->
+        (status, headers, body) instead of requests (a tunnel). Returns (status, json-or-text, reply sig valid)."""
+        import uuid
+        from urllib.parse import quote, urlencode
+        key = key or self.key
+        args = list(args if args is not None else self.M.upload_args(image))
+        n = nonce or self.nxt or self.nonce()
+        self.nxt = None
+        auth = self.M.sign_upload(key, "/api/ota", list(sign_args if sign_args is not None else args), n, self.fm)
+        b = uuid.uuid4().hex
+        body = (f"--{b}\r\nContent-Disposition: form-data; name=\"firmware\"; filename=\"{filename}\"\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n").encode() + image + f"\r\n--{b}--\r\n".encode()
+        h = {"X-HLR-Auth": auth, "Content-Type": ctype or f"multipart/form-data; boundary={b}"}
+        if csrf:
+            h.update(XRW)
+        q = urlencode(args, quote_via=quote)
+        if sock_req:
+            st, rh, rb = sock_req("POST", "/api/ota", q, h, body)
+        else:
+            r = _mg_http("POST", (base or self.url) + "/api/ota?" + q, data=body, headers=h, timeout=timeout)
+            st, rh, rb = r.status_code, {k.lower(): v for k, v in r.headers.items()}, r.content
+        nx, rs = rh.get("x-hlr-next"), rh.get("x-hlr-rsig")
+        ok = bool(nx and rs) and rs == self.M.reply_sig(key, n, st, nx, rb)
+        if nx and self.M.NONCE_RE.match(nx):
+            self.nxt = nx
+        try:
+            j = json.loads(rb)
+        except ValueError:
+            j = rb[:200].decode("utf-8", "replace")
+        return st, j, ok
 
     def sstatus(self):
         r, ok = self.sget("/api/status")
@@ -7205,9 +7240,10 @@ def mg_basic(U):
     M = U.M
     st = U.lstatus()
     caps = (st["sys"].get("caps") or {}).get("mgmt") or {}
-    check("mgmt: sys.caps.mgmt is api 1 with every capability (tunnel false)", lambda: (
-        caps == {"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
-                 "fw_verify": True, "tunnel": False}, caps))
+    p2 = "ota" in caps   # 1.10: tunnels and signed uploads (Phase 2)
+    check("mgmt: sys.caps.mgmt is api 1 with every capability (1.9: tunnel false; 1.10: tunnel and ota true)", lambda: (
+        caps == dict({"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
+                      "fw_verify": True, "tunnel": p2}, **({"ota": True} if p2 else {})), caps))
     check("mgmt: console selftest reproduces the shared vectors", lambda: (
         U.console.serial_reply("mgmt selftest", wait=6).startswith("OK"), U.console.serial_reply("mgmt selftest", wait=6)))
     U.unpair_lan()
@@ -7775,9 +7811,336 @@ def mg_ota(U):
         st["sys"]["last_restart"]["cause"] == "fw_rollback" and not f["pending_verify"] and st["sys"]["fw"] == fw0, st["sys"]["last_restart"]))
 
 
+# ---- 1.10: tunnels and signed uploads (docs/MGMT.md §12) -------------------------------------------------------
+# HIL_MGMT_URL is the via unit (paired with the test key). Tunnel settings:
+#   HIL_MGMT_TUN_DEST      a unit in the via unit's clients tree (or its HaLow uplink's gateway), e.g. 192.168.160.100
+#   HIL_MGMT_TUN_DEST_KEY  that unit's management key (hex), for signed requests and an upload through the tunnel;
+#                          without it the destination is only read openly (GET /api/mgmt) and asked signed with the
+#                          test key (it answers 401, which still proves the bytes went through)
+#   HIL_MGMT_TUN_HOST      the via unit's address for the lease port (default: HIL_MGMT_URL's host)
+#   HIL_MGMT_TUN_PORTS     lease port -> local port when the client reaches the via unit through forwards, e.g.
+#                          "8080=18080,8081=18081" (default: the same port)
+#   HIL_MGMT_TUN_DENY      an address the via unit must refuse (default 8.8.8.8)
+#   HIL_MGMT_TUN_SLOW=1    also the 35 s idle timeout and a lease that runs out (ttl 60 s)
+
+def _tun_cfg(U):
+    from urllib.parse import urlparse
+    host = os.environ.get("HIL_MGMT_TUN_HOST") or urlparse(U.url).hostname
+    ports = {}
+    for kv in os.environ.get("HIL_MGMT_TUN_PORTS", "").split(","):
+        if "=" in kv:
+            a, b = kv.split("=", 1)
+            ports[int(a)] = int(b)
+    return host, ports
+
+
+def _tun_lease(U, ttl=None, body=None):
+    b = body if body is not None else (json.dumps({"ttl_s": ttl}) if ttl is not None else None)
+    r, sig = U.spost("/api/mgmt/tunnel", b)
+    j = {}
+    try:
+        j = r.json()
+    except ValueError:
+        pass
+    if isinstance(j.get("token"), str):
+        secret(j["token"])
+    return r, sig, j
+
+
+def _tun_open(U, lease, dest, port=80, timeout=6.0):
+    host, ports = _tun_cfg(U)
+    return U.M.tunnel_connect(host, ports.get(lease["port"], lease["port"]), lease["token"], dest, port, timeout=timeout)
+
+
+def _tun_refusal(U, lease, dest, port=80, token=None, line=None, timeout=8.0):
+    """The via unit's answer to a tunnel request that should be refused: (code, text) or ("ok", "") / ("via", why)."""
+    import socket
+    host, ports = _tun_cfg(U)
+    lp = ports.get(lease["port"], lease["port"])
+    if line is not None:   # a raw request line
+        s = socket.create_connection((host, lp), timeout=timeout)
+        try:
+            s.settimeout(timeout)
+            if line:
+                s.sendall(line)
+            buf = b""
+            while not buf.endswith(b"\n"):
+                c = s.recv(1)
+                if not c:
+                    break
+                buf += c
+            ln = buf.decode("ascii", "replace").strip()
+            m = re.fullmatch(r"HLRT1 ERR (\S+) ?(.*)", ln)
+            return (m.group(1), m.group(2)) if m else (("ok", "") if ln == "HLRT1 OK" else ("via", ln or "closed"))
+        finally:
+            s.close()
+    try:
+        s = U.M.tunnel_connect(host, lp, token or lease["token"], dest, port, timeout=timeout)
+        s.close()
+        return "ok", ""
+    except U.M.TunnelRefused as e:
+        return e.code, e.text
+    except OSError as e:
+        return "via", str(e)
+
+
+def _tun_http(U, lease, dest, method, path, query="", headers=None, body=b"", timeout=60):
+    s = _tun_open(U, lease, dest)
+    try:
+        return U.M.http_over(s, method, path, query, headers=headers, body=body, host=dest, timeout=timeout)
+    finally:
+        s.close()
+
+
+class _DestUnit:
+    """The destination unit, reached only through the tunnel, as a MgmtUnit-like signer."""
+
+    def __init__(self, U, lease, dest, key):
+        self.U, self.lease, self.dest, self.key, self.M = U, lease, dest, key, U.M
+        self.fm, self.nxt = None, None
+
+    def req(self, method, path, args=(), body=None, ctype=None):
+        from urllib.parse import quote, urlencode
+        st, h, b = _tun_http(self.U, self.lease, self.dest, "GET", "/api/mgmt") if self.fm is None else (None, None, None)
+        if st is not None:
+            self.fm = json.loads(b)["fm"]
+        if not self.nxt:   # the open GET /api/mgmt for the first nonce (the relays' agents use a 401 instead)
+            st, h, b = _tun_http(self.U, self.lease, self.dest, "GET", "/api/mgmt")
+            self.nxt = json.loads(b)["nonce"]
+        n, self.nxt = self.nxt, None
+        bb = body.encode() if isinstance(body, str) else (body or b"")
+        ct = ctype if ctype is not None else ("application/json" if method == "POST" else "")
+        hdr = {"X-HLR-Auth": self.M.sign_request(self.key, method, path, list(args), ct, bb, n, self.fm), "X-Requested-With": "hil"}
+        if ct:
+            hdr["Content-Type"] = ct
+        st, h, rb = _tun_http(self.U, self.lease, self.dest, method, path, urlencode(list(args), quote_via=quote), hdr, bb)
+        nx, rs = h.get("x-hlr-next"), h.get("x-hlr-rsig")
+        ok = bool(nx and rs) and rs == self.M.reply_sig(self.key, n, st, nx, rb)
+        if nx:
+            self.nxt = nx
+        return st, rb, ok
+
+
+def mg_tunnel(U):
+    M = U.M
+    dest = os.environ.get("HIL_MGMT_TUN_DEST")
+    deny = os.environ.get("HIL_MGMT_TUN_DENY", "8.8.8.8")
+    st = U.sstatus()
+    caps = st["sys"]["caps"]["mgmt"]
+    check("tunnel: caps.mgmt.tunnel and caps.mgmt.ota are true (1.10)", lambda: (caps.get("tunnel") is True and caps.get("ota") is True, caps))
+    info = U.info().json()
+    check("tunnel: sys.boot in the signed status is GET /api/mgmt's boot id", lambda: (st["sys"].get("boot") == info["boot"], (st["sys"].get("boot"), info["boot"])))
+    t0 = st["sys"]["mgmt"].get("tunnel") or {}
+    check("tunnel: sys.mgmt.tunnel has leases, conns, refused, bytes_in, bytes_out", lambda: (
+        {"leases", "conns", "refused", "bytes_in", "bytes_out"} <= set(t0), t0))
+    heap0 = st["mem"]["int_free"] if "mem" in st else st["sys"].get("heap_free")
+    # who may open one
+    r = U.lpost("/api/mgmt/tunnel", json.dumps({"ttl_s": 120}))
+    check("tunnel: a lease needs a signed request (LAN Basic: 403)", lambda: (r.status_code == 403, (r.status_code, r.text[:100])))
+    for bad in ({"ttl_s": 30}, {"ttl_s": 601}, {"ttl_s": 120.5}, {"ttl_s": "300"}, [1]):
+        r, sig, j = _tun_lease(U, body=json.dumps(bad))
+        check(f"tunnel: lease with {json.dumps(bad)}: 400, signed", lambda: (r.status_code == 400 and sig, (r.status_code, j)))
+    r, sig, L = _tun_lease(U)
+    check("tunnel: bodyless signed lease: 300 s, port, 32-hex token, max_conns 4, signed", lambda: (
+        r.status_code == 200 and sig and L.get("ok") is True and L["ttl_s"] == 300 and L["expires_s"] == 300 and L["max_conns"] == 4 and
+        isinstance(L.get("port"), int) and 1 <= L["port"] <= 65535 and re.fullmatch(r"[0-9a-f]{32}", L.get("token", "")) is not None,
+        (r.status_code, sig, L)))
+    if r.status_code != 200:
+        return
+    s1 = U.sstatus()["sys"]["mgmt"]["tunnel"]
+    check("tunnel: status lists one lease (from the opener's address)", lambda: (
+        s1["leases"] == 1 and len(s1.get("list", [])) == 1 and 290 <= s1["list"][0]["expires_s"] <= 300 and s1.get("port") == L["port"], s1))
+    opener = s1["list"][0]["from"] if s1.get("list") else None
+    # refusals: token, malformed, dest
+    bad_tok = "0" * 32 if L["token"] != "0" * 32 else "1" * 32
+    check("tunnel: a wrong token: ERR token", lambda: (_tun_refusal(U, L, dest or deny, token=bad_tok)[0] == "token", None))
+    check("tunnel: a malformed line: ERR token", lambda: (_tun_refusal(U, L, None, line=b"HELLO there\r\n")[0] == "token", None))
+    check("tunnel: a line over 128 bytes: ERR token", lambda: (_tun_refusal(U, L, None, line=b"HLRT1 " + b"a" * 140)[0] == "token", None))
+    t = time.time()
+    rr = _tun_refusal(U, L, None, line=b"")
+    check("tunnel: no request line: ERR token after about 5 s", lambda: (rr[0] == "token" and 4.5 <= time.time() - t <= 7.5, (rr, round(time.time() - t, 1))))
+    tk = L["token"]
+    check("tunnel: a malformed destination: ERR dest", lambda: (
+        _tun_refusal(U, L, None, line=f"HLRT1 {tk} 192.168.1 80\r\n".encode())[0] == "dest", None))
+    check(f"tunnel: {deny}:80 (not a unit): ERR dest", lambda: (_tun_refusal(U, L, deny)[0] == "dest", None))
+    own = next((a for a in ((st.get("halow") or {}).get("ip"), (st.get("wan") or {}).get("ip")) if a and a != "0.0.0.0"), None)
+    if own:
+        check(f"tunnel: the via unit's own address ({own}): ERR dest", lambda: (_tun_refusal(U, L, own)[0] == "dest", None))
+    if not dest:
+        record("tunnel: through the tunnel", "SKIP", "HIL_MGMT_TUN_DEST not set")
+    else:
+        check(f"tunnel: {dest}:81 (port 80 only): ERR dest", lambda: (_tun_refusal(U, L, dest, 81)[0] == "dest", None))
+        stt, h, b = _tun_http(U, L, dest, "GET", "/api/mgmt")
+        dj = json.loads(b) if stt == 200 else {}
+        check("tunnel: GET /api/mgmt of the destination through the tunnel (HLRT1 OK, then HTTP)", lambda: (
+            stt == 200 and M.FM_RE.match(dj.get("fm", "")) and dj.get("api") == 1, (stt, dj)))
+        dkey = os.environ.get("HIL_MGMT_TUN_DEST_KEY")
+        if dkey:
+            D = _DestUnit(U, L, dest, bytes.fromhex(dkey))
+            sc, rb, ok = D.req("GET", "/api/status")
+            check("tunnel: a signed status of the destination through the tunnel (reply signature checks out)", lambda: (
+                sc == 200 and ok and json.loads(rb)["sys"]["mgmt"]["paired"], (sc, ok)))
+        else:
+            n = dj.get("nonce")
+            auth = M.sign_request(U.key, "GET", "/api/status", [], "", b"", n, dj["fm"])
+            sc, h, rb = _tun_http(U, L, dest, "GET", "/api/status", headers={"X-HLR-Auth": auth, "X-Requested-With": "hil"})
+            check("tunnel: a signed request with another unit's key reaches the destination (401 kid/unpaired, fresh X-HLR-Next)", lambda: (
+                sc == 401 and json.loads(rb).get("code") in ("kid", "unpaired") and M.NONCE_RE.match(h.get("x-hlr-next", "")), (sc, rb[:120])))
+        # a bigger answer (the clients list) and the counters
+        a = U.sstatus()["sys"]["mgmt"]["tunnel"]
+        stt, h, b = _tun_http(U, L, dest, "GET", "/api/mgmt")
+        z = U.sstatus()["sys"]["mgmt"]["tunnel"]
+        check("tunnel: counters: opened +1, bytes_in and bytes_out grow", lambda: (
+            z["opened"] == a["opened"] + 1 and z["bytes_in"] > a["bytes_in"] and z["bytes_out"] > a["bytes_out"], (a, z)))
+        # 4 per lease, the 5th busy
+        socks = []
+        try:
+            for i in range(4):
+                socks.append(_tun_open(U, L, dest))
+            check("tunnel: a 5th connection on one lease: ERR busy", lambda: (_tun_refusal(U, L, dest)[0] == "busy", None))
+            z = U.sstatus()["sys"]["mgmt"]["tunnel"]
+            check("tunnel: status counts the 4 open connections", lambda: (z["conns"] >= 4 and z["list"][0]["conns"] >= 4, z))
+            # a new lease from the same address replaces the old one and closes its connections
+            r, sig, L2 = _tun_lease(U, ttl=120)
+            check("tunnel: a second lease from the same address replaces the first (ttl_s 120)", lambda: (
+                r.status_code == 200 and sig and L2["ttl_s"] == 120 and L2["token"] != L["token"], (r.status_code, L2)))
+            time.sleep(1)
+            closed = 0
+            for s in socks:
+                try:
+                    s.settimeout(5)
+                    closed += s.recv(1) == b""
+                except OSError:
+                    closed += 1
+            z = U.sstatus()["sys"]["mgmt"]["tunnel"]
+            check("tunnel: ... and closes the old lease's connections", lambda: (closed == 4 and z["conns"] == 0 and z["leases"] == 1, (closed, z)))
+            check("tunnel: the old token is refused (ERR token)", lambda: (_tun_refusal(U, L2, dest, token=L["token"])[0] == "token", None))
+            L = L2
+        finally:
+            for s in socks:
+                s.close()
+        stt, h, b = _tun_http(U, L, dest, "GET", "/api/mgmt")
+        check("tunnel: the new lease works", lambda: (stt == 200, stt))
+        if os.environ.get("HIL_MGMT_TUN_SLOW") == "1":
+            s = _tun_open(U, L, dest)
+            t = time.time()
+            try:
+                s.settimeout(45)
+                d = s.recv(1)
+            except OSError:
+                d = b""
+            s.close()
+            check("tunnel: an idle tunnelled connection is closed after 30 s", lambda: (d == b"" and 29 <= time.time() - t <= 38, round(time.time() - t, 1)))
+    # leak check, then close
+    for i in range(10):
+        if dest:
+            _tun_http(U, L, dest, "GET", "/api/mgmt")
+        else:
+            _tun_refusal(U, L, deny)
+    time.sleep(3)
+    st2 = U.sstatus()
+    heap1 = st2["mem"]["int_free"] if "mem" in st2 else st2["sys"].get("heap_free")
+    check("tunnel: internal heap steady over 10 more tunnelled connections (within 8 KB)", lambda: (heap1 > heap0 - 8192, (heap0, heap1)))
+    r, sig = U.spost("/api/mgmt/tunnel/close")
+    check("tunnel: signed close ends the caller's lease ({closed: 1})", lambda: (r.status_code == 200 and sig and r.json().get("closed") == 1, r.text[:80]))
+    check("tunnel: after the close: ERR token", lambda: (_tun_refusal(U, L, dest or deny)[0] in ("token", "via"), None))
+    r, sig = U.spost("/api/mgmt/tunnel/close")
+    check("tunnel: closing again: {closed: 0}", lambda: (r.status_code == 200 and r.json().get("closed") == 0, r.text[:80]))
+    time.sleep(2)
+    z = U.sstatus()["sys"]["mgmt"]["tunnel"]
+    check("tunnel: no lease left, listener closed (port 0), refusals counted", lambda: (
+        z["leases"] == 0 and z["port"] == 0 and z["refused"] > t0.get("refused", 0), z))
+    # the local admin closes every lease
+    r, sig, L3 = _tun_lease(U, ttl=60)
+    r2 = U.lpost("/api/mgmt/tunnel/close")
+    check("tunnel: a LAN admin (Basic) closes every lease", lambda: (r2.status_code == 200 and r2.json().get("closed") == 1, r2.text[:80]))
+    if os.environ.get("HIL_MGMT_TUN_SLOW") == "1":
+        r, sig, L4 = _tun_lease(U, ttl=60)
+        time.sleep(63)
+        rr = _tun_refusal(U, L4, dest or deny)
+        z = U.sstatus()["sys"]["mgmt"]["tunnel"]
+        check("tunnel: a lease that ran out (ttl 60 s): ERR token, gone from the status", lambda: (
+            rr[0] in ("token", "via") and z["leases"] == 0, (rr, z)))
+    _ = opener
+
+
+def mg_sota(U):
+    """Signed uploads to /api/ota (MGMT.md §12): refusals with small bodies first, then the real image."""
+    M = U.M
+    junk = os.urandom(8192)
+    st0 = U.sstatus()
+    up0, boot0 = st0["sys"]["uptime"], st0["sys"].get("boot")
+    # before the signature: canonical refusals with a fresh nonce, unsigned
+    args = M.upload_args(junk)
+    stt, j, ok = U.supload(junk, args=[a for a in args if a[0] != "sha256"], sign_args=args)
+    check("sota: no sha256 argument: 400 canonical, not signed", lambda: (stt == 400 and isinstance(j, dict) and j.get("code") == "canonical" and not ok, (stt, j)))
+    stt, j, ok = U.supload(junk, args=[("sha256", "AB" * 32), ("size", str(len(junk)))], sign_args=args)
+    check("sota: an upper-case sha256: 400 canonical", lambda: (stt == 400 and j.get("code") == "canonical", (stt, j)))
+    stt, j, ok = U.supload(junk, args=[("sha256", M.sha256_hex(junk)), ("size", "0")], sign_args=args)
+    check("sota: size 0: 400 canonical", lambda: (stt == 400 and j.get("code") == "canonical", (stt, j)))
+    # tampering: signed with another hash than the one sent
+    stt, j, ok = U.supload(junk, args=M.upload_args(junk), sign_args=M.upload_args(junk + b"x"))
+    check("sota: arguments other than those signed: 401 signature", lambda: (stt == 401 and j.get("code") == "signature", (stt, j)))
+    n = U.nonce()
+    U.supload(junk, args=M.upload_args(junk[:100] + b"\0" * (len(junk) - 100)), nonce=n)
+    stt, j, ok = U.supload(junk, nonce=n)
+    check("sota: a nonce used twice: 401 nonce", lambda: (stt == 401 and j.get("code") == "nonce", (stt, j)))
+    # after the signature: signed answers, nothing switched
+    wrong = M.upload_args(junk[::-1])   # the right length, another hash
+    stt, j, ok = U.supload(junk, args=wrong)
+    check("sota: a SHA-256 that does not match: 400 image hash mismatch, signed", lambda: (
+        stt == 400 and ok and j == {"ok": False, "error": "image hash mismatch"}, (stt, j, ok)))
+    stt, j, ok = U.supload(junk, args=[("sha256", M.sha256_hex(junk)), ("size", str(len(junk) + 1))])
+    check("sota: one byte short of size: 400 image hash mismatch, signed", lambda: (stt == 400 and ok and j.get("error") == "image hash mismatch", (stt, j)))
+    stt, j, ok = U.supload(junk + b"!", args=M.upload_args(junk))
+    check("sota: one byte more than size: 400 image hash mismatch, signed", lambda: (stt == 400 and ok and j.get("error") == "image hash mismatch", (stt, j)))
+    stt, j, ok = U.supload(junk)
+    check("sota: not a firmware image (right hash): 500 update failed, signed", lambda: (
+        stt == 500 and ok and "bad magic" in str(j.get("error")), (stt, j)))
+    stt, j, ok = U.supload(junk, args=sorted(M.upload_args(junk) + [("confirm_s", "30")]))
+    check("sota: confirm_s 30: 400, signed", lambda: (stt == 400 and ok and "confirm_s" in str(j.get("error")), (stt, j)))
+    big = M.upload_args(b"\xe9" * 100)
+    big = [("sha256", dict(big)["sha256"]), ("size", "9999999")]
+    stt, j, ok = U.supload(b"\xe9" * 100, args=big)
+    check("sota: size above the OTA partition: 400 signed", lambda: (stt == 400 and ok and "larger" in str(j.get("error")), (stt, j)))
+    stt, j, ok = U.supload(junk, csrf=False)
+    check("sota: without X-Requested-With: 400, signed", lambda: (stt == 400 and ok, (stt, j)))
+    r, sig = U.spost("/api/ota", "{}")
+    check("sota: a signed JSON POST /api/ota (no file part): 400 canonical", lambda: (r.status_code == 400 and r.json().get("code") == "canonical", r.text[:120]))
+    st1 = U.sstatus()
+    check("sota: none of these restarted the unit or switched images", lambda: (
+        st1["sys"].get("boot") == boot0 and st1["sys"]["uptime"] >= up0, (boot0, st1["sys"].get("boot"))))
+    f = U.sget("/api/fwup")[0].json()
+    check("sota: nothing on trial after the refusals", lambda: (not f.get("pending_verify"), f.get("verify")))
+    good = os.environ.get("HIL_MGMT_OTA_BIN")
+    if not good:
+        record("sota: the real image", "SKIP", "HIL_MGMT_OTA_BIN not set")
+        return
+    image = open(good, "rb").read()
+    t = time.time()
+    stt, j, ok = U.supload(image, args=M.upload_args(image, 300))
+    dt = time.time() - t
+    check("sota: the real image, signed, confirm_s 300: 200 firmware updated, signed reply", lambda: (
+        stt == 200 and ok and j.get("ok") is True and j.get("reboot") is True, (stt, j, ok, f"{len(image)} B in {round(dt)} s")))
+    if stt != 200:
+        return
+    time.sleep(15)
+    st = U.wait_signed(240, cond=lambda s: s["sys"].get("boot") != boot0)
+    f = U.sget("/api/fwup")[0].json()
+    check("sota: it boots on trial, waiting for the confirm", lambda: (f["pending_verify"] and f["verify"]["confirm"] and not f["verify"]["confirmed"], f.get("verify")))
+    end = time.time() + 120
+    while time.time() < end and U.sget("/api/fwup")[0].json()["verify"]["healthy_s"] < 60:
+        time.sleep(5)
+    r, sig = U.spost("/api/fwup/confirm")
+    f = U.sget("/api/fwup")[0].json()
+    check("sota: a signed POST /api/fwup/confirm keeps it", lambda: (r.status_code == 200 and sig and not f["pending_verify"], (r.text[:100], f.get("verify_note"))))
+
+
 def g_mgmt():
     """Signed management (firmware 1.9, docs/MGMT.md). Run by name: python tests/hil.py mgmt"""
-    missing = [k for k in ("HIL_MGMT_URL", "HIL_MGMT_LAN", "HIL_MGMT_COM") if not os.environ.get(k)]
+    tiers = [t.strip() for t in os.environ.get("HIL_MGMT_TIERS", "basic,attacks,secrets,config,confirm").split(",") if t.strip()]
+    need = ("HIL_MGMT_URL", "HIL_MGMT_LAN") + (("HIL_MGMT_COM",) if "basic" in tiers else ())   # the console: basic only
+    missing = [k for k in need if not os.environ.get(k)]
     if missing:
         record("mgmt group", "SKIP", "set " + ", ".join(missing))
         return
@@ -7791,9 +8154,8 @@ def g_mgmt():
     st = U.lstatus() if requests.get(U.lan + "/api/status", auth=("admin", "admin"), headers=XRW, timeout=15).status_code == 200 else None
     if st is None:
         U.pw = MGMT_PASS
-    tiers = [t.strip() for t in os.environ.get("HIL_MGMT_TIERS", "basic,attacks,secrets,config,confirm").split(",") if t.strip()]
     fns = {"basic": mg_basic, "attacks": mg_attacks, "secrets": mg_secrets, "config": mg_config, "confirm": mg_confirm,
-           "slow": mg_slow, "window": mg_window, "factory": mg_factory, "ota": mg_ota}
+           "slow": mg_slow, "window": mg_window, "factory": mg_factory, "ota": mg_ota, "tunnel": mg_tunnel, "sota": mg_sota}
     try:
         for t in tiers:
             print(f"--- mgmt tier {t}", flush=True)
