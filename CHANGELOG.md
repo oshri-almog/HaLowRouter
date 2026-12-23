@@ -23,10 +23,22 @@
   tables (only with rules), the DNS proxy's buffers, the client registry and the `<name>.lan` tables moved to PSRAM
   too (static internal RAM 116.3 KB to 100.7 KB on the RC32 build). The tunnel's 500 ms sweep runs only while a lease
   or a connection exists.
+- **A unit forwarding a fast host's traffic into HaLow could run out of internal RAM and restart** (bench: the station
+  on a router's USB, a routed 2.8 MB upload to a station behind the AP, a restart with no recorded cause). Every frame
+  from the USB host was copied into internal RAM, and while the tcpip thread waited on the slower HaLow link up to 64
+  of them queued in its mailbox, close to 100 KB. USB frames now go to PSRAM.
+- **Restarts nobody recorded are named.** An assert in the HaLow driver (MMOSAL) restarts through `esp_restart()`, which
+  left `sys.last_restart` at `"software"` with nothing else. Now it records `halow_assert` with the driver's `fileid`
+  and `line`, and any other unrecorded `esp_restart()` records `"software"` with the `task` that called it and
+  `uptime_s`. The BASE selector's crash guard counts both as crashes, as before.
 
 ### Added
 - `sys.mgmt.tunnel.refused_by`: the refusals counted per `HLRT1 ERR` code (`token`, `dest`, `busy`, `memory`,
   `connect`).
+- **The last log lines survive a restart.** The log's last 1.5 KB is also kept in RTC memory, which a software restart,
+  a panic or a watchdog reset keep (not a power-on): the next boot starts its log with "log: the last lines before
+  this restart", then those lines. The loop watchdog, the HaLow assert record and an unrecorded restart add a line
+  there too.
 
 ## v1.10.0 (2026-12-23)
 

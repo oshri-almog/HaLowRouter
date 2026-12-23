@@ -1425,8 +1425,9 @@ void baseSelInit() {
     memset(&s_bsRtc, 0, sizeof(s_bsRtc));
     s_bsRtc.magic = BS_RTC_MAGIC;
   }
+  uint8_t lc = netLastRestartCause();   // an assert in the driver, or any restart nobody recorded (1.10.1 names them)
   bool crashReset = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT ||
-                    (r == ESP_RST_SW && netLastRestartCause() == RST_NONE);
+                    (r == ESP_RST_SW && (lc == RST_NONE || lc == RST_HALOW_ASSERT || lc == RST_UNRECORDED));
   bool crash = s_bsRtc.armed != ARM_NONE && crashReset;
   s_bsRtc.count = crash ? (uint8_t)(s_bsRtc.count < 255 ? s_bsRtc.count + 1 : 255) : 0;
   s_bsRtc.armed = ARM_NONE;

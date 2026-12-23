@@ -1280,13 +1280,19 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
 RTC_NOINIT_ATTR static uint32_t s_rstMagic;
 RTC_NOINIT_ATTR static uint32_t s_rstCause;
 RTC_NOINIT_ATTR static uint32_t s_rstUptime;
+// halow_assert: the HaLow driver's MMOSAL_ASSERT (its file id and line); software: any other
+// esp_restart() that wrote no record (the task that called it, see rstShutdown)
 static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota", "dfu",
                                                           "mesh_repeer", "halow_down", "config_revert", "fw_rollback",
-                                                          "loop_stuck"};
+                                                          "loop_stuck", "halow_assert", "software"};
 RTC_NOINIT_ATTR static uint32_t s_rstWhere;   // loop_stuck: the loop module (loopwd.h)
+RTC_NOINIT_ATTR static uint32_t s_rstD1, s_rstD2;   // halow_assert: file id, line
+RTC_NOINIT_ATTR static char s_rstTask[16];         // software: the task that called esp_restart()
 static uint8_t s_lastRstCause = RST_NONE;   // the record this boot started from (RST_NONE = none)
 static uint32_t s_lastRstUptime = 0;
 static uint8_t s_lastRstWhere = 0;
+static uint32_t s_lastRstD1 = 0, s_lastRstD2 = 0;
+static char s_lastRstTask[16] = "";
 
 // Valid only right after our own restart: RTC RAM is random after power-on, and a
 // record left by a restart that never happened (a panic during the delay) is stale.
@@ -1295,12 +1301,51 @@ static void restartRecordTake() {
     s_lastRstCause = (uint8_t)s_rstCause;
     s_lastRstUptime = s_rstUptime;
     s_lastRstWhere = s_rstCause == RST_LOOP_STUCK && s_rstWhere < LP_COUNT ? (uint8_t)s_rstWhere : 0;
+    if (s_rstCause == RST_HALOW_ASSERT) {
+      s_lastRstD1 = s_rstD1;
+      s_lastRstD2 = s_rstD2;
+    }
+    if (s_rstCause == RST_UNRECORDED) {
+      memcpy(s_lastRstTask, s_rstTask, sizeof(s_lastRstTask) - 1);
+      for (char &c : s_lastRstTask) if (c && (c < ' ' || c > '~')) c = '?';
+    }
   }
   s_rstMagic = 0;
 }
 
-// The record alone. Every deliberate restart writes one, so a software reset without a record
-// is an MMOSAL assert (or `halowtest guard`).
+// Every esp_restart() runs this (in the calling task) first. A restart that wrote no record of its
+// own (an assert in a library, anything not ours) is recorded as "software" with the task that called
+// it and the uptime: before 1.10.1 such a restart left nothing to go by.
+static void rstShutdown() {
+  if (s_rstMagic == RST_MAGIC) return;   // a cause was recorded in this boot
+  netRestartRecord(RST_UNRECORDED);
+  const char *t = pcTaskGetName(nullptr);
+  memset(s_rstTask, 0, sizeof(s_rstTask));
+  if (t) strncpy(s_rstTask, t, sizeof(s_rstTask) - 1);
+  char b[64];
+  snprintf(b, sizeof(b), "restart from task %s, no cause recorded", s_rstTask);
+  logLastWords(b);
+}
+
+// The HaLow driver's assert handler (linker --wrap, build.ps1): MMOSAL_ASSERT logs the failure
+// (file id, line) into preserved_failure_info, which this build zeroes at boot, then calls this. The
+// record is kept in RTC memory, then the driver's own handler prints a backtrace and restarts in 1 s.
+struct MmFailureInfo { uint32_t pc, lr, fileid, line, platform[4]; };
+struct MmPreserved { uint32_t magic, count, displayed; MmFailureInfo info[4]; };   // MAX_FAILURE_RECORDS 4
+extern "C" MmPreserved preserved_failure_info;
+extern "C" void __real_mmosal_impl_assert(void);
+extern "C" void __wrap_mmosal_impl_assert(void) {
+  const MmPreserved &p = preserved_failure_info;
+  const MmFailureInfo *f = p.magic == 0xabcd1234u && p.count ? &p.info[(p.count - 1) & 3] : nullptr;
+  netRestartRecord(RST_HALOW_ASSERT);
+  s_rstD1 = f ? f->fileid : 0;
+  s_rstD2 = f ? f->line : 0;
+  logLastWords("halow: MMOSAL assert in the HaLow driver, restarting");
+  __real_mmosal_impl_assert();
+}
+
+// The record alone. Every deliberate restart writes one; from 1.10.1 an MMOSAL assert records
+// halow_assert and any other esp_restart() "software" with its task (rstShutdown).
 void netRestartRecord(uint8_t cause) {
   s_rstMagic = RST_MAGIC;
   s_rstCause = cause;
@@ -1903,6 +1948,7 @@ static void ethW5100WanCheck(uint32_t now) {
 
 void netBegin() {
   restartRecordTake();
+  esp_register_shutdown_handler(rstShutdown);
   memset(s_leases, 0, sizeof(s_leases));
   Network.onEvent(onNetEvent);
   uplinksInit();
@@ -2293,6 +2339,13 @@ void *netStatusTree() {
     if (s_lastRstCause) cJSON_AddNumberToObject(lr, "uptime_s", s_lastRstUptime);
     else cJSON_AddNullToObject(lr, "uptime_s");
     if (s_lastRstWhere) cJSON_AddStringToObject(lr, "where", loopWdPhaseName(s_lastRstWhere));   // loop_stuck (1.10)
+    if (s_lastRstCause == RST_HALOW_ASSERT) {   // 1.10.1: the driver's file id and line
+      char b[12];
+      snprintf(b, sizeof(b), "0x%08lx", (unsigned long)s_lastRstD1);
+      cJSON_AddStringToObject(lr, "fileid", b);
+      cJSON_AddNumberToObject(lr, "line", s_lastRstD2);
+    }
+    if (s_lastRstCause == RST_UNRECORDED) cJSON_AddStringToObject(lr, "task", s_lastRstTask);   // 1.10.1
   }
   if (configWarning.length()) cJSON_AddStringToObject(sys, "config_warning", configWarning.c_str());
   {

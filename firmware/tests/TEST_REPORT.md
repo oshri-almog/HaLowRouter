@@ -757,3 +757,20 @@ through the router's agent (segapd 0.7.0-1).
 - **Not run on hardware:** `sys.remote_admin_from` on a unit (the change sent to dd60 went unconfirmed while its link
   was failing), the loop watchdog (never triggered), the Elecrow and RC32-Morse images.
 
+**Third bench report: a restart nobody recorded.** rc32-ddc4 (1.10.1 of 3476a5a, the station on the router's USB that
+forwards all the router's traffic into HaLow) restarted by itself at 19:25:33, about 90 s after a routed 2.8 MB upload
+through it to rc32-dd60 failed; `sys.last_restart` `{"cause":"software","uptime_s":null}`, reset reason 3 (SW), the
+previous boot's log lost. The loop watchdog was not it: it writes its record (`loop_stuck`, `where`) into RTC memory
+before `esp_restart()`, and the next boot reads that back; a SW reset without a record was, by the firmware's own
+account, an assert in the HaLow driver (MMOSAL asserts print a backtrace, wait 1 s and call `esp_restart()`), the only
+other caller of `esp_restart()` (the driver's own record of the failure, `preserved_failure_info`, is zeroed at boot in
+this build). The routed path from USB to HaLow runs in the tcpip thread, never in the loop task, so it could not have
+held the loop; but it could empty internal RAM: every frame from the USB host was copied into internal RAM, and while
+the tcpip thread waited on the HaLow link (up to 20 ms a frame) the frames queued in its mailbox, up to 64 of them,
+about 96 KB: more than the unit has. Driver allocations then fail, and the HaLow driver asserts.
+
+**Fix (1.10.1, second round):** USB frames are received into PSRAM; the HaLow driver's assert handler is wrapped
+(`--wrap=mmosal_impl_assert`) to record `halow_assert` with the driver's file id and line; every other `esp_restart()`
+without a record is recorded as `software` with the task that called it (a shutdown handler); the last 1.5 KB of the
+log is kept in RTC memory and printed at the start of the next boot. Not yet run on hardware.
+

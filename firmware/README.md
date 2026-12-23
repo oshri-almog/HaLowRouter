@@ -1224,8 +1224,14 @@ is allowed.
 - **Internal RAM** is what the HaLow RAM guard (below) watches, and an AP with stations, its Wi-Fi AP and a
   Wi-Fi uplink has the least of it. From 1.10.1 the larger tables of the firmware's own that need no
   internal RAM live in PSRAM: the client registry and `<name>.lan` tables, the DNS proxy's buffers, the
-  port-forward and tunnel tables (made only when used). Static internal RAM on the RC32 build is 100.7 KB
-  (1.10.0: 116.3 KB).
+  port-forward and tunnel tables (made only when used), and the frames received from the USB host. Static
+  internal RAM on the RC32 build is 100.7 KB (1.10.0: 116.3 KB).
+- **Why it restarted** (`sys.last_restart`): `cause` is the firmware's own reason for a restart it made (`reboot`,
+  `config`, `ota`, `halow_wd`, `halow_down`, `config_revert`, `fw_rollback`, `loop_stuck` with `where`, ...), from
+  1.10.1 `halow_assert` (an assert in the HaLow driver, with its `fileid` and `line`) and `software` with the `task`
+  for any other `esp_restart()`; otherwise the chip's reset reason (`power-on`, `panic`, `watchdog`, `brownout`, ...). The log's
+  last 1.5 KB is kept in RTC memory too, and after any restart but a power-on the new log starts with it ("log: the
+  last lines before this restart").
 - **HaLow DTIM** is limited to 1: DTIM 3 caused 85-100% loss for traffic forwarded to stations in
   testing (Morse AP power-save buffering).
 - **Applying a config** writes it to flash and reboots. With the API's `?apply=0` it is only saved, and

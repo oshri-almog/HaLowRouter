@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <esp_timer.h>
 #include "netmgr.h"
+#include "logbuf.h"
 
 static volatile uint32_t s_beatMs = 0;
 static volatile uint8_t s_phase = LP_NONE;
@@ -26,7 +27,11 @@ void loopWdFeed() { s_beatMs = millis(); }
 static void watchCb(void *) {
   uint32_t idle = millis() - s_beatMs;
   if (idle < (uint32_t)LOOPWD_S * 1000) return;
-  netRestartRecordWhere(RST_LOOP_STUCK, s_phase);
+  uint8_t p = s_phase;
+  netRestartRecordWhere(RST_LOOP_STUCK, p);   // RTC memory: read back by the next boot (netmgr.cpp)
+  char b[80];
+  snprintf(b, sizeof(b), "loop: stuck in %s for %u s, restarting", loopWdPhaseName(p), (unsigned)(idle / 1000));
+  logLastWords(b);   // the next boot prints it (logbuf.h)
   esp_restart();
 }
 
