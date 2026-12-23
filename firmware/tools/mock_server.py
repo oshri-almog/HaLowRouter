@@ -4,7 +4,7 @@ Not yet modelled from 1.8.0: the TFT display (caps.display, display config, /api
 and the status objects ipfrag, traffic and cpu; the GitHub Pages demo (docs/demo) has them.
 From 1.9.0 (signed management, docs/MGMT.md): the masked secrets (*_set, halow.open, wifi.ap_open, "" keeps
 a secret), rev, sys.caps.mgmt, sys.mgmt, sys.config_pending with /api/config/confirm and /api/config/revert,
-/api/mgmt/arm and /api/mgmt/unpair; not the signatures themselves.
+/api/mgmt/arm, /api/mgmt/unpair and /api/mgmt/tunnel/close (1.10); not the signatures themselves.
 
     python firmware/tools/mock_server.py            ->  http://localhost:8080/
     python firmware/tools/mock_server.py --port 9000
@@ -96,6 +96,9 @@ FW = "1.9.0"
 MGMT_WORLD = False   # --mgmt
 # signed management (mgmt.cpp): paired or not, and a change waiting for its confirm (cfgsafe.cpp)
 MGMT = {"paired": False, "kid": None, "auth_fail": 0, "armed": 0.0, "pending": None, "rev": "3f9a1c0d5b7e2a64"}
+BOOT_ID = "5eedb007"   # sys.boot (1.10)
+# sys.mgmt.tunnel (1.10, tunnel.cpp): none open (--mgmt: one lease from an agent on the USB link, one connection open)
+TUNNEL_STATUS = {"leases": 0, "conns": 0, "refused": 0, "bytes_in": 0, "bytes_out": 0, "opened": 0, "port": 0, "list": []}
 SECRETS = [("wifi", "ap_pass", "ap_open"), ("wifi", "sta_pass", "sta_open"), ("halow", "pass", "open")]   # + lora.link.key
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
@@ -104,12 +107,12 @@ CAPS = {
              "eth": True, "halow_scan": True, "max_uplinks": 4, "halow_bases": 4, "halow_scan_async": True,
              "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021", "gps": True, "usb_modes": ["off", "lan", "wan"],
              "mgmt": {"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
-                      "fw_verify": True, "tunnel": False}},
+                      "fw_verify": True, "tunnel": True, "ota": True}},
     "xiao": {"halow_modes": ["off", "sta"], "regions": ["US", "CA", "AU"], "wifi": False, "eth": False,
              "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True, "mesh_gw_max": 0,
              "lora": True, "lora_chip": "SX1262", "gps": True, "usb_modes": ["off", "lan"],
              "mgmt": {"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
-                      "fw_verify": True, "tunnel": False}},
+                      "fw_verify": True, "tunnel": True, "ota": True}},
 }
 
 
@@ -155,7 +158,7 @@ CFG = {
     "sys": {"hostname": "halow-router-ddc4", "admin_user": "admin", "admin_pass": "", "ntp": "pool.ntp.org",
             "tz": "UTC0", "remote_admin": False, "dns_proxy": True, "dns1": "0.0.0.0", "dns2": "0.0.0.0",
             "wan_watchdog_min": 0, "mdns": True, "share_clients": True, "auto_update": False, "update_hour": 4,
-            "mgmt_parent_pair": True},
+            "mgmt_parent_pair": True, "remote_admin_from": []},
     # the legacy keys mirror the primary uplink's block in "ifs"
     "wan": {**WAN_ADDR, "order": list(UL_ORDER), "ifs": {k: dict(WAN_ADDR) for k in ("eth", "wifi", "halow", "usb")},
             "inet_probe": "auto", "probe": ["1.1.1.1", "8.8.8.8"], "probe_s": 5, "fail_n": 3, "ok_n": 3,
@@ -1810,10 +1813,11 @@ def mgmt_status():
     return {"mgmt": {"paired": MGMT["paired"], "kid": MGMT["kid"], "auth_fail": MGMT["auth_fail"],
                      "last_ok_s": 7 if MGMT["paired"] else None, "fm": SAMPLE_MAC[BOARD].replace(":", ""),
                      "parent_pair": {"enabled": CFG["sys"].get("mgmt_parent_pair", True), "open": not blocked,
-                                     "remaining_s": left, "blocked": blocked}},
+                                     "remaining_s": left, "blocked": blocked},
+                     "tunnel": TUNNEL_STATUS},
             "config_pending": None if not p else {"rev": p["rev"], "prev_rev": p["prev_rev"], "boots": 1, "confirm_s": p["confirm_s"],
                                                   "remaining_s": max(0, int(p["due"] - time.time())), "live": False, "started": True},
-            "restart_pending": False, "rev": MGMT["rev"]}
+            "restart_pending": False, "rev": MGMT["rev"], "boot": BOOT_ID}
 
 
 def config_json(export=False):
@@ -1971,7 +1975,14 @@ class H(http.server.BaseHTTPRequestHandler):
             return self._json({"ok": True, "open": st["open"], "remaining_s": st["remaining_s"], "blocked": st["blocked"]})
         if u.path == "/api/mgmt/unpair":
             MGMT.update(paired=False, kid=None)
+            TUNNEL_STATUS.update(leases=0, conns=0, port=0, list=[])
             return self._json({"ok": True, "msg": "unpaired", "reboot": False})
+        if u.path == "/api/mgmt/tunnel/close":   # a LAN admin: every lease (1.10)
+            n = TUNNEL_STATUS["leases"]
+            TUNNEL_STATUS.update(leases=0, conns=0, port=0, list=[])
+            return self._json({"ok": True, "closed": n})
+        if u.path == "/api/mgmt/tunnel":
+            return self._json({"ok": False, "error": "only a signed request opens a tunnel"}, 403)
         if u.path == "/api/config":
             if MGMT["pending"]:
                 return self._json({"ok": False, "error": "pending_confirm", "rev": MGMT["pending"]["rev"],
@@ -2066,6 +2077,8 @@ if __name__ == "__main__":
         MGMT["rev"] = "7c41e09ab2d35f18"
         ADMIN_PASS[0] = "not-the-default"
         CFG["halow"].update({"ssid": "FarmNet", "pass": "farmnet-halow-key"})
+        TUNNEL_STATUS.update(leases=1, conns=1, refused=2, bytes_in=48211, bytes_out=1270233, opened=9, port=8080,
+                             list=[{"from": "192.168.170.100", "expires_s": 212, "conns": 1}])
     if USB_WAN and BACKEND != "heltec":
         ap.error("--usb-wan needs an rc32 with the heltec backend (USB uplink needs the Heltec HaLow backend)")
     if MESH and (BACKEND != "heltec" or MULTIWAN or MULTIBASE):

@@ -40,6 +40,7 @@
   var HLR = window.HLR = window.HLR || {};
 
   var MAX_PORT_FORWARDS = 16;
+  var MAX_REMOTE_FROM = 8;   // sys.remote_admin_from entries (1.10)
   var HLR_BASES = 4;   // BASEs a HaLow client can list (halow.bases)
   var HALOW_DEFAULT_SSID = 'HaLowRouter', HALOW_DEFAULT_PASS = 'halowrouter';   // the factory HaLow network
   var WIFI_MAX_CHANNEL = 11;   // no Wi-Fi country set: the driver's world-safe default allows 1-11
@@ -616,7 +617,8 @@
     var c = {
       sys: { hostname: ('rc32-' + suffix).toLowerCase(), admin_user: 'admin', admin_pass: 'admin',
              ntp: 'pool.ntp.org', tz: 'UTC0', remote_admin: false, dns_proxy: true, dns1: '0.0.0.0', dns2: '0.0.0.0',
-             wan_watchdog_min: 0, mdns: true, share_clients: true, auto_update: false, update_hour: 4, mgmt_parent_pair: true },
+             wan_watchdog_min: 0, mdns: true, share_clients: true, auto_update: false, update_hour: 4, mgmt_parent_pair: true,
+             remote_admin_from: [] },
       wan: wanDefaults(),
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20, speed: 0 },
@@ -772,7 +774,8 @@
       sys: { hostname: s.hostname, admin_user: s.admin_user, admin_pass: includeSecrets ? s.admin_pass : '', ntp: s.ntp,
              tz: s.tz, remote_admin: !!s.remote_admin, dns_proxy: !!s.dns_proxy, dns1: ipNorm(s.dns1), dns2: ipNorm(s.dns2),
              wan_watchdog_min: s.wan_watchdog_min, mdns: !!s.mdns, share_clients: !!s.share_clients,
-             auto_update: !!s.auto_update, update_hour: s.update_hour, mgmt_parent_pair: s.mgmt_parent_pair !== false },
+             auto_update: !!s.auto_update, update_hour: s.update_hour, mgmt_parent_pair: s.mgmt_parent_pair !== false,
+             remote_admin_from: (s.remote_admin_from || []).slice() },
       wan: wanToJson(c),
       eth: { mode: e.mode, chip: e.chip, lan: lanToJson(e.lan),
              pins: { cs: e.pins.cs, sck: e.pins.sck, mosi: e.pins.mosi, miso: e.pins.miso, rst: e.pins.rst, 'int': e.pins['int'] },
@@ -1202,6 +1205,27 @@
       dst[key] = b.join('.');
       return true;
     }
+    // sys.remote_admin_from (getRemoteFrom): at most 8 "a.b.c.d/n" or "a.b.c.d" (/32), host bits dropped
+    function getRemoteFrom(o, dst) {
+      var a = item(o, 'remote_admin_from', true);
+      if (!a) return true;
+      if (a.t !== 'a') { err = 'sys.remote_admin_from must be a list of CIDRs ("a.b.c.d/n")'; return false; }
+      if (a.v.length > MAX_REMOTE_FROM) { err = 'sys.remote_admin_from: at most ' + MAX_REMOTE_FROM + ' entries'; return false; }
+      var out = [];
+      for (var i = 0; i < a.v.length; i++) {
+        if (a.v[i].t !== 's') { err = 'sys.remote_admin_from: entries are strings ("a.b.c.d/n")'; return false; }
+        var v = cstr(a.v[i].v), sl = v.indexOf('/'), ip = sl >= 0 ? v.slice(0, sl) : v, bits = 32, b = null;
+        var good = ip.length > 0 && u8len(ip) < 16 && (sl < 0 || /^[0-9]+$/.test(v.slice(sl + 1)));
+        if (good && sl >= 0) { bits = parseInt(v.slice(sl + 1), 10); good = bits <= 32; }
+        if (good) good = !!(b = ipParse(ip));
+        if (!good) { err = 'sys.remote_admin_from: "' + v + '" is not a CIDR (a.b.c.d/n)'; return false; }
+        var n = ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0, m = bits ? (0xFFFFFFFF << (32 - bits)) >>> 0 : 0;
+        n = (n & m) >>> 0;
+        out.push([n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.') + '/' + bits);
+      }
+      dst.remote_admin_from = out;
+      return true;
+    }
     function lanFromJson(o, l) {
       if (!isObj(o)) return true;
       if (!getIp(o, 'ip', l, 'ip') || !getIp(o, 'mask', l, 'mask') || !getIp(o, 'dhcp_start', l, 'dhcp_start') ||
@@ -1228,7 +1252,7 @@
       getBool(o, 'auto_update', c.sys, 'auto_update');
       ok = ok && getIp(o, 'dns1', c.sys, 'dns1') && getIp(o, 'dns2', c.sys, 'dns2') &&
            getNum(o, 'wan_watchdog_min', c.sys, 'wan_watchdog_min', 0, 1440) &&
-           getNum(o, 'update_hour', c.sys, 'update_hour', 0, 23);
+           getNum(o, 'update_hour', c.sys, 'update_hour', 0, 23) && getRemoteFrom(o, c.sys);
     }
     // the uplink part of the "wan" object (uplinksFromJson)
     function uplinksFromJson(o, u) {

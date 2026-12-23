@@ -932,7 +932,7 @@
              eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 4, halow_bases: 4, halow_scan_async: true,
              mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name), gps: true, display: B.name !== 'xiao',
              usb_modes: B.morse ? ['off', 'lan'] : ['off', 'lan', 'wan'],   // configUsbModeAllowed
-             mgmt: { api: 1, sign: true, enc: true, confirm: true, check: true, rev: true, mask: true, fw_verify: true, tunnel: false } };
+             mgmt: { api: 1, sign: true, enc: true, confirm: true, check: true, rev: true, mask: true, fw_verify: true, tunnel: true, ota: true } };
   }
 
   // ------------------------------------------------------------------ GPS (gps.cpp fill)
@@ -1151,10 +1151,13 @@
         ppBlocked = c.sys.mgmt_parent_pair === false ? 'disabled' : !ppLeft ? 'expired' : sys.default_pass ? 'default_pass' :
                     sys.halow_default_creds ? 'default_halow' : '';
     sys.mgmt = { paired: false, kid: null, auth_fail: 0, last_ok_s: null, fm: B.mac.sta.replace(/:/g, ''),
-                 parent_pair: { enabled: c.sys.mgmt_parent_pair !== false, open: !ppBlocked, remaining_s: ppLeft, blocked: ppBlocked } };
+                 parent_pair: { enabled: c.sys.mgmt_parent_pair !== false, open: !ppBlocked, remaining_s: ppLeft, blocked: ppBlocked },
+                 // 1.10: management tunnels through this unit (tunnel.cpp): none in the demo
+                 tunnel: { leases: 0, conns: 0, refused: 0, bytes_in: 0, bytes_out: 0, opened: 0, port: 0, list: [] } };
     sys.config_pending = null;
     sys.restart_pending = false;
     sys.rev = configRev(c);
+    sys.boot = M.bootId || (M.bootId = ('0000000' + Math.floor(Math.random() * 4294967296).toString(16)).slice(-8));   // 1.10
 
     var out = { sys: sys, mem: memObj(M, heap) };
 

@@ -23,7 +23,9 @@ Starts tools/mock_server.py on a free port in each world and drives the UI in Mi
      /api/config/confirm?rev=<the pending rev> (the banner goes); the System page's Management card says
      paired with the key id; on the HaLow page the masked password says "unchanged (set)", the open-network
      box disables it, and Save posts halow.open true with an empty password (the mock's GET then reports
-     an open network); posting the masked document back unchanged keeps the password (LAN export).
+     an open network); posting the masked document back unchanged keeps the password (LAN export). 1.10: the
+     card lists the tunnel lease with its counters, Close tunnels posts /api/mgmt/tunnel/close and the lease goes;
+     Only from (remote admin) posts sys.remote_admin_from as a list and shows it again after a reload.
 
 One PASS/FAIL line per check; exits 0 only if every check passed.
 
@@ -216,6 +218,30 @@ def mgmt_world(br):
         pg.wait_for_function("document.querySelector('#mgmtKv').innerText.includes('ba7d4e6aec199216')", timeout=6000)
         check("mgmt: the Management card says paired with the key id", "yes" in pg.inner_text("#mgmtKv") and pg.is_visible("#mgmtUnpairB"),
               pg.inner_text("#mgmtKv"))
+        kvt = pg.inner_text("#mgmtKv")
+        check("mgmt: the card lists the tunnel lease and its counters (1.10)", "from 192.168.170.100" in kvt and "9 opened, 2 refused" in kvt
+              and pg.is_visible("#mgmtTunCloseB"), kvt)
+        pg.once("dialog", lambda d: d.accept())
+        with pg.expect_response(lambda r: r.url.endswith("/api/mgmt/tunnel/close") and r.request.method == "POST") as ri:
+            pg.click("#mgmtTunCloseB")
+        check("mgmt: Close tunnels posts /api/mgmt/tunnel/close -> 200", ri.value.status == 200, str(ri.value.status))
+        pg.wait_for_function("!document.querySelector('#mgmtKv').innerText.includes('from 192.168.170.100')", timeout=6000)
+        check("mgmt: the lease is gone from the card, the button hidden", not pg.is_visible("#mgmtTunCloseB"), pg.inner_text("#mgmtKv"))
+        # remote admin limited to networks (sys.remote_admin_from, 1.10), on the port forwards page
+        pg.evaluate("go('fw')")
+        pg.wait_for_selector("#p-fw:not(.hide)")
+        pg.check('[data-k="sys.remote_admin"]')
+        pg.fill('[data-k="sys.remote_admin_from"]', "192.168.81.0/24, 100.64.0.0/10")
+        with pg.expect_request(lambda r: r.url.endswith("/api/config") and r.method == "POST") as rq:
+            pg.click("#saveBar .btn.pri")
+        sb = (rq.value.post_data_json or {}).get("sys", {})
+        check("mgmt: Only from posts sys.remote_admin_from as a list", sb.get("remote_admin_from") == ["192.168.81.0/24", "100.64.0.0/10"],
+              str(sb.get("remote_admin_from")))
+        pg.wait_for_timeout(1500)
+        pg.evaluate("loadCfg()")
+        pg.wait_for_timeout(800)
+        v = pg.input_value('[data-k="sys.remote_admin_from"]')
+        check("mgmt: ... and shows it again after a reload", v == "192.168.81.0/24, 100.64.0.0/10", repr(v))
         pg.evaluate("go('halow')")
         pg.wait_for_selector("#p-halow:not(.hide)")
         ph = pg.eval_on_selector('[data-pw="halow"]', "e => [e.placeholder, e.value, e.disabled]")
