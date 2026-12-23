@@ -477,6 +477,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <div class="card">
   <h3>Remote administration</h3>
   <div class="row"><label>Allow web admin from WAN</label><input type="checkbox" data-k="sys.remote_admin"><div class="help">Off = the admin page only answers on LAN addresses.</div></div>
+  <div class="row" data-show="sys.remote_admin==true"><label>Only from</label><input type="text" data-k="sys.remote_admin_from" data-csv placeholder="anywhere"><div class="help">Up to 8 networks (CIDR, e.g. <i>192.168.81.0/24, 100.64.0.0/10</i>), separated by commas. Empty = remote admin from any address. LAN hosts are never limited.</div></div>
  </div>
 </section>
 
@@ -499,7 +500,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <p class="mut">The SegAP management server configures a paired unit with signed requests from wherever it reaches it, over HaLow too, without remote admin; secrets cross the network encrypted.</p>
   <div class="kv" id="mgmtKv"></div>
   <div class="row"><label>Allow pairing through the parent</label><input type="checkbox" data-k="sys.mgmt_parent_pair"><div class="help">While this unit is unpaired, the server may pair it from the uplink side (through the HaLow AP above it) with the admin login, for 30 minutes after a restart or after <i>Open pairing window</i>, and only when the admin password and the HaLow SSID and password are not the factory ones. Pairing from a LAN with the admin login always works.</div></div>
-  <div class="bar"><button class="btn" onclick="mgmtArm()">Open pairing window (30 min)</button><button class="btn dan hide" id="mgmtUnpairB" onclick="mgmtUnpair()">Unpair</button></div>
+  <div class="bar"><button class="btn" onclick="mgmtArm()">Open pairing window (30 min)</button><button class="btn dan hide" id="mgmtUnpairB" onclick="mgmtUnpair()">Unpair</button><button class="btn hide" id="mgmtTunCloseB" onclick="mgmtTunClose()">Close tunnels</button></div>
  </div>
 <div class="card">
   <h3>Battery</h3>
@@ -622,17 +623,19 @@ function fwvShow(f){const v=f&&f.pending_verify&&f.verify;$('#fwvCard').classLis
  $('#fwvKeepB').classList.toggle('hide',!v.confirm||v.confirmed)}
 async function fwConfirm(){try{const r=await post('/api/fwup/confirm');toast(r.msg||'Kept.');fwPoll()}catch(e){toast(e.message,true)}}
 // ---------- management server card (sys.mgmt) ----------
-function mgmtShow(){const m=S&&S.sys&&S.sys.mgmt;if(!m||!$('#mgmtKv'))return;const pp=m.parent_pair||{},bl={paired:'paired already',disabled:'turned off',expired:'the window is closed',default_pass:'the admin password is the factory one',default_halow:'the HaLow SSID or password is the factory one'};
+function mgmtShow(){const m=S&&S.sys&&S.sys.mgmt;if(!m||!$('#mgmtKv'))return;const t=m.tunnel,pp=m.parent_pair||{},bl={paired:'paired already',disabled:'turned off',expired:'the window is closed',default_pass:'the admin password is the factory one',default_halow:'the HaLow SSID or password is the factory one'};
  kv('#mgmtKv',[['Paired',m.paired?yes(true,'yes')+' <span class="mut">key id '+esc(m.kid)+'</span>':'<span class="mut">no</span>'],['Unit id',esc(m.fm||'')],m.paired&&['Last signed request',m.last_ok_s==null?'<span class="mut">none since the restart</span>':ago(m.last_ok_s)],m.auth_fail&&['Bad signatures',m.auth_fail],
-  !m.paired&&['Pairing through the parent',pp.open?yes(true,'open')+' <span class="mut">('+mmss(pp.remaining_s)+' left)</span>':'<span class="mut">closed: '+(bl[pp.blocked]||esc(pp.blocked||''))+'</span>']]);
- $('#mgmtUnpairB').classList.toggle('hide',!m.paired)}
+  !m.paired&&['Pairing through the parent',pp.open?yes(true,'open')+' <span class="mut">('+mmss(pp.remaining_s)+' left)</span>':'<span class="mut">closed: '+(bl[pp.blocked]||esc(pp.blocked||''))+'</span>'],
+  t&&(t.leases||t.opened||t.refused)&&['Tunnels through this unit',(t.leases?(t.list||[]).map(l=>'from '+esc(l.from)+' <span class="mut">('+mmss(l.expires_s)+' left, '+l.conns+' open)</span>').join('<br>'):'<span class="mut">none open</span>')+'<br><span class="mut">'+t.opened+' opened, '+t.refused+' refused; '+bytes(t.bytes_in)+' to units, '+bytes(t.bytes_out)+' back</span>']]);
+ $('#mgmtUnpairB').classList.toggle('hide',!m.paired);$('#mgmtTunCloseB').classList.toggle('hide',!(t&&t.leases))}
+async function mgmtTunClose(){if(!confirm('Close the management server\'s tunnels through this unit? Their connections end now; the server can open new ones.'))return;try{const r=await post('/api/mgmt/tunnel/close');toast((r.closed===1?'1 tunnel lease':r.closed+' tunnel leases')+' closed.');refresh()}catch(e){toast(e.message,true)}}
 async function mgmtArm(){try{const r=await post('/api/mgmt/arm');toast(r.open?'Pairing through the parent is open for 30 minutes.':'Window opened, but pairing stays closed: '+(r.blocked||'?').replace(/_/g,' '));refresh()}catch(e){toast(e.message,true)}}
 async function mgmtUnpair(){if(!confirm('Unpair this unit from the management server? Its key is erased; the server can no longer manage it until it is paired again.'))return;try{await post('/api/mgmt/unpair');toast('Unpaired.');refresh()}catch(e){toast(e.message,true)}}
 // ---------- config binding ----------
 function buildLans(){$$('[data-lan]').forEach(d=>{if(d.children.length)return;d.appendChild($('#lanTpl').content.cloneNode(true));const L=d.dataset.lan+'.lan';d.querySelectorAll('[data-l]').forEach(i=>i.dataset.k=L+'.'+i.dataset.l)})}
-function setField(i){const v=getP(C,i.dataset.k);if(i.type==='checkbox')i.checked=!!v;else i.value=v??''}
+function setField(i){const v=getP(C,i.dataset.k);if(i.type==='checkbox')i.checked=!!v;else if('csv' in i.dataset)i.value=(v||[]).join(', ');else i.value=v??''}
 function fill(){$$('[data-k]').forEach(setField);updateVis();$('#hdrHost').textContent=C.sys.hostname}
-function readField(i){const k=i.dataset.k;let v;if(i.type==='checkbox')v=i.checked;else if('bool' in i.dataset)v=i.value==='true';else if(i.type==='number'||'num' in i.dataset)v=Number(i.value);else if(i.closest('.pwwrap'))v=i.value;else v=i.value.trim();setP(C,k,v)}
+function readField(i){const k=i.dataset.k;let v;if(i.type==='checkbox')v=i.checked;else if('bool' in i.dataset)v=i.value==='true';else if(i.type==='number'||'num' in i.dataset)v=Number(i.value);else if(i.closest('.pwwrap'))v=i.value;else if('csv' in i.dataset)v=i.value.split(/[\s,]+/).filter(x=>x);else v=i.value.trim();setP(C,k,v)}
 document.addEventListener('change',e=>{const i=e.target;if(!i.dataset||!i.dataset.k||!C)return;readField(i);markDirty();updateVis();if(i.dataset.k==='halow.channel'||i.dataset.k==='halow.bw')syncChanSel()});
 document.addEventListener('input',e=>{const i=e.target;if(i.dataset&&i.dataset.k&&C&&i.type!=='checkbox'&&i.tagName!=='SELECT'){readField(i);markDirty()}});
 function markDirty(){dirty=true;$('#saveBar').classList.remove('hide')}

@@ -511,11 +511,14 @@ void tud_resume_cb(void) { s_suspended = false; }
 
 void tud_network_init_cb(void) {}
 
-// One datagram from the host: copy it (internal RAM, freed by usbFreeRx when lwIP
-// is done) and hand it to the stack, then ask for the next one.
+// One datagram from the host: copy it (freed by usbFreeRx when lwIP is done) and hand it to the
+// stack, then ask for the next one. The copy goes to PSRAM (1.10.1): frames from a fast host queue in
+// the tcpip thread's mailbox (64 of them) whenever it waits on a slower link (HaLow), and in internal
+// RAM that backlog took all of it (seen: a routed 2.8 MB upload from a router into HaLow).
 bool tud_network_recv_cb(const uint8_t *src, uint16_t size) {
   if (s_netif && size >= 14) {
-    void *b = malloc(size);
+    void *b = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) b = malloc(size);   // no PSRAM
     if (b) {
       memcpy(b, src, size);
       s_rxFrames = s_rxFrames + 1;

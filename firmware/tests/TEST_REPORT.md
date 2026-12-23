@@ -637,3 +637,151 @@ USB and over HaLow, signed changes with confirm and revert): see the server's DE
   GitHub"); the NVS room refusal (NVS was never full); `lat` / `lon` / `fix_s` (no GPS fix indoors); pairing through a
   phone (SegAP) and the management server; the USB-WAN pairing path (no RC32 in usb.mode wan on this bench); the
   Elecrow and RC32-Morse builds on hardware (built only); an AP with 6 stations.
+
+## v1.10.0 (2026-12-23, a pre-release; superseded by v1.10.1)
+
+Phase 2 of signed management (docs/MGMT.md §12): tunnels, signed uploads, `sys.boot`, `sys.remote_admin_from`; the
+loop watchdog; the vendored web server with a safe form parser. **Not run on hardware yet**: the PC's USB hub with the
+four bench boards was in an error state the whole session (no board on USB), the test HaLow network was down from about
+13:30 to 16:50 UTC, and after it came back its AP (rc32-d8ec) was paired with the live management server under a new
+admin password; images are kept unflashed until the coordinator clears it.
+
+- **Builds** (`build.ps1`, the firmware tree of 5e448da): every variant compiled and passed the post-link checks; each
+  image carries `HaLowRouter/1.10.0` and its one board tag. App images (SHA-256): RC32 `d5d9d0c5…628f` (2844672 B),
+  XIAO `9479149a…b4f4` (2716560 B), XIAO Elecrow `bb486be2…3642` (2716608 B), RC32-Morse `b72f2942…e70b`
+  (2781792 B); merged RC32 `bbeec410…6539`, XIAO `b92444b7…a98f`, XIAO Elecrow `9f4c9b1a…18d2`, RC32-Morse
+  `98288a0c…6e94`.
+- **Shared vectors:** `mgmt_ref.py selftest` passes with the new `uploads` section (two signed uploads of a 4096-byte
+  test image); `mgmt selftest` on the unit checks the `ota-confirm` vector too (not run on a unit yet).
+- **Validation parity:** `check_validate_parity.js` 185 of 185 with the 8 new `sys.remote_admin_from` cases (the
+  firmware side, `config check` on a unit, not run yet).
+- **UI smoke** (`ui_smoke.py`, mock): 37 of 38; the new checks pass (the Management card lists the tunnel lease with its
+  counters, Close tunnels posts `/api/mgmt/tunnel/close`, *Only from* posts `sys.remote_admin_from` as a list and shows
+  it again after a reload); the one failure (bignet: the Internet box height) also fails on v1.8.1 and 1.9.
+- **HLRT1 client:** `mgmt_ref.tunnel_connect` / `http_over` against a local stand-in via unit (OK and `ERR token`).
+- **Code review** (a second reader over the whole change) found, and this branch fixed: a pcb allocation in the
+  tunnel handshake that lwIP could satisfy by aborting the very connection being handled (now `tcp_alloc` at the
+  lowest priority: it fails instead); form fields of a failed multipart parse that later requests read as their own
+  arguments (pre-existing, in the core's WebServer); signed-upload arguments read by name, so a form field could stand
+  in for the signed `confirm_s` (now from the query only); a signed upload without a PSRAM buffer streamed to flash
+  before its hash was known (now refused 503); a new lease after an expired one kept the old connections.
+- **Web server parser, host test** (`tests/host/run_host_tests.py --original`, the parser built on the PC with a
+  scripted client and a fake clock): the vendored parser passes 11 of 11 (a complete form; first boundary then closed:
+  gives up in 10 ms; then silent: 400 after the 20 s stall limit; silence in a part header; a close in a text field;
+  lines that never start a part; a trickle ended by the 15-minute deadline; a file part that stops, and the next
+  request reads its own body; a 300 KB JSON body refused before it is read; one cut short). The core's original
+  `Parsing.cpp` fails 9 of the same 11: six requests are still in the parser after an hour of fake time, and the
+  aborted form's `plain` field (`{"stale":1}`) is what the next request reads as its body.
+- **hil.py** has three new `mgmt` tiers for the bench: `tunnel`, `sota` (signed uploads) and `parser` (a multipart
+  body that stops after its first boundary, closed or silent; stalls in a part header and in a field; an aborted form's
+  `plain` field; a 300 KB JSON body; the console and HTTP answering throughout, no restart).
+- **Not tested:** everything on hardware: the tunnel through a via unit, the signed upload and its hash refusals, the
+  flash-write time of a signed image against the 30 s tunnel idle timeout, `sys.boot`, `remote_admin_from` on a unit,
+  the loop watchdog, the parser fixes, and the Elecrow and RC32-Morse images.
+
+## v1.10.1 (2026-12-23)
+
+**The bench failure** (1.10.0, reported by the management-server session): the server's 2,844,672-byte image
+uploaded signed to the AP rc32-d8ec through the tunnel of rc32-ddc4 (the via unit, on the GL-MT1300's USB) stopped
+after 104,828 bytes reached the AP; 41 s later the AP's parser gave up ("upload aborted") and the router's agent got a
+broken pipe. ddc4 afterwards: `heap_min` 34,715 B, under the HaLow RAM guard's 48 KB bulk floor. The same image
+uploaded straight to ddc4 over USB, and live signed calls through the tunnel, worked.
+
+**Cause** (from the code; the bench numbers fit it): the relay acknowledged the fast side's data only as it went on,
+but the fast side (USB) still filled a whole 64 KB receive window, and those frames stayed in their USB driver
+buffers, which are internal RAM (`usbnet.cpp` copies each frame into `malloc`, under the 4 KB PSRAM threshold), while
+they waited; and toward HaLow lwIP could push its whole 64 KB send buffer into the HaLow driver at once, a driver packet
+in internal RAM per segment. Together that is well over the ~100 KB the via unit has free: the guard dropped bulk HaLow
+frames, lwIP retransmitted on doubling timeouts, and after 30 s without progress the relay's idle timeout cut both
+sides.
+
+**Fix:** what waits in the relay is copied into a PSRAM pbuf (the driver buffer is freed at once), and at most
+8 segments (11,680 B) are queued toward the far side unacknowledged. Port forwards share the relay and get the same
+toward their LAN host. `sys.mgmt.tunnel.refused_by` counts refusals per code.
+
+- **Host test** (`tests/host/run_host_tests.py`, the relay on a fake lwIP, a model of a HaLow link that drops frames
+  once more than 24 KB is queued and then recovers only through doubling retransmission timeouts): 2.8 MB from a fast
+  side through a 45 KB/s link arrive in order in 63 s, the reply comes back and both sides close; at most 11,680 B
+  queued toward the slow side and one frame of driver buffer held; the same with a quarter of `tcp_write` calls
+  refused; 300 KB over a 3 KB/s link (100 s, never idle 30 s). 1.10.0's relay in the same model holds 66,990 B of
+  driver buffers and is cut by the idle timeout after 31.5 s, as on the bench. Parser tests: 11 of 11, as for 1.10.0.
+- **hil.py** tier `tunnel` now also sends a 2 MB body through the tunnel to the destination's `/api/ota` (signed with
+  the via unit's key, so answered 401 only after the whole body) and checks `refused_by`.
+**Second bench report: an AP under the guard.** rc32-d8ec (1.10.0, RC32 HaLow AP with three stations, Wi-Fi AP and
+client on, paired, tunnel listener up): `mem.int_free` 47,255 B (under the 48 KB bulk floor: `halow_tx_dropped_lowmem`
+1822), the stations' signed status reads behind it timing out now and then. On 1.9.0 the same AP measured 59 KB free
+with two stations (above). 1.10.0's own share: the loop watchdog's task (3 KB stack and its control block, about
+3.4 KB) and the tunnel tables in static RAM (connections 1,696 B, allowed list 192 B, leases 64 B, the signed upload's
+state 236 B): about 5.6 KB. The rest of the gap is the third station and the Wi-Fi client. `int_min` 10 KB and the
+driver's RX allocation failures fit a TLS session (mbedTLS allocates in internal RAM here), i.e. the GitHub download
+of the 1.10.0 rollout, not the steady state.
+
+**Fix (1.10.1):** the loop watchdog checks from an esp_timer callback (no task); the tunnel tables are made in PSRAM by
+the first listen or lease, and its 500 ms sweep runs only while a lease or a connection exists; the client registry
+(3 KB) and the `<name>.lan` tables (6 KB), the DNS proxy's buffers (3 KB) and the port-forward tables (1.7 KB, only
+with rules) moved to PSRAM. RC32 build: `.dram0.bss` 96,984 B to 81,168 B (static internal RAM 116.3 KB to 100.7 KB),
+plus the watchdog task's ~3.4 KB at run time: about 19 KB more free internal RAM than 1.10.0, about 13 KB more than
+1.9.0. The guard's floors are unchanged (see the coordinator report).
+
+- **Builds** (3476a5a): every variant passed its post-link checks; each image carries `HaLowRouter/1.10.1` and its one
+  board tag. App images (SHA-256): RC32 `21c012d2…f150` (2845632 B), XIAO `f63a819c…cb1d` (2717488 B), XIAO Elecrow
+  `e80cb99e…5610` (2717536 B), RC32-Morse `419200e2…31cb` (2782656 B). Host tests: relay 7 of 7, parser 11 of 11.
+- On hardware: see the bench runs below.
+
+## Bench runs of 1.10.0 and 1.10.1, 2026-12-23 (with the SegAP management server)
+
+Bench: a private HaLow network, AP rc32-d8ec (RC32, Wi-Fi AP, three stations) and the stations rc32-ddc4 (on a
+GL-MT1300's USB, the server's way in), xiao-44f8 and rc32-dd60; all paired with the management server, which works
+through the router's agent (segapd 0.7.0-1).
+- **1.9.0 to 1.10.0:** ddc4 by its web upload from the router (Basic `/api/ota`, 27.7 s, `confirm_s` 600, kept);
+  d8ec, 44f8 and dd60 by the server's rollout from the GitHub pre-release (installed with force: not the newest stable
+  release), one at a time, the stations first and the AP last, each kept once back healthy (363 s in all).
+- **caps, `sys.boot`:** `caps.mgmt.tunnel` and `ota` true; the server tells a restart by the boot id.
+- **Tunnel:** the AP reached through ddc4's tunnel (the lease from the router's USB address); live signed calls 0.3 s.
+- **Signed upload:** the server's image to ddc4 over USB (about 46 s with the hand-over to the router), kept; a
+  reinstall of the running version followed by its boot id.
+- **Parser** (ddc4, 1.10.0): a multipart request stopped after its first boundary and closed: the unit answered 2 s
+  later; the same kept open and silent: 400 after the 20 s stall limit, another request answered meanwhile (after
+  17 s); the console answered throughout. (1.9 froze in both cases until a power cycle.)
+- **Found on 1.10.0, fixed in 1.10.1:** the signed upload through the tunnel to the AP stopped after 104,828 B (above).
+  With 1.10.1 on the via unit: 2.84 MB through the tunnel to the AP in about 45 s, ddc4's `int_min` stayed at
+  58.8 KB, no HaLow frame dropped.
+- **Found on 1.10.0, fixed in 1.10.1:** the AP under the guard (above): pings of 1000 B and more from the router to
+  the stations (through the AP) were all lost while small ones passed, and the stations' larger answers (status, log,
+  configuration) timed out. On 1.10.1 the AP idles at 67.7 KB free with three stations (Wi-Fi AP only); every packet
+  size reaches the stations; live configuration reads of all four units took 0.4-1.7 s. While it relays a bulk upload
+  to a station it still dips under the floor (`int_min` about 37 KB): the upload is slower but completes.
+- **1.10.1 on all four** from the server's images: ddc4 over USB, the AP through the tunnel, 44f8 and dd60 over two
+  HaLow hops (43.6 s and 78 s). dd60 needed a restart first: on 1.10.0, after an hour up, its `int_min` was 4-10 KB and
+  three uploads timed out.
+- **Not run on hardware:** `sys.remote_admin_from` on a unit (the change sent to dd60 went unconfirmed while its link
+  was failing), the loop watchdog (never triggered), the Elecrow and RC32-Morse images.
+
+**Third bench report: a restart nobody recorded.** rc32-ddc4 (1.10.1 of 3476a5a, the station on the router's USB that
+forwards all the router's traffic into HaLow) restarted by itself at 19:25:33, about 90 s after a routed 2.8 MB upload
+through it to rc32-dd60 failed; `sys.last_restart` `{"cause":"software","uptime_s":null}`, reset reason 3 (SW), the
+previous boot's log lost. The loop watchdog was not it: it writes its record (`loop_stuck`, `where`) into RTC memory
+before `esp_restart()`, and the next boot reads that back; a SW reset without a record was, by the firmware's own
+account, an assert in the HaLow driver (MMOSAL asserts print a backtrace, wait 1 s and call `esp_restart()`), the only
+other caller of `esp_restart()` (the driver's own record of the failure, `preserved_failure_info`, is zeroed at boot in
+this build). The routed path from USB to HaLow runs in the tcpip thread, never in the loop task, so it could not have
+held the loop; but it could empty internal RAM: every frame from the USB host was copied into internal RAM, and while
+the tcpip thread waited on the HaLow link (up to 20 ms a frame) the frames queued in its mailbox, up to 64 of them,
+about 96 KB: more than the unit has. Driver allocations then fail, and the HaLow driver asserts.
+
+**Fix (1.10.1, second round):** USB frames are received into PSRAM; the HaLow driver's assert handler is wrapped
+(`--wrap=mmosal_impl_assert`) to record `halow_assert` with the driver's file id and line; every other `esp_restart()`
+without a record is recorded as `software` with the task that called it (a shutdown handler); the last 1.5 KB of the
+log is kept in RTC memory and printed at the start of the next boot. Builds (e5c02c9), app images (SHA-256): RC32
+`db597fb8…bfa7` (2847248 B), XIAO `9ba87ca8…a91d` (2719072 B), XIAO Elecrow `89940bff…70b1` (2719104 B), RC32-Morse
+`0469f35d…08f4` (2784192 B); every post-link check passed, the assert wrap included.
+
+**On the bench (the e5c02c9 build, the one released):** all four units installed it from the server's images (ddc4
+over USB, the AP through ddc4's tunnel, the two stations routed through ddc4 over two HaLow hops). Through both routed
+2.7-2.8 MB uploads ddc4's `int_min` stayed at 84 KB (34 KB on the earlier build) with no HaLow frame dropped, and no
+unit restarted by itself. The XIAO's upload answer was lost on the way (it restarted onto the image first; the
+management server now checks the unit in that case) and the image was kept. A reboot from the server is recorded as
+`{"cause":"reboot","uptime_s":231}` and the next boot's log starts with the previous boot's last lines ("the last
+lines before this restart (reset reason 3)"). The first boot after the update from the earlier 1.10.1 build reported
+`software` (that build's record is not read back by this one): once, on the upgrade.
+

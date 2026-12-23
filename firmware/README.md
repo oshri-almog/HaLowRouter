@@ -495,7 +495,11 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/dnsproxy.*` | lwIP raw-UDP DNS forwarder with local names |
 | `HaLowRouter/clients.*` | client registry (leases, DHCP hostnames, Wi-Fi/HaLow associations, ARP), the client-list sharing protocol (UDP 5356), `/api/clients` and the `<name>.lan` table |
 | `HaLowRouter/dhcpkeep.*` | keeps each device's DHCP address across restarts (NVS table, edits the ESP-IDF DHCP server's lease list) |
-| `HaLowRouter/webui.*` | WebServer routes, auth, OTA, ping |
+| `HaLowRouter/webui.*` | WebServer routes, auth, OTA (also signed uploads), ping |
+| `HaLowRouter/mgmt.*`, `mgmtstore.*`, `cfgsafe.*` | signed management: key, nonces, signatures, pairing, secret fields; the key's flash records; rev and commit-confirm |
+| `HaLowRouter/tunnel.*` | management tunnels (1.10): leases, the `HLRT1` handshake, allowed destinations, counters |
+| `HaLowRouter/loopwd.*` | loop watchdog (1.10): restarts a unit whose loop task is stuck, cause `loop_stuck` with the module |
+| `HaLowRouter/tcprelay.*` | the raw-lwIP TCP splice with `tcp_recved` backpressure shared by the port forwards and the tunnels |
 | `HaLowRouter/logbuf.*` | 8 KB ring-buffer log shown in the UI |
 | `HaLowRouter/halow_if.h`, `board.h` | selects the HaLow backend (Heltec `HaLow` or Morse `HalowM`) and the board (RC32 / XIAO); first include of every file that touches lwIP |
 | `HaLowRouter/halow_morse.*` | Morse backend: HaLow station on the Morse Micro driver libraries (`mmwlan`/`mmipal`), its own task, crash-loop guard, scan |
@@ -518,6 +522,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/netstats.*` | traffic counters per interface (`ethernet_input` / `ethernet_output` wraps) and CPU load (a 1 kHz timer sampling each core); status `traffic` and `cpu` |
 | `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
 | `boards/xiao-elecrow/` | variant header (pin map) for the Elecrow HaLow module; partition table and BCF come from `boards/xiao/` (`build.ps1 -Board xiao -XiaoModule elecrow`) |
+| `libraries/HLR_WebServer/` | the core's WebServer (Arduino-ESP32 3.0.7) with a form parser that gives up on a client that leaves or stalls, and no stale form fields (see its README) |
 | `libraries/TinyUSB_HaLow/` | vendored, pruned TinyUSB (pinned commit, see its README) |
 | `web/index.html` | the web UI |
 | `tools/embed_web.py` | gzips the UI into a C header |
@@ -525,6 +530,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `tools/build_demo.py` | builds the GitHub Pages UI demo (`docs/demo/index.html`) from `web/index.html`; the simulated router is in `docs/demo/*.js`. Run it after every UI change |
 | `tools/screenshots.py` | regenerates `docs/screenshots/` from the mock server (needs `pip install playwright` and Edge or Chrome) |
 | `tools/ui_smoke.py` | Playwright smoke test of the mesh gateway UI against the mock server's `--mesh` worlds (same requirements as screenshots.py) |
+| `tests/host/` | host tests (no board): the TCP relay on a fake lwIP, the web server's request parser with a scripted client (`python tests/host/run_host_tests.py`) |
 | `tools/console.py` | sends one serial-console command and prints the reply |
 
 ## Online firmware update
@@ -649,9 +655,10 @@ records in flash), `cfgsafe.cpp` (rev, commit-confirm), `fwupdate.cpp` (firmware
   `fw_pending_verify`). `GET /api/fwup` adds `pending_verify`, `remaining_s`, `verify` and `verify_note`.
   `POST /api/fwup/install?version=&force=1&confirm_s=` (force and confirm_s for signed or LAN callers)
   reinstalls or downgrades from the release channel; a web upload takes `?confirm_s=` too.
-- **Status:** `sys.caps.mgmt` (`api`, `sign`, `enc`, `confirm`, `check`, `rev`, `mask`, `fw_verify`, and
-  `tunnel` false: the tunnel is Phase 2), `sys.mgmt` (`paired`, `kid`, `auth_fail`, `last_ok_s`, `fm`,
-  `parent_pair`), `sys.config_pending`, `sys.restart_pending`, `sys.rev`, `sys.halow_default_creds`. The
+- **Status:** `sys.caps.mgmt` (`api`, `sign`, `enc`, `confirm`, `check`, `rev`, `mask`, `fw_verify`; from 1.10
+  `tunnel` and `ota` true), `sys.mgmt` (`paired`, `kid`, `auth_fail`, `last_ok_s`, `fm`, `parent_pair`; from
+  1.10 `tunnel`), `sys.config_pending`, `sys.restart_pending`, `sys.rev`, `sys.halow_default_creds`, from 1.10
+  `sys.boot`. The
   client-sharing record gains `fm` (factory MAC), `mg` (1 capable, 2 paired) and, with a GPS position,
   `lat` / `lon` / `fix_s`; `/api/clients` units show them (`"v"` stays 1).
 - **Web UI:** System → **Management server** (paired, key id, last signed request, the parent-pairing
@@ -659,7 +666,52 @@ records in flash), `cfgsafe.cpp` (rev, commit-confirm), `fwupdate.cpp` (firmware
   *Open network* boxes (the LoRa link key a *from HaLow* button); the **Keep these settings?** and *new firmware on trial*
   banners.
 - **Console:** `mgmt` (state), `mgmt pair <server pub hex>`, `mgmt unpair`, `mgmt arm`, `mgmt selftest`,
-  `config export`, `update confirm`.
+  `mgmt tunnel` (1.10: the tunnel counters), `mgmt tunnel close` (every lease), `config export`, `update confirm`.
+
+**Phase 2 (1.10, [docs/MGMT.md §12](../docs/MGMT.md)): tunnels and signed uploads.**
+
+- **Tunnels** (`tunnel.cpp`, `caps.mgmt.tunnel`): some units cannot be reached by address from the agent (the phone
+  or router running SegAP) that a unit is plugged into: a NAT'd HaLow LAN ("RC32 is the router"), a USB RC32 with
+  other uplinks or that is a mesh gateway, a USB RC32 that is itself a station managing the unit above it. The unit
+  on the agent's USB (the via unit) then opens the TCP connection itself and splices the bytes. A signed
+  `POST /api/mgmt/tunnel {"ttl_s":60..600}` (default 300) gives the caller's address a lease:
+  `{"ok":true,"port":8080,"token":"<32 hex>","ttl_s":300,"max_conns":4,"expires_s":300}`. The listener is up while
+  the unit is paired, on the first free port of 8080-8089 (a TCP port forward may hold 8080), so a stale lease (also
+  after a restart) is answered `ERR token` rather than refused.
+  The opener connects to that port from the lease's address and sends `HLRT1 <token> <dest-ip> <dest-port>\r\n`
+  (at most 128 bytes, within 5 s); the unit answers `HLRT1 OK\r\n` and splices, or
+  `HLRT1 ERR <code> <text>\r\n` and closes: `token` (no lease for this address, expired, wrong token, malformed
+  line), `dest` (not port 80 of a unit in this unit's clients tree or of its HaLow uplink's gateway; never one of
+  its own addresses), `busy` (4 on this lease, 8 in all), `memory` (below the HaLow RAM guard's bulk floor of free
+  internal RAM, or under 1 MB of PSRAM free), `connect` (the destination did not accept within 4.5 s, refused, no
+  route). One lease per address (a new one replaces it and closes its connections), at most 2; a lease that runs
+  out ends no connection already open; `POST /api/mgmt/tunnel/close` (signed) ends the caller's lease and its
+  connections, and from a LAN admin (Basic) every lease, as does unpairing or a re-key. A spliced connection is
+  the port forwards' relay (`tcprelay.cpp`: `tcp_recved` backpressure; from 1.10.1 what waits is kept in PSRAM and
+  at most 8 segments are queued toward the destination, so a fast opener cannot starve the HaLow link of internal
+  RAM) with a 30 s idle timeout; its pcbs have the
+  lowest lwIP priority, so the web server's connections come first when lwIP runs short. The token is compared in
+  constant time and never logged. Refusals of a lease: 403 (unsigned), 400 (bad `ttl_s`), 503 with `code`
+  `memory`, `busy` (2 other openers hold a lease) or `listen` (no port free). `sys.mgmt.tunnel`: `leases`,
+  `conns` (open now), `refused` and, from 1.10.1, `refused_by` (per `ERR` code), `bytes_in` (opener to destination), `bytes_out`, `opened`, `port` (0: no
+  listener: unpaired) and `list` (`from`, `expires_s`, `conns` per lease); the Management card shows them, with **Close
+  tunnels**.
+- **Signed uploads** (`caps.mgmt.ota`): `POST /api/ota?size=<bytes>&sha256=<64 hex>[&confirm_s=60..900]` with
+  `X-HLR-Auth`, the image as the file part of `multipart/form-data`. The signature covers the method, the path and
+  the query as usual, with fields 5-7 fixed: `multipart/form-data` (the boundary is not signed), `0` and the
+  `sha256` argument. It is checked when the file part starts (the query only; 400 `canonical` without a valid
+  `size` and lower-case `sha256`); the image is received into PSRAM and hashed as it arrives, and written to flash
+  only when its length is `size` and its SHA-256 `sha256`, else 400 `{"ok":false,"error":"image hash mismatch"}`
+  and nothing is erased or switched. Every answer after the signature is signed: 200 `firmware updated` (restart
+  1.5 s later, the image then on trial as above), 400 (`confirm_s`, larger than the OTA partition, missing
+  `X-Requested-With`), 403 (Host), 409 (`fw_pending_verify`, `pending_confirm`, an online update running), 503 (no
+  PSRAM buffer for the image: a signed image is never streamed to flash before its hash is known), 500
+  `update failed: ...` (not an ESP32 image, wrong board, the image check). The unsigned LAN upload is unchanged.
+- **`sys.boot`** in `/api/status`: the boot id of `GET /api/mgmt`, so a signed status read (all a tunnel carries)
+  notices a restart.
+- **`sys.remote_admin_from`**: up to 8 CIDRs (`"a.b.c.d/n"`, or `"a.b.c.d"` for one host; the host bits are
+  dropped) that remote admin is limited to; `[]` (the default) = from everywhere, as before. LAN hosts, the USB
+  host and signed requests are never limited by it. System → Remote administration → *Only from*.
 
 ## Stable DHCP addresses
 
@@ -1161,6 +1213,25 @@ is allowed.
   the station, `down_restarts` its restarts in a row. The console command `halowtest stall` (Heltec
   HaLow backend) switches the station off without telling the firmware, to test this. With BASEs
   listed (`halow.bases`) the BASE selector does this instead.
+- **Loop watchdog** (1.10, `loopwd.cpp`): the web server, the console and most housekeeping run in one
+  task that no hardware watchdog watches, so a call there that never returns left a unit that still
+  routed and answered ping but whose web API and console were dead until a power cycle (seen once on an
+  RC32 HaLow station with no AP to join, about 3 minutes after a boot, when the no-link re-association
+  above is due). Now the loop marks each module it runs; when it has not moved for 180 s (checked from an
+  esp_timer callback, no task of its own) the unit restarts with `sys.last_restart` cause `loop_stuck` and
+  `where` the module it was stuck in (`net`, `web`, `console`, ...). A firmware upload in progress counts
+  as moving.
+- **Internal RAM** is what the HaLow RAM guard (below) watches, and an AP with stations, its Wi-Fi AP and a
+  Wi-Fi uplink has the least of it. From 1.10.1 the larger tables of the firmware's own that need no
+  internal RAM live in PSRAM: the client registry and `<name>.lan` tables, the DNS proxy's buffers, the
+  port-forward and tunnel tables (made only when used), and the frames received from the USB host. Static
+  internal RAM on the RC32 build is 100.7 KB (1.10.0: 116.3 KB).
+- **Why it restarted** (`sys.last_restart`): `cause` is the firmware's own reason for a restart it made (`reboot`,
+  `config`, `ota`, `halow_wd`, `halow_down`, `config_revert`, `fw_rollback`, `loop_stuck` with `where`, ...), from
+  1.10.1 `halow_assert` (an assert in the HaLow driver, with its `fileid` and `line`) and `software` with the `task`
+  for any other `esp_restart()`; otherwise the chip's reset reason (`power-on`, `panic`, `watchdog`, `brownout`, ...). The log's
+  last 1.5 KB is kept in RTC memory too, and after any restart but a power-on the new log starts with it ("log: the
+  last lines before this restart").
 - **HaLow DTIM** is limited to 1: DTIM 3 caused 85-100% loss for traffic forwarded to stations in
   testing (Morse AP power-save buffering).
 - **Applying a config** writes it to flash and reboots. With the API's `?apply=0` it is only saved, and

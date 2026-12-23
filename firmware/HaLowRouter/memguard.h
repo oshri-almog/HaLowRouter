@@ -31,3 +31,8 @@ void memguardTxHold(bool on);     // while on, new HaLow TX data frames are refu
 void memguardJson(cJSON *obj);    // fills the status "mem" object
 bool memguardChanged();           // counters changed since the last call (debug logging)
 void memguardLog();               // one log line with the counters
+// Admission of optional work that holds buffers (a management tunnel lease or connection, tunnel.h):
+// false below the bulk HaLow TX floor of free internal RAM (HLR_MG_TX_FLOOR, so a tunnel never opens
+// where HaLow data would already be refused), or with PSRAM fitted under 1 MB of it free (lwIP's
+// buffers live there). Any task.
+bool memguardTunnelRoom();

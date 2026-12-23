@@ -176,7 +176,10 @@ struct Dev {
   char host[CLIENT_HOST_MAX + 1];
 };
 
-static Dev s_reg[REG_MAX];
+// In PSRAM (3 KB, 1.10.1: internal RAM is an AP's scarcest), made by a static initialiser, before
+// setup() and any task that notes a lease; internal RAM only if PSRAM is not up then
+static Dev *const s_reg = (Dev *)psAlloc(sizeof(Dev) * REG_MAX);
+static const size_t REG_BYTES = sizeof(Dev) * REG_MAX;
 static Dev *s_regSnap;   // loop-task copy (PSRAM)
 static portMUX_TYPE s_regMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -987,7 +990,7 @@ static void buildMerged(bool withUp, uint32_t now) {
 
   // our own devices
   portENTER_CRITICAL(&s_regMux);
-  memcpy(s_regSnap, s_reg, sizeof(s_reg));
+  memcpy(s_regSnap, s_reg, REG_BYTES);
   portEXIT_CRITICAL(&s_regMux);
   for (int i = 0; i < REG_MAX && s_mdn < M_DEV; i++) {
     const Dev &r = s_regSnap[i];
@@ -1460,8 +1463,9 @@ struct DnsEnt {
   uint32_t ip, ageS;
   uint8_t prio;   // 1 = router unit name, 0 = device hostname
 };
-static DnsEnt s_dnsA[DNS_MAX], s_dnsB[DNS_MAX];
-static DnsEnt *s_dnsTab = s_dnsA;   // read by the tcpip thread
+// the two tables (6 KB) in PSRAM, made by clientsBegin (1.10.1: internal RAM is an AP's scarcest)
+static DnsEnt *s_dnsA = nullptr, *s_dnsB = nullptr;
+static DnsEnt *s_dnsTab = nullptr;   // read by the tcpip thread (s_dnsN entries)
 static int s_dnsN = 0;
 static portMUX_TYPE s_dnsMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -1488,6 +1492,7 @@ static void dnsAdd(DnsEnt *t, int &n, const char *name, uint32_t ip, uint32_t ag
 // ancestors (through our WAN / their NAT), the ancestors themselves and our
 // direct children. Devices behind a downstream unit's NAT are not answered.
 static void rebuildDns(uint32_t now) {
+  if (!s_dnsA) return;
   buildMerged(true, now);
   DnsEnt *t = s_dnsTab == s_dnsA ? s_dnsB : s_dnsA;
   int n = 0;
@@ -1554,6 +1559,25 @@ int clientsNetworkCounts(int *devices, char (*names)[24], int maxNames) {
   if (devices) *devices = s_mdn;
   for (int k = 0; names && k < s_mun && k < maxNames; k++) scpy(names[k], 24, s_mu[k].u.name);
   return s_mun;
+}
+
+int clientsUnitAddrs(uint32_t *out, int max) {
+  if (!s_mu) return 0;
+  buildMerged(true, millis());
+  int n = 0;
+  auto add = [&](uint32_t ip) {
+    if (!ip || ip == 0xFFFFFFFF) return;
+    for (int i = 0; i < n; i++) if (out[i] == ip) return;
+    if (n < max) out[n++] = ip;
+  };
+  for (int k = 0; k < s_mun; k++) {
+    const URec &u = s_mu[k].u;
+    if (!s_mu[k].self) add(u.ip);
+    if (u.parent[0] && mUnitFind(u.parent) >= 0) add(u.gw);   // that unit's parent, as it reaches it
+  }
+  for (int i = 0; i < s_mdn; i++)
+    if (s_md[i].router) add(s_md[i].d.ip);   // a unit as a client of another (or of this) unit
+  return n;
 }
 
 String clientsJson(bool watch) {
@@ -1649,7 +1673,9 @@ String clientsJson(bool watch) {
 // ---------------------------------------------------------------------------
 
 void clientsBegin() {
-  s_regSnap = (Dev *)psAlloc(sizeof(s_reg));
+  s_regSnap = (Dev *)psAlloc(REG_BYTES);
+  s_dnsA = (DnsEnt *)psAlloc(sizeof(DnsEnt) * DNS_MAX * 2);   // no table: no <name>.lan answers
+  s_dnsB = s_dnsA ? s_dnsA + DNS_MAX : nullptr;
   s_mu = (MUnit *)psAlloc(sizeof(MUnit) * M_UNITS);
   s_md = (MDev *)psAlloc(sizeof(MDev) * M_DEV);
   if (!s_regSnap || !s_mu || !s_md) {
@@ -1710,7 +1736,7 @@ void clientsLoop() {
   // USB host among them); before the REPORT, so it carries this second's results
   if (linkProbeWant(now)) {
     portENTER_CRITICAL(&s_regMux);
-    memcpy(s_regSnap, s_reg, sizeof(s_reg));
+    memcpy(s_regSnap, s_reg, REG_BYTES);
     portEXIT_CRITICAL(&s_regMux);
     for (int i = 0; i < REG_MAX; i++) {
       const Dev &d = s_regSnap[i];

@@ -1,5 +1,83 @@
 # Changelog
 
+## v1.10.1 (2026-12-23)
+
+### Fixed
+- **A firmware upload through a management tunnel died after about 100 KB** (1.10.0, bench: the server's image to the
+  AP through the station on a router's USB). The via unit's relay let the fast side (USB) run a whole TCP window ahead
+  of the slow one (HaLow), and two things then ate its internal RAM: the received USB frames, which stayed in their
+  driver buffers (internal RAM) while they waited, about 64 KB of them; and up to a whole 64 KB send buffer pushed into
+  the HaLow driver at once, every segment a packet in internal RAM until it is on the air. Free internal RAM fell under
+  the HaLow RAM guard's floor (34 KB seen), bulk HaLow frames were dropped, lwIP's retransmission timer backed off past
+  the relay's 30 s idle timeout and the connection was cut. Now what waits in the relay is copied to PSRAM, and at
+  most 8 segments (11.7 KB) are queued toward the far side unacknowledged. The port forwards use the same relay and
+  get the same fix toward their LAN host (an AP forwarding to a HaLow station had the same weakness). A host test
+  (`tests/host`) runs the relay on a fake lwIP: 2.8 MB from a fast side to a slow, lossy-when-overfilled link get
+  through in order; 1.10.0's relay in the same model is cut by the idle timeout.
+
+- **An AP sat under the HaLow RAM guard's floor and dropped HaLow traffic** (1.10.0, bench: an RC32 HaLow AP with
+  three stations and the Wi-Fi AP and client on, `mem.int_free` 47 KB under the 48 KB bulk floor, the stations' status
+  reads timing out now and then). 1.10.0 had taken about 5.6 KB more internal RAM than 1.9 (the loop watchdog's task
+  and stack, the tunnel tables), on units that were already close. 1.10.1 gives back about 19 KB: the loop watchdog
+  runs from the esp_timer task, the tunnel tables are made in PSRAM on the first listen or lease, and the port-forward
+  tables (only with rules), the DNS proxy's buffers, the client registry and the `<name>.lan` tables moved to PSRAM
+  too (static internal RAM 116.3 KB to 100.7 KB on the RC32 build). The tunnel's 500 ms sweep runs only while a lease
+  or a connection exists.
+- **A unit forwarding a fast host's traffic into HaLow could run out of internal RAM and restart** (bench: the station
+  on a router's USB, a routed 2.8 MB upload to a station behind the AP, a restart with no recorded cause). Every frame
+  from the USB host was copied into internal RAM, and while the tcpip thread waited on the slower HaLow link up to 64
+  of them queued in its mailbox, close to 100 KB. USB frames now go to PSRAM.
+- **Restarts nobody recorded are named.** An assert in the HaLow driver (MMOSAL) restarts through `esp_restart()`, which
+  left `sys.last_restart` at `"software"` with nothing else. Now it records `halow_assert` with the driver's `fileid`
+  and `line`, and any other unrecorded `esp_restart()` records `"software"` with the `task` that called it and
+  `uptime_s`. The BASE selector's crash guard counts both as crashes, as before.
+
+### Added
+- `sys.mgmt.tunnel.refused_by`: the refusals counted per `HLRT1 ERR` code (`token`, `dest`, `busy`, `memory`,
+  `connect`).
+- **The last log lines survive a restart.** The log's last 1.5 KB is also kept in RTC memory, which a software restart,
+  a panic or a watchdog reset keep (not a power-on): the next boot starts its log with "log: the last lines before
+  this restart", then those lines. The loop watchdog, the HaLow assert record and an unrecorded restart add a line
+  there too.
+
+## v1.10.0 (2026-12-23)
+
+Phase 2 of signed management ([docs/MGMT.md §12](docs/MGMT.md)).
+
+### Added
+- **Management tunnels** (`sys.caps.mgmt.tunnel`). The unit on an agent's USB (a SegAP phone or router) opens TCP
+  connections to other units for the management server, for units the agent cannot reach by address (a NAT'd HaLow
+  LAN, an RC32 with other uplinks or that is a mesh gateway, an RC32 that is itself a station managing the unit
+  above it). A signed `POST /api/mgmt/tunnel` gives the caller's address a lease (port, token, 60-600 s); the agent
+  connects to that port, sends `HLRT1 <token> <dest-ip> 80`, and after `HLRT1 OK` the unit splices the bytes with
+  the port forwards' relay (backpressure, 30 s idle timeout), or answers `HLRT1 ERR token|dest|busy|memory|connect`.
+  Destinations: port 80 of the units in its clients tree and of its HaLow uplink's gateway only. One lease per
+  address, 2 at once, 4 connections per lease, 8 in all; refused below the HaLow RAM guard's floor.
+  `POST /api/mgmt/tunnel/close` (signed: the caller's lease; LAN admin: every lease). Counters in
+  `sys.mgmt.tunnel`; the Management card lists the leases and has **Close tunnels**; console `mgmt tunnel [close]`.
+- **Signed firmware upload** (`sys.caps.mgmt.ota`): `POST /api/ota?size=&sha256=[&confirm_s=]` signed by the
+  management server, the image as multipart file; the unit hashes the image as it arrives and switches images only
+  if its length and SHA-256 are the signed ones (else 400 `image hash mismatch`, nothing written). The reply is
+  signed; the image then boots on trial as in 1.9. The shared vectors gain an `uploads` section.
+- **`sys.boot`** in `/api/status`: the boot id of `GET /api/mgmt`, so a signed status read notices a restart.
+- **`sys.remote_admin_from`**: up to 8 CIDRs that remote admin is limited to (empty: everywhere, as before).
+  System → Remote administration → *Only from*.
+
+### Fixed
+- **A multipart request that stopped half-way froze the web server and the console** (pre-existing, from the core's
+  WebServer): a client that sent a `multipart/form-data` request's headers and first boundary, then closed or went
+  silent, kept the web server's parser waiting for good, also before any login; and a form that did not complete
+  left its fields for the next request to find. The web server is now a vendored copy
+  (`firmware/libraries/HLR_WebServer`) whose parser checks the connection, a 20 s stall limit and a deadline for the
+  whole body, answers 400 and keeps nothing; bodies that are not forms are limited to 256 KB.
+- **A unit whose loop task got stuck stayed half alive.** It still routed and answered ping, but its web API and
+  console were dead until a power cycle (seen on an RC32 HaLow station with no AP to join, about 3 minutes after a
+  boot). A loop watchdog now restarts it after 180 s, with `sys.last_restart` cause `loop_stuck` and `where`, the
+  module it was stuck in.
+
+### Changed
+- The port forwards' TCP relay moved to `tcprelay.cpp` (unchanged, shared with the tunnels).
+
 ## v1.9.0 (2026-12-23)
 
 ### Added

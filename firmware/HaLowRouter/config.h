@@ -5,9 +5,10 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.9.0"
+#define FW_VERSION "1.10.1"
 
 #define MAX_PORT_FORWARDS 16
+#define MAX_REMOTE_FROM 8   // sys.remote_admin_from entries
 #define HLR_BASES 4                        // BASEs a HaLow client can list (halow.bases)
 #define HALOW_DEFAULT_SSID "HaLowRouter"   // the factory HaLow network
 #define HALOW_DEFAULT_PASS "halowrouter"
@@ -231,6 +232,10 @@ struct SysCfg {
   bool autoUpdate;      // install new stable releases from GitHub by itself (fwupdate.cpp)
   uint8_t updateHour;   // ... at a random minute of this local hour (0-23)
   bool mgmtParentPair;  // signed management: the parent may pair this unit from the uplink side (mgmt.h)
+  // sys.remote_admin_from (1.10): remote admin only from these CIDRs; none = from everywhere
+  uint8_t raFromN;
+  uint32_t raFromNet[MAX_REMOTE_FROM];   // network order, host bits clear
+  uint8_t raFromBits[MAX_REMOTE_FROM];   // prefix length 0-32
 };
 
 struct RouterConfig {
@@ -304,6 +309,8 @@ const char *wanIfLabel(WanIf w);                           // "Ethernet" / "Wi-F
 bool configParseMac(const char *s, uint8_t out[6]);   // strict "AA:BB:CC:DD:EE:FF", unicast
 int configHalowBases(const RouterConfig &c);          // BSSIDs listed in halow.bases
 bool configHalowDefaultCreds(const RouterConfig &c);  // the HaLow SSID or password is the factory one
+// peer (network order) may use remote admin: sys.remote_admin_from is empty or lists a CIDR holding it
+bool configRemoteAdminFrom(const RouterConfig &c, uint32_t peer);
 // The shortest WAN watchdog (minutes) other than off that a HaLow client with BASEs listed may
 // use: max(5, ceil((fail_s + 110) / 60)), because a move between BASEs can take that long
 int configBaseWdMinMinutes(const RouterConfig &c);

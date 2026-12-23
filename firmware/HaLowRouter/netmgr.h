@@ -78,9 +78,12 @@ void netUsbLinkChanged(bool up);
 
 // Restart the router, recording why (status sys.last_restart after the restart)
 enum RestartCause : uint8_t { RST_NONE, RST_HALOW_WD, RST_WAN_WD, RST_CONFIG, RST_REBOOT, RST_FACTORY, RST_OTA, RST_DFU, RST_MESH_REPEER,
-                              RST_HALOW_DOWN, RST_CONFIG_REVERT, RST_FW_ROLLBACK, RST_COUNT };
+                              RST_HALOW_DOWN, RST_CONFIG_REVERT, RST_FW_ROLLBACK, RST_LOOP_STUCK, RST_HALOW_ASSERT,
+                              RST_UNRECORDED, RST_COUNT };
 void netRestart(uint8_t cause);
 void netRestartRecord(uint8_t cause);   // the record only, right before a restart made elsewhere (usbnet)
+// the same with where it happened (the loop watchdog's module, loopwd.h: sys.last_restart.where)
+void netRestartRecordWhere(uint8_t cause, uint8_t where);
 uint8_t netLastRestartCause();          // the record this boot started from (RST_NONE: none)
 
 // HaLow station driver calls for the BASE selector (basesel.cpp), loop task: made directly on

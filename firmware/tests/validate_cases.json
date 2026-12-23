@@ -175,5 +175,13 @@
   ["parent pairing off (1.9)", {"sys": {"mgmt_parent_pair": false}}, null, {"via": "check", "board": "*", "backend": "*"}],
   ["Wi-Fi client open with a password (1.9)", {"wifi": {"sta_open": true, "sta_pass": "longenough1"}}, "wifi.sta_open is true but wifi.sta_pass is set"],
   ["LoRa link key cleared with a key beside it (1.9)", {"lora": {"link": {"key_clear": true, "key": "longenough1"}}}, "lora.link.key_clear is true but lora.link.key is set"],
-  ["LoRa link key back to derived (1.9)", {"lora": {"link": {"key_clear": true}}}, null, {"via": "check"}]
+  ["LoRa link key back to derived (1.9)", {"lora": {"link": {"key_clear": true}}}, null, {"via": "check"}],
+  ["remote admin limited to two networks (1.10)", {"sys": {"remote_admin": true, "remote_admin_from": ["192.168.81.0/24", "100.64.0.0/10"]}}, null, {"via": "check", "board": "*", "backend": "*"}],
+  ["remote admin from one host, host bits and no prefix (1.10)", {"sys": {"remote_admin_from": ["10.1.2.3", "172.16.5.9/12"]}}, null, {"via": "check"}],
+  ["remote admin from: not a list (1.10)", {"sys": {"remote_admin_from": "192.168.81.0/24"}}, "sys.remote_admin_from must be a list of CIDRs", {"board": "*", "backend": "*"}],
+  ["remote admin from: 9 networks (1.10)", {"sys": {"remote_admin_from": ["10.0.0.0/8", "10.0.0.0/9", "10.0.0.0/10", "10.0.0.0/11", "10.0.0.0/12", "10.0.0.0/13", "10.0.0.0/14", "10.0.0.0/15", "10.0.0.0/16"]}}, "sys.remote_admin_from: at most 8 entries"],
+  ["remote admin from: prefix 33 (1.10)", {"sys": {"remote_admin_from": ["192.168.81.0/33"]}}, "sys.remote_admin_from: \"192.168.81.0/33\" is not a CIDR"],
+  ["remote admin from: a host name (1.10)", {"sys": {"remote_admin_from": ["router.lan/24"]}}, "is not a CIDR (a.b.c.d/n)"],
+  ["remote admin from: a number (1.10)", {"sys": {"remote_admin_from": [24]}}, "sys.remote_admin_from: entries are strings"],
+  ["remote admin from: none (1.10)", {"sys": {"remote_admin": true, "remote_admin_from": []}}, null, {"via": "check"}]
 ]

@@ -48,6 +48,8 @@
 #include "halow_sta.h"   // halowtest stall
 #include "mgmt.h"
 #include "cfgsafe.h"
+#include "tunnel.h"
+#include "loopwd.h"
 
 static const int RESET_BUTTON_PIN = 0;   // BOOT button
 static const uint32_t RESET_HOLD_MS = 6000;
@@ -275,6 +277,7 @@ void setup() {
   netBegin();
   dnsProxyBegin();
   portFwdBegin();
+  if (mgmtPaired()) tunnelListen(true);   // after the port forwards: a TCP forward of 8080 keeps its port
   clientsBegin();
   loraBegin();   // after netBegin(): the Ethernet driver has set up the shared SPI3 bus
   gpsBegin();    // after Ethernet and LoRa: it only watches the header pins they do not use
@@ -283,23 +286,43 @@ void setup() {
   displayBegin();   // last: shows the status of everything above
   webBegin();
   fwupBegin();
+  loopWdBegin();   // last: the loop is watched from its first pass
 }
 
 void loop() {
+  // each module is marked for the loop watchdog (loopwd.h): a call that never returns restarts the
+  // unit after LOOPWD_S, with the module in sys.last_restart.where
+  loopWdPhase(LP_NET);
   netLoop();
+  loopWdPhase(LP_USBNET);
   usbnetLoop();
+  loopWdPhase(LP_CLIENTS);
   clientsLoop();
+  loopWdPhase(LP_DHCPKEEP);
   dhcpKeepLoop();
+  loopWdPhase(LP_WEB);
   webLoop();
+  loopWdPhase(LP_TUNNEL);
+  tunnelLoop();
+  loopWdPhase(LP_CFGSAFE);
   cfgsafeLoop();
+  loopWdPhase(LP_LORA);
   loraLoop();
+  loopWdPhase(LP_GPS);
   gpsLoop();
+  loopWdPhase(LP_BATTERY);
   batteryLoop();
+  loopWdPhase(LP_NETSTATS);
   netstatsLoop();
+  loopWdPhase(LP_DISPLAY);
   displayLoop();
+  loopWdPhase(LP_FWUP);
   fwupLoop();
+  loopWdPhase(LP_TIME);
   timeAndMdnsLoop();
+  loopWdPhase(LP_BUTTON);
   checkResetButton();
+  loopWdPhase(LP_CONSOLE);
   serialConsole();
   delay(2);
 }

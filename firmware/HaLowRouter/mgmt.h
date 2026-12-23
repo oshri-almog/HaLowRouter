@@ -9,7 +9,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define MGMT_API 1
+#define MGMT_API 1   // 1.10 adds tunnels and signed uploads (caps.mgmt.tunnel, caps.mgmt.ota) to api 1
 static const int MGMT_NONCE_TTL_S = 120;
 static const int MGMT_NONCES = 4;
 static const uint32_t MGMT_PARENT_WINDOW_S = 30 * 60;
@@ -36,6 +36,10 @@ bool mgmtParseAuth(const String &hdr, MgmtAuth &a);   // "v1 kid=<16 hex> nonce=
 // The canonical string of docs/MGMT.md §3 (args already decoded, in the order sent)
 String mgmtCanonical(const char *method, const String &path, const String *keys, const String *vals, int nArgs,
                      const String &ctype, const uint8_t *body, size_t blen, const char *nonce, const char *kid);
+// The same with fields 6 and 7 given: the signed upload (§12) signs content type "multipart/form-data",
+// length 0 and its sha256 argument as the body hash (64 lower-case hex digits)
+String mgmtCanonicalH(const char *method, const String &path, const String *keys, const String *vals, int nArgs,
+                      const String &ctype, size_t blen, const char *bodyHash, const char *nonce, const char *kid);
 // paired -> kid -> nonce (consumed whatever the outcome) -> signature. MV_OK starts a signed request:
 // its reply is signed with the key it was checked with (mgmtReplyHeaders) until mgmtRequestEnd.
 MgmtVerdict mgmtVerify(const MgmtAuth &a, const String &canonical, uint32_t peer);
@@ -71,4 +75,4 @@ bool mgmtEncryptConfigSecrets(String &json);
 // ---- status / console ------------------------------------------------------------------------
 void mgmtCapsJson(void *capsObj);        // sys.caps.mgmt
 void mgmtStateJson(void *sysObj);        // sys.mgmt
-String mgmtConsole(const String &args);  // `mgmt [pair <hex> | unpair | arm | selftest]`
+String mgmtConsole(const String &args);  // `mgmt [pair <hex> | unpair | arm | selftest | tunnel [close]]`

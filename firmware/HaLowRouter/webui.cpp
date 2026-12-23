@@ -1,6 +1,6 @@
 #include "halow_if.h"
 #include <WiFi.h>
-#include <WebServer.h>
+#include <HlrWebServer.h>   // the core's WebServer with a safe form parser (libraries/HLR_WebServer)
 #include <esp_ota_ops.h>
 #include <ping/ping_sock.h>
 #include <freertos/semphr.h>
@@ -23,8 +23,20 @@
 #include "fwupdate.h"
 #include "mgmt.h"
 #include "cfgsafe.h"
+#include "tunnel.h"
+#include "loopwd.h"
+#include "mbedtls/sha256.h"
 
 static WebServer server(80);
+
+// A query argument by index (at the start of an upload's file part args() holds the query alone,
+// while arg(name) would also find a form field sent before the file part)
+static bool queryArg(const char *name, String &v) {
+  for (int i = 0; i < server.args(); i++)
+    if (server.argName(i) == name) { v = server.arg(i); return true; }
+  v = "";
+  return false;
+}
 static uint32_t s_rebootAt = 0;
 static uint8_t s_rebootCause;   // RestartCause handed to netRestart
 static uint32_t s_flashModeAt = 0;   // reboot with USB networking paused (after the reply)
@@ -109,7 +121,8 @@ static bool localCaller() {
   return netIsLanClient(server.client().remoteIP());
 }
 
-static bool allowedSource() { return cfg.sys.remoteAdmin || localCaller(); }
+// sys.remote_admin_from (1.10): remote admin only for peers in those CIDRs (none listed: everywhere)
+static bool allowedSource() { return (cfg.sys.remoteAdmin && configRemoteAdminFrom(cfg, peerIp())) || localCaller(); }
 
 // DNS-rebinding defence: only answer for Host names that are ours (or IP
 // literals). A page on attacker.example rebound to our IP sends its own name.
@@ -221,29 +234,55 @@ static bool pathSignable(const String &p) {
   return true;
 }
 
-// A request carrying X-HLR-Auth (docs/MGMT.md §3): the canonicalisation rules (400), then
-// paired, kid, nonce and signature (401). true: admitted, its reply will be signed.
-static bool checkSigned() {
+static bool isLowerHex64(const String &v) {
+  if (v.length() != 64) return false;
+  for (size_t i = 0; i < 64; i++) if (!isdigit((unsigned char)v[i]) && (v[i] < 'a' || v[i] > 'f')) return false;
+  return true;
+}
+
+// The content type before any ';', trimmed
+static String ctBase(const String &ct) {
+  int semi = ct.indexOf(';');
+  String b = semi >= 0 ? ct.substring(0, semi) : ct;
+  b.trim();
+  return b;
+}
+
+// What a refused signed request is answered (sendMgmtFail)
+struct SigFail { int status; MgmtVerdict v; String msg; };
+
+// A request carrying X-HLR-Auth (docs/MGMT.md §3): the canonicalisation rules (400), then paired, kid,
+// nonce and signature (401). Answers nothing: true = admitted (its reply will be signed), else f says
+// what to answer. upload: a signed upload to /api/ota (§12), checked at the start of its file part:
+// multipart/form-data, the query arguments only, fields 5-7 fixed (the type without its boundary,
+// length 0, the sha256 argument as the body hash).
+static bool signedVerdict(bool upload, SigFail &f) {
+  f = {400, MV_SYNTAX, ""};
   MgmtAuth a;
   String hdr = server.header("X-HLR-Auth");
   hdr.trim();
-  if (!mgmtParseAuth(hdr, a)) { sendMgmtFail(400, MV_SYNTAX, "malformed X-HLR-Auth (v1 kid=<16 hex> nonce=<24 hex> sig=<64 hex>)"); return false; }
+  if (!mgmtParseAuth(hdr, a)) { f.msg = "malformed X-HLR-Auth (v1 kid=<16 hex> nonce=<24 hex> sig=<64 hex>)"; return false; }
   String path = server.uri();
-  if (!pathSignable(path)) { sendMgmtFail(400, MV_SYNTAX, "path not signable"); return false; }
+  if (!pathSignable(path)) { f.msg = "path not signable"; return false; }
   String ct = server.header("Content-Type");
   ct.trim();
   int n = server.args(), nq = n;
-  size_t clen = server.clientContentLength() > 0 ? (size_t)server.clientContentLength() : 0;
+  size_t clen = 0;
   String plain;
-  if (ct.length() && !ctIsJson(ct)) {   // forms would have turned into arguments
-    sendMgmtFail(400, MV_SYNTAX, "a signed request's body must be application/json");
-    return false;
-  }
-  if (clen) {
-    if (!ct.length() || n < 1 || server.argName(n - 1) != "plain") { sendMgmtFail(400, MV_SYNTAX, "body not received as JSON"); return false; }
-    plain = server.arg(n - 1);
-    if (plain.length() != clen) { sendMgmtFail(400, MV_SYNTAX, "body shorter than Content-Length (a NUL byte?)"); return false; }
-    nq = n - 1;
+  if (upload) {
+    if (!ctBase(ct).equalsIgnoreCase("multipart/form-data")) { f.msg = "a signed upload is multipart/form-data"; return false; }
+  } else {
+    clen = server.clientContentLength() > 0 ? (size_t)server.clientContentLength() : 0;
+    if (ct.length() && !ctIsJson(ct)) {   // forms would have turned into arguments
+      f.msg = "a signed request's body must be application/json";
+      return false;
+    }
+    if (clen) {
+      if (!ct.length() || n < 1 || server.argName(n - 1) != "plain") { f.msg = "body not received as JSON"; return false; }
+      plain = server.arg(n - 1);
+      if (plain.length() != clen) { f.msg = "body shorter than Content-Length (a NUL byte?)"; return false; }
+      nq = n - 1;
+    }
   }
   String *keys = new String[nq > 0 ? nq : 1], *vals = new String[nq > 0 ? nq : 1];
   const char *bad = nullptr;
@@ -256,22 +295,35 @@ static bool checkSigned() {
     for (int j = 0; j < i && !bad; j++)
       if (keys[j] == keys[i]) bad = "a duplicate argument";
   }
+  String sha, size;
+  if (upload) { queryArg("sha256", sha); queryArg("size", size); }
+  if (!bad && upload && (!isLowerHex64(sha) || !size.length() || size.length() > 10 || size[0] < '1' || size[0] > '9' ||
+                         strspn(size.c_str(), "0123456789") != size.length()))
+    bad = "a signed upload needs size (bytes) and sha256 (64 lower-case hex digits)";
   bool ok = !bad;
   if (bad) {
-    sendMgmtFail(400, MV_SYNTAX, String("not signable: ") + bad);
+    f.msg = String("not signable: ") + bad;
   } else {
-    String c = mgmtCanonical(methodName(), path, keys, vals, nq, ct, (const uint8_t *)plain.c_str(), clen, a.nonce, a.kid);
+    String c = upload ? mgmtCanonicalH("POST", path, keys, vals, nq, "multipart/form-data", 0, sha.c_str(), a.nonce, a.kid)
+                      : mgmtCanonical(methodName(), path, keys, vals, nq, ct, (const uint8_t *)plain.c_str(), clen, a.nonce, a.kid);
     MgmtVerdict v = mgmtVerify(a, c, peerIp());
     if (v != MV_OK) {
       static const char *const msg[] = {"", "", "this unit is not paired", "unknown key id", "nonce unknown, used or expired",
                                         "bad signature"};
-      sendMgmtFail(401, v, msg[v]);
+      f = {401, v, msg[v]};
       ok = false;
     }
   }
   delete[] keys;
   delete[] vals;
   return ok;
+}
+
+static bool checkSigned() {
+  SigFail f;
+  if (signedVerdict(false, f)) return true;
+  sendMgmtFail(f.status, f.v, f.msg);
+  return false;
 }
 
 static bool checkAuthOnce() {
@@ -619,6 +671,58 @@ static void handleMgmtArm() {
            ",\"blocked\":\"" + why + "\"}");
 }
 
+// POST /api/mgmt/tunnel {"ttl_s":60..600} (docs/MGMT.md §12): a tunnel lease for the caller's address.
+// Signed callers only; the answer (signed) carries the token, which is never logged.
+static void handleMgmtTunnel() {
+  if (!checkPost()) return;
+  if (!mgmtRequestSigned()) { sendErr("only a signed request opens a tunnel", 403); return; }
+  long ttl = TUNNEL_TTL_DEFAULT_S;
+  String body = server.arg("plain");
+  body.trim();
+  if (body.length()) {
+    cJSON *j = cJSON_Parse(body.c_str());
+    cJSON *t = cJSON_IsObject(j) ? cJSON_GetObjectItemCaseSensitive(j, "ttl_s") : nullptr;
+    bool bad = !cJSON_IsObject(j) ||
+               (t && (!cJSON_IsNumber(t) || t->valuedouble != floor(t->valuedouble) || t->valuedouble < TUNNEL_TTL_MIN_S ||
+                      t->valuedouble > TUNNEL_TTL_MAX_S));
+    if (t && !bad) ttl = (long)t->valuedouble;
+    cJSON_Delete(j);
+    if (bad) { sendErr("send {\"ttl_s\":60..600} (or no body: 300 s)"); return; }
+  }
+  uint8_t tok[16];
+  uint16_t port = 0;
+  TunnelOpenResult r = tunnelOpen(peerIp(), (uint16_t)ttl, tok, port);
+  if (r != TO_OK) {
+    static const char *const why[] = {"", "low on memory: no tunnel now\",\"code\":\"memory",
+                                      "2 tunnel leases are open (other openers)\",\"code\":\"busy",
+                                      "no port free for the tunnel listener\",\"code\":\"listen"};
+    sendJson(String("{\"ok\":false,\"error\":\"") + why[r] + "\"}", 503);
+    return;
+  }
+  char hex[33], b[200];
+  static const char *const H = "0123456789abcdef";
+  for (int i = 0; i < 16; i++) { hex[2 * i] = H[tok[i] >> 4]; hex[2 * i + 1] = H[tok[i] & 15]; }
+  hex[32] = 0;
+  snprintf(b, sizeof(b), "{\"ok\":true,\"port\":%u,\"token\":\"%s\",\"ttl_s\":%ld,\"max_conns\":%d,\"expires_s\":%ld}", (unsigned)port,
+           hex, ttl, TUNNEL_MAX_CONNS, ttl);
+  sendJson(b);
+  memset(tok, 0, sizeof(tok));
+  memset(hex, 0, sizeof(hex));
+  memset(b, 0, sizeof(b));
+}
+
+// POST /api/mgmt/tunnel/close: a signed caller ends its own lease and its connections; a local admin
+// (LAN / USB host with Basic) ends every lease
+static void handleMgmtTunnelClose() {
+  if (!checkPost()) return;
+  if (mgmtRequestSigned()) {
+    sendJson(String("{\"ok\":true,\"closed\":") + (tunnelClose(peerIp()) ? 1 : 0) + "}");
+    return;
+  }
+  if (!trustedCaller()) { sendErr("needs a signed request or a LAN connection", 403); return; }
+  sendJson(String("{\"ok\":true,\"closed\":") + tunnelCloseAll() + "}");
+}
+
 // OTA, written for a unit that receives the image over its own 2.4 GHz AP.
 // Any flash access while the upload streams in (block erases in Arduino's
 // Update, and even per-chunk page writes) stalls the CPU long enough that Wi-Fi
@@ -651,7 +755,155 @@ static void otaFail(const String &msg) {
   otaReset();
 }
 
+static bool otaWriteFlash(const uint8_t *data, size_t len);
+
+// A signed upload (docs/MGMT.md §12): POST /api/ota?size=&sha256=[&confirm_s=], the image as the file
+// part of multipart/form-data. Checked at the start of its file part, received like a LAN upload (into
+// PSRAM, hashed as it arrives) and written to flash only when its length is `size` and its SHA-256
+// `sha256`; answered, signed, at the end of the request.
+static struct {
+  bool on;          // this request is a signed upload (its file part started)
+  bool ended;       // its file part ended: another file part in the same request is ignored
+  bool admitted;    // its signature checked out: every answer is signed
+  SigFail fail;     // refused before that: answered with sendMgmtFail
+  int code;         // admitted, then refused or failed: this status and body (0: not yet)
+  String body;
+  size_t size;      // the signed size and SHA-256
+  char sha[65];
+  bool hashing;
+  mbedtls_sha256_context h;
+} s_su;
+
+static void suEnd() {
+  if (s_su.hashing) mbedtls_sha256_free(&s_su.h);
+  s_su.hashing = false;
+}
+
+static void suRefuse(int code, const String &body) {
+  s_otaFailed = true;
+  if (!s_su.code) {
+    s_su.code = code;
+    s_su.body = body;
+  }
+  otaReset();
+  suEnd();
+}
+
+static void otaSignedDone() {
+  suEnd();
+  s_su.on = false;
+  if (!s_su.admitted) { sendMgmtFail(s_su.fail.status, s_su.fail.v, s_su.fail.msg); return; }
+  if (s_su.code) { sendJson(s_su.body, s_su.code); return; }
+  if (s_otaFailed || !s_otaDone) {
+    sendErr("update failed: " + (s_otaErr.length() ? s_otaErr : String("no firmware image received")), 500);
+    return;
+  }
+  s_otaDone = false;
+  fwupNoteUploadConfirm(s_otaConfirmS);
+  logf("ota: signed upload written, rebooting%s", s_otaConfirmS ? " (the new image waits for a confirm)" : "");
+  sendOk("firmware updated", true);
+  scheduleReboot(1500, RST_OTA);
+}
+
+// The file part of a signed upload starts: its checks, in the order of a signed request (MGMT.md §3)
+static void otaSignedStart(HTTPUpload &up) {
+  s_su.on = true;
+  s_su.admitted = s_su.hashing = s_su.ended = false;
+  s_su.code = 0;
+  s_su.body = "";
+  if (!signedVerdict(true, s_su.fail)) {
+    s_otaFailed = true;
+    logf("ota: signed upload refused (%s)", s_su.fail.msg.c_str());
+    return;
+  }
+  s_su.admitted = true;
+  if (!hostAllowed()) { suRefuse(403, "{\"ok\":false,\"error\":\"Unknown Host header (open the router by its IP address or hostname)\"}"); return; }
+  if (!server.hasHeader("X-Requested-With")) { suRefuse(400, "{\"ok\":false,\"error\":\"missing X-Requested-With\"}"); return; }
+  if (fwupBusy()) { suRefuse(409, "{\"ok\":false,\"error\":\"an online update is being installed\"}"); return; }
+  if (fwupPendingVerify()) {
+    suRefuse(409, "{\"ok\":false,\"error\":\"fw_pending_verify\",\"msg\":\"the running firmware is still on trial: keep it or let it roll back first\"}");
+    return;
+  }
+  if (cfgsafePending()) {
+    suRefuse(409, String("{\"ok\":false,\"error\":\"pending_confirm\",\"rev\":\"") + cfgsafePendingRev() +
+                      "\",\"msg\":\"a config change waits for its confirm (POST /api/config/confirm or /api/config/revert)\"}");
+    return;
+  }
+  s_otaConfirmS = 0;
+  String cs, v;   // the signed query only (queryArg), never a form field
+  if (queryArg("confirm_s", cs)) {
+    char *end = nullptr;
+    long n = strtol(cs.c_str(), &end, 10);
+    if (!cs.length() || *end || n < CFGSAFE_CONFIRM_MIN_S || n > CFGSAFE_CONFIRM_MAX_S) {
+      suRefuse(400, "{\"ok\":false,\"error\":\"confirm_s must be a whole number between " + String(CFGSAFE_CONFIRM_MIN_S) + " and " +
+                        String(CFGSAFE_CONFIRM_MAX_S) + "\"}");
+      return;
+    }
+    s_otaConfirmS = (uint16_t)n;
+  }
+  s_otaPart = esp_ota_get_next_update_partition(nullptr);
+  queryArg("size", v);
+  s_su.size = (size_t)strtoul(v.c_str(), nullptr, 10);
+  if (!s_otaPart) { suRefuse(500, "{\"ok\":false,\"error\":\"no OTA partition\"}"); return; }
+  if (s_su.size > s_otaPart->size) { suRefuse(400, "{\"ok\":false,\"error\":\"image larger than the OTA partition\"}"); return; }
+  queryArg("sha256", v);
+  strncpy(s_su.sha, v.c_str(), sizeof(s_su.sha) - 1);
+  s_su.sha[64] = 0;
+  mbedtls_sha256_init(&s_su.h);
+  mbedtls_sha256_starts(&s_su.h, 0);
+  s_su.hashing = true;
+  server.client().setTimeout(30000);   // as a LAN upload: 30 s gaps (relays, radio links)
+  s_otaCap = s_su.size;
+  // into PSRAM only: flash is not touched before the length and hash are known (no streaming
+  // fallback as for a LAN upload, which would overwrite the previous image first)
+  s_otaBuf = psramFound() ? (uint8_t *)ps_malloc(s_otaCap) : nullptr;
+  if (!s_otaBuf) {
+    suRefuse(503, "{\"ok\":false,\"error\":\"no room to receive the image (PSRAM)\"}");
+    return;
+  }
+  logf("ota: signed upload from %s: receiving %u bytes into PSRAM", IPAddress(peerIp()).toString().c_str(), (unsigned)s_su.size);
+  s_otaAuthorized = true;
+}
+
+// Every byte of a signed upload is hashed; bytes past `size` are only counted (a mismatch at the end)
+static void otaSignedWrite(HTTPUpload &up) {
+  if (s_su.hashing) mbedtls_sha256_update(&s_su.h, up.buf, up.currentSize);
+  size_t room = s_otaLen < s_su.size ? s_su.size - s_otaLen : 0, n = up.currentSize < room ? up.currentSize : room;
+  if (n && s_otaBuf) memcpy(s_otaBuf + s_otaLen, up.buf, n);
+  s_otaLen += up.currentSize;
+}
+
+// The end of a signed upload's file part: the length and hash before anything is switched
+static void otaSignedEnd() {
+  uint8_t d[32];
+  char got[65];
+  s_su.ended = true;
+  mbedtls_sha256_finish(&s_su.h, d);
+  suEnd();
+  static const char *const H = "0123456789abcdef";
+  for (int i = 0; i < 32; i++) { got[2 * i] = H[d[i] >> 4]; got[2 * i + 1] = H[d[i] & 15]; }
+  got[64] = 0;
+  if (s_otaLen != s_su.size || !mgmtCtEq(got, s_su.sha, 64)) {
+    logf("ota: signed upload: image hash mismatch (%u bytes received, %u signed); nothing switched", (unsigned)s_otaLen,
+         (unsigned)s_su.size);
+    suRefuse(400, "{\"ok\":false,\"error\":\"image hash mismatch\"}");
+    return;
+  }
+  if (!s_otaBuf) return;
+  if (s_otaLen && s_otaBuf[0] != 0xE9) { otaFail("not an ESP32 firmware image (bad magic byte)"); return; }
+  logf("ota: %u bytes received, hash checked, writing flash", (unsigned)s_otaLen);
+  otaWriteFlash(s_otaBuf, s_otaLen);   // board tag, the image check, then the boot partition
+  free(s_otaBuf);
+  s_otaBuf = nullptr;
+}
+
 static void handleOtaDone() {
+  if (s_su.on) { otaSignedDone(); return; }
+  if (server.hasHeader("X-HLR-Auth") && !s_rq.state) {
+    // signed, but no file part arrived (the upload handler never started): nothing to check it against
+    sendMgmtFail(400, MV_SYNTAX, "a signed upload sends the image as the file part of multipart/form-data");
+    return;
+  }
   if (!checkPost()) return;
   if (s_otaFailed || !s_otaDone) {
     sendErr("update failed: " + (s_otaErr.length() ? s_otaErr : String(s_otaDone ? "not authorized" : "no firmware image received")), 500);
@@ -718,6 +970,9 @@ bool otaFlashImage(const uint8_t *data, size_t len, String &err) {
 
 static void handleOtaUpload() {
   HTTPUpload &up = server.upload();
+  loopWdFeed();   // a multi-MB upload keeps the loop in this request for minutes
+  // one file part per signed upload: another one is skipped (an abort still counts: see below)
+  if (s_su.on && up.status != UPLOAD_FILE_ABORTED && (up.status == UPLOAD_FILE_START || s_su.ended)) return;
   if (up.status == UPLOAD_FILE_START) {
     s_otaFailed = false;
     s_otaDone = false;
@@ -725,8 +980,9 @@ static void handleOtaUpload() {
     otaReset();
     s_otaTag.reset();
     memset(s_otaHdr, 0, sizeof(s_otaHdr));
-    // Basic auth from the LAN as before (a signed upload is Phase 2: its multipart body cannot be
-    // signed, so checkPost refuses it with 400); failed logins count towards the per-peer block
+    s_otaAuthorized = false;
+    if (server.hasHeader("X-HLR-Auth")) { otaSignedStart(up); return; }
+    // Basic auth from the LAN as before; failed logins count towards the per-peer block
     uint32_t ip = peerIp();
     bool basic = false;
     if (!server.hasHeader("X-HLR-Auth") && allowedSource() && hostAllowed() && !basicBlockedS(ip)) {
@@ -765,6 +1021,7 @@ static void handleOtaUpload() {
     }
   } else if (up.status == UPLOAD_FILE_WRITE) {
     if (!s_otaAuthorized || s_otaFailed) return;
+    if (s_su.on) { otaSignedWrite(up); return; }
     if (s_otaLen == 0 && up.currentSize && up.buf[0] != 0xE9) { otaFail("not an ESP32 firmware image (bad magic byte)"); return; }
     if (s_otaBuf) {
       if (s_otaLen + up.currentSize > s_otaCap) { otaFail("image larger than announced / than the partition"); return; }
@@ -779,6 +1036,7 @@ static void handleOtaUpload() {
     }
   } else if (up.status == UPLOAD_FILE_END) {
     if (!s_otaAuthorized || s_otaFailed) return;
+    if (s_su.on) { otaSignedEnd(); return; }
     if (s_otaBuf) {
       logf("ota: %u bytes received, writing flash", (unsigned)s_otaLen);
       bool ok = otaWriteFlash(s_otaBuf, s_otaLen);
@@ -807,6 +1065,8 @@ static void handleOtaUpload() {
       return;
     }
     logf("ota: upload aborted after %u bytes", (unsigned)up.totalSize);
+    suEnd();
+    s_su.on = false;
     otaReset();
     s_otaFailed = true;
     s_otaErr = "upload aborted";
@@ -814,6 +1074,7 @@ static void handleOtaUpload() {
 }
 
 void webBegin() {
+  hlrWebServerProgress = loopWdFeed;   // a request body that keeps arriving is progress (libraries/HLR_WebServer)
   const char *hdrs[] = {"X-Requested-With", "X-HLR-Auth", "Content-Type"};
   server.collectHeaders(hdrs, 3);
 
@@ -851,6 +1112,8 @@ void webBegin() {
   server.on("/api/mgmt/pair", HTTP_POST, handleMgmtPair);
   server.on("/api/mgmt/unpair", HTTP_POST, handleMgmtUnpair);
   server.on("/api/mgmt/arm", HTTP_POST, handleMgmtArm);
+  server.on("/api/mgmt/tunnel", HTTP_POST, handleMgmtTunnel);            // 1.10: tunnels (MGMT.md §12)
+  server.on("/api/mgmt/tunnel/close", HTTP_POST, handleMgmtTunnelClose);
   server.on("/api/channels", HTTP_GET, [] { if (checkAuth()) sendJson(netChannelsJson(server.arg("region").c_str())); });
   // async=1: the scan engine without blocking (start=1 starts a web scan, else the latest scan's
   // state and results); without it the blocking scan
@@ -1003,6 +1266,8 @@ void webBegin() {
 void webLoop() {
   s_rq.state = 0;   // handleClient() handles at most one request per call
   s_rq.local = false;
+  suEnd();
+  s_su.on = false;
   server.handleClient();
   mgmtRequestEnd();
   if (s_rebootAt && (int32_t)(millis() - s_rebootAt) >= 0) netRestart(s_rebootCause);

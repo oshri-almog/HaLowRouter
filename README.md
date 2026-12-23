@@ -65,12 +65,14 @@ settings, save and watch it reboot, scan, ping, upload firmware. Nothing leaves 
 - **Router services:** port forwarding (16 TCP/UDP rules), DNS proxy with local names (`router.lan`,
   `<device>.lan`), mDNS, NTP, uplink watchdog, HaLow link watchdog.
 - **Admin:** Basic auth (failed logins blocked per address), CSRF and DNS-rebinding protection, remote admin
-  off by default, OTA firmware update, config backup/restore, factory reset (web, button or serial), system
+  off by default (optionally limited to listed networks), OTA firmware update, config backup/restore, factory reset (web, button or serial), system
   log, ping, serial console. Saved passwords are never shown again.
 - **Signed management (1.9):** paired with the SegAP management server, a unit takes requests signed with
   its own key from wherever the server reaches it, over HaLow through the AP above it too, without remote
   admin; secrets cross the network encrypted. A config change can wait for a confirm and goes back by
-  itself without one, and a new firmware image rolls back unless it proves healthy. See
+  itself without one, and a new firmware image rolls back unless it proves healthy. From 1.10 the unit on a
+  phone's or router's USB can tunnel the server's signed requests to units that cannot be reached by address,
+  and the server can upload firmware images (signed, hash checked before anything is switched). See
   [docs/MGMT.md](docs/MGMT.md).
 - **Quick Setup presets:** base station, second BASE station, remote/client, remote with Wi-Fi
   backup, Wi-Fi uplink, mesh gateway, mesh point.

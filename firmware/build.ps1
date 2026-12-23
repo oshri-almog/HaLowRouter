@@ -138,6 +138,8 @@ if ($ExtraDefines) { $Defs += " " + $ExtraDefines.Trim() }
 $ExtraLibs = "-Wl,--wrap=esp_eth_mac_new_w5500 -Wl,--wrap=esp_eth_phy_new_w5500"
 # HaLow data-path RAM guard (HaLowRouter\memguard.h): every variant links these Morse libraries
 $ExtraLibs += " -Wl,--wrap=mmwlan_alloc_mmpkt_for_tx -Wl,--wrap=mmwlan_tx_wait_until_ready -Wl,--wrap=mmhal_wlan_alloc_mmpkt_for_rx"
+# the HaLow driver's assert handler: the restart is recorded (sys.last_restart halow_assert, netmgr.cpp)
+$ExtraLibs += " -Wl,--wrap=mmosal_impl_assert"
 # Uplink arbitration (HaLowRouter\uplink_wrap.h): every variant links these lwIP wraps
 $ExtraLibs += " -Wl,--wrap=netif_set_default -Wl,--wrap=dns_setserver"
 # IPv4 fragment reassembly in front of lwIP (HaLowRouter\ipfrag.h): the prebuilt lwIP has no IP_REASSEMBLY
@@ -191,6 +193,8 @@ if ($LASTEXITCODE) { throw "nm failed on $Elf" }
 foreach ($w in '__wrap_mmwlan_alloc_mmpkt_for_tx', '__wrap_mmwlan_tx_wait_until_ready', '__wrap_mmhal_wlan_alloc_mmpkt_for_rx') {
   if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "HaLow RAM guard not linked: $w missing" }
 }
+# every variant: the HaLow driver's assert is recorded before its restart (netmgr.cpp)
+if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\b__wrap_mmosal_impl_assert\b')) { throw "HaLow assert record not linked: __wrap_mmosal_impl_assert missing" }
 # every variant: the uplink wraps (uplink_wrap.cpp, extern "C" so unmangled)
 foreach ($w in '__wrap_netif_set_default', '__wrap_dns_setserver', '__wrap_ip4_input') {
   if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "uplink wrap not linked: $w missing" }
