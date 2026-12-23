@@ -5,6 +5,7 @@
 #include <lwip/timeouts.h>
 
 #include "tcprelay.h"
+#include <esp_memory_utils.h>
 
 // The TCP relay of the port forwards (moved here unchanged from portfwd.cpp in 1.10, with the
 // idle timeout and the counters as the owner's hooks), shared with the management tunnels.
@@ -63,11 +64,18 @@ void relayPump(RelaySide *src) {
   bool dstReady = dst.pcb && !dst.txShut && (&dst == &c->out || c->inConnected);
   if (dstReady) {
     bool wrote = false;
+    // toward `in`: no more than maxQueuedIn unacknowledged (see RELAY_QUEUE_IN); onSent resumes
+    uint32_t cap = &dst == &c->in ? c->ops->maxQueuedIn : 0;
     while (src->pending) {
       struct pbuf *q = src->pending;
       uint16_t chunk = q->len - src->off;
-      uint16_t avail = tcp_sndbuf(dst.pcb);
-      if (chunk > avail) chunk = avail;
+      uint32_t avail = tcp_sndbuf(dst.pcb);
+      if (cap) {
+        uint32_t queued = dst.sndMax > avail ? dst.sndMax - avail : 0;
+        uint32_t room = queued < cap ? cap - queued : 0;
+        if (avail > room) avail = room;
+      }
+      if (chunk > avail) chunk = (uint16_t)avail;
       if (!chunk && q->len) break;
       if (chunk && tcp_write(dst.pcb, (uint8_t *)q->payload + src->off, chunk, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
       wrote = wrote || chunk;
@@ -100,6 +108,24 @@ void relayPump(RelaySide *src) {
   maybeFreeConn(c);
 }
 
+// What waits here for the other side goes to PSRAM (a PBUF_RAM pbuf: lwIP allocates those from PSRAM
+// first). A received pbuf can hold a driver's internal-RAM buffer (USB NCM, Wi-Fi and Ethernet receive
+// buffers) for as long as it waits, and a receive window of them (64 KB, ~44 frames) is most of the free
+// internal heap: with a slow other side (HaLow) that pushed the RAM guard below its floor (1.10.0).
+static struct pbuf *toPsram(struct pbuf *p) {
+  bool internal = false;
+  for (struct pbuf *q = p; q && !internal; q = q->next) internal = !esp_ptr_external_ram(q->payload);
+  if (!internal) return p;
+  struct pbuf *c = pbuf_alloc(PBUF_RAW, p->tot_len, PBUF_RAM);
+  if (!c) return p;   // no room: keep the original
+  if (pbuf_copy(c, p) != ERR_OK) {
+    pbuf_free(c);
+    return p;
+  }
+  pbuf_free(p);
+  return c;
+}
+
 static err_t onRecv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
   RelaySide *s = (RelaySide *)arg;
   if (!s) { if (p) { tcp_recved(pcb, p->tot_len); pbuf_free(p); } return ERR_OK; }
@@ -107,6 +133,7 @@ static err_t onRecv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
   if (!p) {
     s->eof = true;
   } else {
+    p = toPsram(p);
     if (s->pending) pbuf_cat(s->pending, p);
     else s->pending = p;
   }
@@ -166,6 +193,7 @@ void relayAttach(RelayConn *c, RelaySide *s, struct tcp_pcb *pcb) {
   memset(s, 0, sizeof(*s));
   s->pcb = pcb;
   s->conn = c;
+  s->sndMax = tcp_sndbuf(pcb);   // nothing written yet: the whole buffer
   tcp_arg(pcb, s);
   tcp_recv(pcb, onRecv);
   tcp_sent(pcb, onSent);

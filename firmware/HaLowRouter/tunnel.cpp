@@ -55,6 +55,8 @@ static struct tcp_pcb *s_listen = nullptr;
 static bool s_wantListen = false;          // paired: the listener stays up without a lease
 static volatile uint16_t s_port = 0;
 static volatile uint32_t s_refused = 0, s_opened = 0;
+static const char *const kCodes[] = {"token", "dest", "busy", "memory", "connect"};   // the HLRT1 ERR codes
+static volatile uint32_t s_refusedBy[5];                                              // per code (1.10.1)
 static volatile uint64_t s_bytesIn = 0, s_bytesOut = 0;   // opener -> destination / destination -> opener
 
 // allowed destinations: written by the loop task, read by the tcpip thread
@@ -69,7 +71,7 @@ static void onBytes(RelayConn *, bool outToIn, uint16_t n) {
   if (outToIn) s_bytesIn = s_bytesIn + n;
   else s_bytesOut = s_bytesOut + n;
 }
-static const RelayOps kOps = {IDLE_MS, onBytes, nullptr};
+static const RelayOps kOps = {IDLE_MS, onBytes, nullptr, RELAY_QUEUE_IN};
 
 static int leaseOf(uint32_t peer, uint32_t now) {
   for (int i = 0; i < TUNNEL_MAX_LEASES; i++)
@@ -108,6 +110,8 @@ static err_t drainPoll(void *, struct tcp_pcb *pcb) {   // the opener never clos
 // true: pcb was aborted (the caller returns ERR_ABRT from a callback of that pcb)
 static bool refusePcb(struct tcp_pcb *pcb, const char *code, const char *text) {
   s_refused = s_refused + 1;
+  for (int i = 0; i < 5; i++)
+    if (!strcmp(code, kCodes[i])) s_refusedBy[i] = s_refusedBy[i] + 1;
   char b[128];
   int n = snprintf(b, sizeof(b), "HLRT1 ERR %s %s\r\n", code, text);
   tcp_arg(pcb, nullptr);
@@ -580,6 +584,8 @@ void tunnelStatusJson(void *mgmtObj) {
   cJSON_AddNumberToObject(o, "leases", leases);
   cJSON_AddNumberToObject(o, "conns", conns);
   cJSON_AddNumberToObject(o, "refused", s_refused);
+  cJSON *rb = cJSON_AddObjectToObject(o, "refused_by");   // 1.10.1: the same per HLRT1 ERR code
+  for (int i = 0; i < 5; i++) cJSON_AddNumberToObject(rb, kCodes[i], s_refusedBy[i]);
   cJSON_AddNumberToObject(o, "bytes_in", (double)readU64(s_bytesIn));
   cJSON_AddNumberToObject(o, "bytes_out", (double)readU64(s_bytesOut));
   cJSON_AddNumberToObject(o, "opened", s_opened);

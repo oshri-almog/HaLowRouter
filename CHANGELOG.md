@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.10.1 (unreleased)
+
+### Fixed
+- **A firmware upload through a management tunnel died after about 100 KB** (1.10.0, bench: the server's image to the
+  AP through the station on a router's USB). The via unit's relay let the fast side (USB) run a whole TCP window ahead
+  of the slow one (HaLow), and two things then ate its internal RAM: the received USB frames, which stayed in their
+  driver buffers (internal RAM) while they waited, about 64 KB of them; and up to a whole 64 KB send buffer pushed into
+  the HaLow driver at once, every segment a packet in internal RAM until it is on the air. Free internal RAM fell under
+  the HaLow RAM guard's floor (34 KB seen), bulk HaLow frames were dropped, lwIP's retransmission timer backed off past
+  the relay's 30 s idle timeout and the connection was cut. Now what waits in the relay is copied to PSRAM, and at
+  most 8 segments (11.7 KB) are queued toward the far side unacknowledged. The port forwards use the same relay and
+  get the same fix toward their LAN host (an AP forwarding to a HaLow station had the same weakness). A host test
+  (`tests/host`) runs the relay on a fake lwIP: 2.8 MB from a fast side to a slow, lossy-when-overfilled link get
+  through in order; 1.10.0's relay in the same model is cut by the idle timeout.
+
+### Added
+- `sys.mgmt.tunnel.refused_by`: the refusals counted per `HLRT1 ERR` code (`token`, `dest`, `busy`, `memory`,
+  `connect`).
+
 ## v1.10.0 (2026-12-23)
 
 Phase 2 of signed management ([docs/MGMT.md §12](docs/MGMT.md)).

@@ -48,7 +48,8 @@ static struct tcp_pcb *s_tcpListen[MAX_PORT_FORWARDS];
 static struct udp_pcb *s_udpListen[MAX_PORT_FORWARDS];
 
 static void onRelayErr(RelayConn *c) { s_stats[c->tag].errs++; }
-static const RelayOps kRelayOps = {TCP_IDLE_MS, nullptr, onRelayErr};
+// toward the LAN host capped (RELAY_QUEUE_IN): a HaLow LAN must not take a whole send buffer at once
+static const RelayOps kRelayOps = {TCP_IDLE_MS, nullptr, onRelayErr, RELAY_QUEUE_IN};
 
 static err_t onAccept(void *arg, struct tcp_pcb *newpcb, err_t err) {
   int rule = (int)(intptr_t)arg;

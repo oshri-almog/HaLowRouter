@@ -7933,6 +7933,10 @@ def mg_tunnel(U):
     t0 = st["sys"]["mgmt"].get("tunnel") or {}
     check("tunnel: sys.mgmt.tunnel has leases, conns, refused, bytes_in, bytes_out", lambda: (
         {"leases", "conns", "refused", "bytes_in", "bytes_out"} <= set(t0), t0))
+    if "refused_by" in t0:   # 1.10.1
+        check("tunnel: refused_by counts every refusal per code", lambda: (
+            set(t0["refused_by"]) == {"token", "dest", "busy", "memory", "connect"} and sum(t0["refused_by"].values()) == t0["refused"],
+            t0["refused_by"]))
     heap0 = st["mem"]["int_free"] if "mem" in st else st["sys"].get("heap_free")
     # who may open one
     r = U.lpost("/api/mgmt/tunnel", json.dumps({"ttl_s": 120}))
@@ -8021,6 +8025,25 @@ def mg_tunnel(U):
                 s.close()
         stt, h, b = _tun_http(U, L, dest, "GET", "/api/mgmt")
         check("tunnel: the new lease works", lambda: (stt == 200, stt))
+        # bulk through the tunnel (1.10.1): a 2 MB multipart body to the destination's /api/ota, signed with the
+        # via unit's key (wrong there: answered 401 only after the whole body went through, nothing written)
+        junk = os.urandom(2 * 1024 * 1024)
+        dj = json.loads(_tun_http(U, L, dest, "GET", "/api/mgmt")[2])
+        nonce, fm0 = dj["nonce"], U.fm
+        U.fm = dj["fm"]
+
+        def via_tunnel(method, path, query, hdr, body):
+            return _tun_http(U, L, dest, method, path, query, headers=hdr, body=body, timeout=400)
+        t = time.time()
+        try:
+            stt, j, ok = U.supload(junk, nonce=nonce, sock_req=via_tunnel)
+        finally:
+            U.fm, U.nxt = fm0, None
+        dt = time.time() - t
+        z = U.sstatus()["sys"]
+        check("tunnel: 2 MB through the tunnel reach the destination, its answer comes back (401: another unit's key)", lambda: (
+            stt == 401 and isinstance(j, dict) and j.get("code") in ("kid", "unpaired"),
+            (stt, j if isinstance(j, dict) else str(j)[:80], f"{round(dt)} s", f"via heap_min {z.get('heap_min')}")))
         if os.environ.get("HIL_MGMT_TUN_SLOW") == "1":
             s = _tun_open(U, L, dest)
             t = time.time()

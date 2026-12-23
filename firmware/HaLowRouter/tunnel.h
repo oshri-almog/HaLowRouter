@@ -39,6 +39,6 @@ int tunnelCloseAll();
 void tunnelListen(bool on);
 // Loop task: keeps the allowed destinations fresh while a lease exists.
 void tunnelLoop();
-// sys.mgmt.tunnel = {leases, conns, refused, bytes_in, bytes_out, opened, port, list:[{from, expires_s,
-// conns}]}
+// sys.mgmt.tunnel = {leases, conns, refused, refused_by:{token, dest, busy, memory, connect}, bytes_in,
+// bytes_out, opened, port, list:[{from, expires_s, conns}]}
 void tunnelStatusJson(void *mgmtObj);

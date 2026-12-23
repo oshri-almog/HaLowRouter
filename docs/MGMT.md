@@ -313,14 +313,17 @@ What the contract above leaves open, as firmware 1.10 does it. None of it change
   uplink; never one of the via unit's own addresses. A unit that is not in the view yet (client sharing off, or
   just joined) is refused with `dest` until it is.
 - **Splice.** The port forwards' relay: data is acknowledged to its sender only once the other side's send buffer
-  took it; a half-close is passed on; 30 s without data either way closes both sides (a signed upload's flash write
+  took it, at most 8 segments (11.7 KB) are queued toward the destination unacknowledged, and what waits is kept in
+  PSRAM (1.10.1; in 1.10.0 a fast opener could run a whole window ahead and starve the HaLow link of internal RAM);
+  a half-close is passed on; 30 s without data either way closes both sides (a signed upload's flash write
   on the destination, before its answer, must fit in that). The destination sees the via unit's address as the
   source, so the request inside must be signed (§3). lwIP has 16 TCP connections in all and a tunnelled one takes
   two: near that limit a new one is refused `memory`, and the via unit's own web server takes precedence (tunnel
   connections have the lowest lwIP priority, so a new web connection may end the oldest idle one).
-- **Status.** `sys.mgmt.tunnel` = `{"leases","conns","refused","bytes_in","bytes_out","opened","port","list"}`:
-  `leases` and `conns` are open now (`conns` counts connections in their handshake too), `refused` counts `ERR`
-  answers since the boot, `bytes_in` opener → destination, `bytes_out` back, `opened` connections spliced since
+- **Status.** `sys.mgmt.tunnel` = `{"leases","conns","refused","refused_by","bytes_in","bytes_out","opened","port",
+  "list"}`: `leases` and `conns` are open now (`conns` counts connections in their handshake too), `refused` counts
+  `ERR` answers since the boot and `refused_by` the same per code (`{"token","dest","busy","memory","connect"}`,
+  1.10.1), `bytes_in` opener → destination, `bytes_out` back, `opened` connections spliced since
   the boot, `port` the listener's (0: none, the unit is unpaired), `list` one `{"from","expires_s","conns"}` per
   live lease.
 - **Signed upload.** Checked when the file part starts: the canonical rules of §3 over the query arguments (a

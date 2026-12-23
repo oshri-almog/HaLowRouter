@@ -5,7 +5,7 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.10.0"
+#define FW_VERSION "1.10.1"
 
 #define MAX_PORT_FORWARDS 16
 #define MAX_REMOTE_FROM 8   // sys.remote_admin_from entries

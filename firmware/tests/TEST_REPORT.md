@@ -679,3 +679,33 @@ admin password; images are kept unflashed until the coordinator clears it.
   flash-write time of a signed image against the 30 s tunnel idle timeout, `sys.boot`, `remote_admin_from` on a unit,
   the loop watchdog, the parser fixes, and the Elecrow and RC32-Morse images.
 
+## v1.10.1 (unreleased), 2026-12-23
+
+**The bench failure** (1.10.0, reported by the management-server session): the server's 2,844,672-byte image
+uploaded signed to the AP rc32-d8ec through the tunnel of rc32-ddc4 (the via unit, on the GL-MT1300's USB) stopped
+after 104,828 bytes reached the AP; 41 s later the AP's parser gave up ("upload aborted") and the router's agent got a
+broken pipe. ddc4 afterwards: `heap_min` 34,715 B, under the HaLow RAM guard's 48 KB bulk floor. The same image
+uploaded straight to ddc4 over USB, and live signed calls through the tunnel, worked.
+
+**Cause** (from the code; the bench numbers fit it): the relay acknowledged the fast side's data only as it went on,
+but the fast side (USB) still filled a whole 64 KB receive window, and those frames stayed in their USB driver
+buffers, which are internal RAM (`usbnet.cpp` copies each frame into `malloc`, under the 4 KB PSRAM threshold), while
+they waited; and toward HaLow lwIP could push its whole 64 KB send buffer into the HaLow driver at once, a driver packet
+in internal RAM per segment. Together that is well over the ~100 KB the via unit has free: the guard dropped bulk HaLow
+frames, lwIP retransmitted on doubling timeouts, and after 30 s without progress the relay's idle timeout cut both
+sides.
+
+**Fix:** what waits in the relay is copied into a PSRAM pbuf (the driver buffer is freed at once), and at most
+8 segments (11,680 B) are queued toward the far side unacknowledged. Port forwards share the relay and get the same
+toward their LAN host. `sys.mgmt.tunnel.refused_by` counts refusals per code.
+
+- **Host test** (`tests/host/run_host_tests.py`, the relay on a fake lwIP, a model of a HaLow link that drops frames
+  once more than 24 KB is queued and then recovers only through doubling retransmission timeouts): 2.8 MB from a fast
+  side through a 45 KB/s link arrive in order in 63 s, the reply comes back and both sides close; at most 11,680 B
+  queued toward the slow side and one frame of driver buffer held; the same with a quarter of `tcp_write` calls
+  refused; 300 KB over a 3 KB/s link (100 s, never idle 30 s). 1.10.0's relay in the same model holds 66,990 B of
+  driver buffers and is cut by the idle timeout after 31.5 s, as on the bench. Parser tests: 11 of 11, as for 1.10.0.
+- **hil.py** tier `tunnel` now also sends a 2 MB body through the tunnel to the destination's `/api/ota` (signed with
+  the via unit's key, so answered 401 only after the whole body) and checks `refused_by`.
+- **Not tested on hardware** yet: the rerun of the tunnel upload on the bench.
+

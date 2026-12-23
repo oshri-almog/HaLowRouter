@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Host tests (no board): the web server's request parser (libraries/HLR_WebServer) with a scripted client.
+"""Host tests (no board): the TCP relay of the port forwards and tunnels (HaLowRouter/tcprelay.cpp) on a fake
+lwIP, and the web server's request parser (libraries/HLR_WebServer) with a scripted client.
 
     python firmware/tests/host/run_host_tests.py [--original]
 
@@ -26,11 +27,26 @@ def build_run(parsing, extra, out):
     return subprocess.run([str(out)]).returncode
 
 
+def relay_run(out):
+    """tcprelay.cpp on a fake lwIP (relay_test.cpp)."""
+    # copied next to nothing else, so its "halow_if.h" is the shim's, not the firmware's
+    src = out.parent / "relay_src"
+    src.mkdir(exist_ok=True)
+    for f in ("tcprelay.cpp", "tcprelay.h"):
+        shutil.copy(FW / "HaLowRouter" / f, src / f)
+    cmd = ["g++", "-std=gnu++17", "-O1", "-w", f"-I{HERE / 'shim_lwip'}", f"-I{src}",
+           str(HERE / "relay_test.cpp"), str(src / "tcprelay.cpp"), "-o", str(out)]
+    subprocess.run(cmd, check=True)
+    return subprocess.run([str(out)]).returncode
+
+
 def main():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="hlr-host-"))
     try:
-        print("== HLR_WebServer (vendored)", flush=True)
-        rc = build_run(LIB / "Parsing.cpp", [], tmp / "t.exe")
+        print("== TCP relay (tcprelay.cpp)", flush=True)
+        rc = relay_run(tmp / "r.exe")
+        print("\n== HLR_WebServer (vendored)", flush=True)
+        rc = build_run(LIB / "Parsing.cpp", [], tmp / "t.exe") or rc
         if "--original" in sys.argv:
             print("\n== the core's original Parsing.cpp (expected to fail)", flush=True)
             orig = tmp / "Parsing.cpp"

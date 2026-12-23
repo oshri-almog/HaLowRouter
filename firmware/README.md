@@ -530,7 +530,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `tools/build_demo.py` | builds the GitHub Pages UI demo (`docs/demo/index.html`) from `web/index.html`; the simulated router is in `docs/demo/*.js`. Run it after every UI change |
 | `tools/screenshots.py` | regenerates `docs/screenshots/` from the mock server (needs `pip install playwright` and Edge or Chrome) |
 | `tools/ui_smoke.py` | Playwright smoke test of the mesh gateway UI against the mock server's `--mesh` worlds (same requirements as screenshots.py) |
-| `tests/host/` | host tests (no board): the web server's request parser with a scripted client (`python tests/host/run_host_tests.py`) |
+| `tests/host/` | host tests (no board): the TCP relay on a fake lwIP, the web server's request parser with a scripted client (`python tests/host/run_host_tests.py`) |
 | `tools/console.py` | sends one serial-console command and prints the reply |
 
 ## Online firmware update
@@ -687,11 +687,13 @@ records in flash), `cfgsafe.cpp` (rev, commit-confirm), `fwupdate.cpp` (firmware
   route). One lease per address (a new one replaces it and closes its connections), at most 2; a lease that runs
   out ends no connection already open; `POST /api/mgmt/tunnel/close` (signed) ends the caller's lease and its
   connections, and from a LAN admin (Basic) every lease, as does unpairing or a re-key. A spliced connection is
-  the port forwards' relay (`tcprelay.cpp`: `tcp_recved` backpressure) with a 30 s idle timeout; its pcbs have the
+  the port forwards' relay (`tcprelay.cpp`: `tcp_recved` backpressure; from 1.10.1 what waits is kept in PSRAM and
+  at most 8 segments are queued toward the destination, so a fast opener cannot starve the HaLow link of internal
+  RAM) with a 30 s idle timeout; its pcbs have the
   lowest lwIP priority, so the web server's connections come first when lwIP runs short. The token is compared in
   constant time and never logged. Refusals of a lease: 403 (unsigned), 400 (bad `ttl_s`), 503 with `code`
   `memory`, `busy` (2 other openers hold a lease) or `listen` (no port free). `sys.mgmt.tunnel`: `leases`,
-  `conns` (open now), `refused`, `bytes_in` (opener to destination), `bytes_out`, `opened`, `port` (0: no
+  `conns` (open now), `refused` and, from 1.10.1, `refused_by` (per `ERR` code), `bytes_in` (opener to destination), `bytes_out`, `opened`, `port` (0: no
   listener: unpaired) and `list` (`from`, `expires_s`, `conns` per lease); the Management card shows them, with **Close
   tunnels**.
 - **Signed uploads** (`caps.mgmt.ota`): `POST /api/ota?size=<bytes>&sha256=<64 hex>[&confirm_s=60..900]` with

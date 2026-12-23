@@ -8,7 +8,9 @@
 // Each relayed connection has two sides: `out` (the connection that came in) and `in` (our
 // connection onward). Data received on one side is queued in that side's `pending` chain and
 // acknowledged (tcp_recved) only once it has been handed to the other side's send buffer, so a
-// slow side holds back the fast one (backpressure) instead of piling data up in RAM.
+// slow side holds back the fast one (backpressure) instead of piling data up in RAM. What waits in
+// `pending` is kept in PSRAM, and toward `in` at most maxQueuedIn is written and unacknowledged
+// (1.10.1: both protect the internal RAM a HaLow link needs, see RELAY_QUEUE_IN).
 //
 // Close handling: when a side's FIN arrives (eof) and everything it sent has been forwarded, the
 // other side's TX is shut (tcp_shutdown). Once a side has both received FIN and had its TX shut,
@@ -18,11 +20,21 @@
 #pragma once
 #include <lwip/tcp.h>
 
+// At most this much written to the `in` side and not yet acknowledged by its peer (RelayOps.maxQueuedIn).
+// Every segment lwIP sends over HaLow becomes a driver packet in internal RAM until it is on the air;
+// with lwIP's 64 KB send buffer a fast sender (USB, Ethernet) on the `out` side let one connection push
+// ~40 of them (~70 KB) into the HaLow queue at once, below the RAM guard's floor (memguard.h): bulk
+// frames were dropped, lwIP's retransmission timer backed off past the 30 s idle timeout, and a firmware
+// upload through a tunnel died after ~100 KB (1.10.0). 8 segments keep a HaLow link busy (~10 KB in
+// flight) without that.
+#define RELAY_QUEUE_IN (8 * TCP_MSS)
+
 struct RelayConn;
 struct RelayOps {
   uint32_t idleMs;                                          // aborted after this long without data
   void (*onBytes)(RelayConn *c, bool outToIn, uint16_t n);  // optional: n bytes handed to the other side
   void (*onError)(RelayConn *c);                            // optional: a side failed (reset, timeout)
+  uint32_t maxQueuedIn;                                     // 0: lwIP's send buffer; else a cap (RELAY_QUEUE_IN)
 };
 struct RelaySide {
   struct tcp_pcb *pcb;
@@ -30,6 +42,7 @@ struct RelaySide {
   uint16_t off;           // bytes of pending->payload already written
   bool eof;               // FIN received on this side
   bool txShut;            // we shut our TX toward this side
+  uint32_t sndMax;        // the pcb's send buffer when attached (empty): sndMax - tcp_sndbuf() = queued
   RelayConn *conn;
 };
 struct RelayConn {
