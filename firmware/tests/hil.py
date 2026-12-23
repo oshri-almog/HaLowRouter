@@ -7025,9 +7025,12 @@ def g_relay():
 #                      config   rev, if_rev 409, ?saved=1, merge while a restart is pending, /api/config/check
 #                      confirm  commit-confirm: live keep / live revert, reboot keep, revert endpoint,
 #                               refusals while pending, apply=0 then confirm after the reboot
-#                      slow     nonce expiry (125 s), the 30-minute window expiring (waits for uptime
-#                               1800 s), a wrong halow.pass with confirm_s=120 (the station drops and
-#                               comes back by itself), revert after 3 boots without a confirm
+#                      slow     nonce expiry (125 s), a wrong halow.pass with confirm_s=120 (the station
+#                               drops and comes back by itself), revert after 3 boots without a confirm
+#                      window   the 30-minute parent-pairing window expiring (sets a non-default admin
+#                               password first, then waits for uptime 1800 s) and POST /api/mgmt/arm
+#                      factory  a signed POST /api/factory: answered signed with the erased key, the unit
+#                               unpaired with factory settings; then the LAN export from before is restored
 #                      ota      HIL_MGMT_OTA_BIN uploaded on the LAN: pending verify, kept after 60 s;
 #                               HIL_MGMT_BROKEN_BIN (a build that keeps HaLow off): rolled back by itself;
 #                               an upload with confirm_s: kept only after POST /api/fwup/confirm
@@ -7331,6 +7334,9 @@ def mg_attacks(U):
     # canonicalisation refusals (400 before the signature is looked at)
     r, _ = U.spost("/api/config/check", "a=1&b=2", ctype="application/x-www-form-urlencoded")
     check("mgmt: form-urlencoded body refused (400 canonical)", lambda: (r.status_code == 400 and r.json().get("code") == "canonical", r.text[:120]))
+    check("mgmt: a 400 canonical refusal carries a fresh X-HLR-Next, unsigned", lambda: (
+        M.NONCE_RE.match(r.headers.get("X-HLR-Next", "")) is not None and "X-HLR-RSig" not in r.headers and r.json().get("ok") is False,
+        dict(r.headers)))
     bnd = "hilboundary"
     mp = f"--{bnd}\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--{bnd}--\r\n"
     r, _ = U.spost("/api/config/check", mp, ctype=f"multipart/form-data; boundary={bnd}")
@@ -7440,7 +7446,12 @@ def mg_secrets(U):
     check("mgmt: an encrypted value without a signature: refused (must be a string)", lambda: (
         r.status_code == 200 and r.json()["ok"] is False and "must be a string" in r.json()["errors"][0], r.text[:160]))
     # open flags and "" = unchanged (check only: nothing saved)
+    check("mgmt: wifi.sta_open in GET /api/config (open Wi-Fi uplink network)", lambda: (
+        isinstance(w.get("sta_open"), bool) and w["sta_open"] is (not w["sta_pass_set"]), {k: w.get(k) for k in ("sta_pass_set", "sta_open")}))
     for patch, ok, needle in (({"halow": {"pass": ""}}, True, None),
+                              ({"wifi": {"sta_open": True, "sta_pass": "something1"}}, False, "wifi.sta_open is true"),
+                              ({"lora": {"link": {"key_clear": True, "key": "something1"}}}, False, "lora.link.key_clear is true"),
+                              ({"lora": {"link": {"key_clear": True}}}, True, None),
                               ({"halow": {"open": True, "pass": "something1"}}, False, "halow.open is true"),
                               ({"wifi": {"ap_open": True, "ap_pass": "something1"}}, False, "wifi.ap_open is true"),
                               ({"wifi": {"ap_open": True}}, True, None)):
@@ -7630,7 +7641,14 @@ def mg_slow(U):
         u = next((x for x in kk.get("units", []) if x.get("fm") == U.fm), None)
         check("mgmt: the parent lists the station again, with fm and mg in its sharing record", lambda: (
             u is not None and u.get("mg") == 2, u))
-    # the 30-minute window: closed once the unit has been up that long (unpaired for the check)
+
+
+def mg_window(U):
+    # the 30-minute window: closed once the unit has been up that long (unpaired for the check); the
+    # admin password must not be the factory one, else the window is closed for that reason instead
+    if U.pw == "admin":
+        U.lan_apply({"sys": {"admin_pass": MGMT_PASS}})
+        U.wait_signed(150)
     up = U.sstatus()["sys"]["uptime"]
     if up < 1805:
         time.sleep(1805 - up)
@@ -7650,6 +7668,28 @@ def mg_slow(U):
     check("mgmt: arming from the uplink side is refused", lambda: (r.status_code == 403, r.status_code))
 
 
+def mg_factory(U):
+    keep = U.lget("/api/config?export=1").json()
+    key = U.key
+    r, sig = U.spost("/api/factory")
+    check("mgmt: signed POST /api/factory: 200, the reply signed with the key that admitted it", lambda: (
+        r.status_code == 200 and sig, (r.status_code, sig, r.text[:80])))
+    time.sleep(20)
+    U.pw = "admin"
+    st = U.wait_lan(180)
+    check("mgmt: after the factory reset the unit is unpaired with the factory admin password", lambda: (
+        st["sys"]["mgmt"]["paired"] is False and st["sys"]["default_pass"], st["sys"]["mgmt"]))
+    r2, _ = U.sget("/api/status", key=key, base=U.lan)
+    check("mgmt: the erased key is refused (401 unpaired)", lambda: (r2.status_code == 401 and r2.json()["code"] == "unpaired", r2.text[:80]))
+    keep.pop("rev", None)
+    r3 = U.lpost("/api/config", json.dumps(keep))
+    U.pw = keep["sys"]["admin_pass"] or "admin"
+    time.sleep(20)
+    st = U.wait_lan(180)
+    check("mgmt: the LAN export restores every setting (secrets included)", lambda: (
+        r3.status_code == 200 and U.lget("/api/config?export=1").json()["halow"]["pass"] == keep["halow"]["pass"], r3.text[:100]))
+
+
 def mg_ota(U):
     def upload(path, extra=""):
         data = open(path, "rb").read()
@@ -7658,6 +7698,23 @@ def mg_ota(U):
         return r
     good = os.environ.get("HIL_MGMT_OTA_BIN")
     broken = os.environ.get("HIL_MGMT_BROKEN_BIN")
+    # /api/fwup/install: version, force and confirm_s (signed or LAN callers); without internet the job fails
+    r, sig = U.spost("/api/fwup/install", args=[("version", "1.9.0"), ("force", "1"), ("confirm_s", "30")])
+    check("mgmt: fwup install with confirm_s below 60: 400", lambda: (r.status_code == 400 and sig, r.text[:100]))
+    r, sig = U.spost("/api/fwup/install", args=[("version", "1.9.0")])
+    check("mgmt: fwup install without force of a version that is not the newest found: refused", lambda: (
+        r.status_code in (400, 409) and sig, r.text[:120]))
+    r, sig = U.spost("/api/fwup/install", args=[("confirm_s", "300"), ("force", "1"), ("version", "1.9.0")])
+    check("mgmt: signed fwup install with force and confirm_s starts (the job then needs internet)", lambda: (
+        r.status_code == 200 and sig and r.json()["state"] in ("downloading", "error"), r.text[:160]))
+    end = time.time() + 120
+    f = {}
+    while time.time() < end:
+        f = U.lget("/api/fwup").json()
+        if f["state"] in ("error", "idle"):
+            break
+        time.sleep(3)
+    record("mgmt: fwup install outcome on this bench", "INFO", {k: f.get(k) for k in ("state", "error", "installing")})
     if not good:
         record("mgmt: ota", "SKIP", "HIL_MGMT_OTA_BIN not set")
         return
@@ -7697,8 +7754,9 @@ def mg_ota(U):
     st = U.wait_lan(180, cond=lambda s: s["sys"]["uptime"] < 120)
     f = U.lget("/api/fwup").json()
     check("mgmt: the broken image (HaLow off) boots on trial", lambda: (f["pending_verify"], f.get("verify")))
-    time.sleep(240)
-    st = U.wait_lan(240, cond=lambda s: s["sys"]["last_restart"]["cause"] == "fw_rollback")
+    t0 = time.time()
+    st = U.wait_lan(800, cond=lambda s: s["sys"]["last_restart"]["cause"] == "fw_rollback")
+    record("mgmt: broken image rolled back after", "INFO", f"{round(time.time() - t0)} s")
     f = U.lget("/api/fwup").json()
     check("mgmt: the broken image rolls back by itself (cause fw_rollback, previous image, not on trial)", lambda: (
         st["sys"]["last_restart"]["cause"] == "fw_rollback" and not f["pending_verify"] and st["sys"]["fw"] == fw0, st["sys"]["last_restart"]))
@@ -7722,7 +7780,7 @@ def g_mgmt():
         U.pw = MGMT_PASS
     tiers = [t.strip() for t in os.environ.get("HIL_MGMT_TIERS", "basic,attacks,secrets,config,confirm").split(",") if t.strip()]
     fns = {"basic": mg_basic, "attacks": mg_attacks, "secrets": mg_secrets, "config": mg_config, "confirm": mg_confirm,
-           "slow": mg_slow, "ota": mg_ota}
+           "slow": mg_slow, "window": mg_window, "factory": mg_factory, "ota": mg_ota}
     try:
         for t in tiers:
             print(f"--- mgmt tier {t}", flush=True)

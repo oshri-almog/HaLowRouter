@@ -779,7 +779,7 @@
              spi_mhz: e.spi_mhz, speed: e.speed === 10 ? '10' : e.speed === 100 ? '100' : 'auto' },
       wifi: secrets({ mode: f.mode, ap_ssid: f.ap_ssid, ap_pass: f.ap_pass, ap_channel: f.ap_channel, ap_hidden: !!f.ap_hidden,
               ap_max_clients: f.ap_max_clients, lan: lanToJson(f.lan), sta_ssid: f.sta_ssid, sta_pass: f.sta_pass,
-              tx_power_qdbm: f.tx_power_qdbm }, [['ap_pass', 'ap_open'], ['sta_pass', null]]),
+              tx_power_qdbm: f.tx_power_qdbm }, [['ap_pass', 'ap_open'], ['sta_pass', 'sta_open']]),
       halow: secrets({ mode: h.mode, region: h.region, ssid: h.ssid, pass: h.pass, channel: h.channel, bw: h.bw,
                max_stas: h.max_stas, tx_power_dbm: h.tx_power_dbm, beacon_tu: h.beacon_tu, dtim: h.dtim,
                ap_isolate: !!h.ap_isolate, lan: lanToJson(h.lan), mesh_peers: peers, bases: bases, base_names: names, bases_only: !!h.bases_only,
@@ -1172,12 +1172,15 @@
       }
       return true;
     }
-    function plainSecretIn(o, k, setKey, path, dst, key, size) {
+    function clearSecretIn(o, k, clearKey, path, clearPath, dst, key, size) {   // lora.link.key + key_clear
       var r = secretIn(o, k, path);
       if (!r.ok) return false;
-      if (!posted) { if (r.v !== null) setSecret(dst, key, r.v, size); }
-      else if (r.v) setSecret(dst, key, r.v, size);
-      else if (triBool(o, setKey) === 0) setSecret(dst, key, '', size);
+      if (!posted) { if (r.v !== null) setSecret(dst, key, r.v, size); return true; }
+      var clear = triBool(o, clearKey) === 1;
+      if (r.v) {
+        if (clear) { err = clearPath + ' is true but ' + path + ' is set: send one of them'; return false; }
+        setSecret(dst, key, r.v, size);
+      } else if (clear) setSecret(dst, key, '', size);
       return true;
     }
     function getNum(o, k, dst, key, lo, hi) {
@@ -1324,7 +1327,7 @@
       ok = ok && netPassIn(o, 'ap_pass', 'ap_open', 'wifi.ap_pass', 'wifi.ap_open', c.wifi, 'ap_pass', 65, 'ap_pass');
       getBool(o, 'ap_hidden', c.wifi, 'ap_hidden');
       getStr(o, 'sta_ssid', c.wifi, 'sta_ssid', 33);
-      ok = ok && plainSecretIn(o, 'sta_pass', 'sta_pass_set', 'wifi.sta_pass', c.wifi, 'sta_pass', 65);
+      ok = ok && netPassIn(o, 'sta_pass', 'sta_open', 'wifi.sta_pass', 'wifi.sta_open', c.wifi, 'sta_pass', 65);
       ok = ok && getNum(o, 'ap_channel', c.wifi, 'ap_channel', 1, WIFI_MAX_CHANNEL) &&
            getNum(o, 'ap_max_clients', c.wifi, 'ap_max_clients', 1, 10) &&
            getNum(o, 'tx_power_qdbm', c.wifi, 'tx_power_qdbm', 0, 84) &&
@@ -1417,7 +1420,7 @@
       if (ok && ll && !isObj(ll)) { err = 'lora.link must be an object'; ok = false; }
       if (ok && ll) {
         ok = getNum(ll, 'flrc_kbps', L.link, 'flrc_kbps', 260, 2600) && getNum(ll, 'beacon_s', L.link, 'beacon_s', 5, 600);
-        ok = ok && plainSecretIn(ll, 'key', 'key_set', 'lora.link.key', L.link, 'key', 33);
+        ok = ok && clearSecretIn(ll, 'key', 'key_clear', 'lora.link.key', 'lora.link.key_clear', L.link, 'key', 33);
         if (ok && item(ll, 'modem')) {
           var mv = jstr(ll, 'modem');
           if (mv === 'auto' || mv === 'flrc' || mv === 'lora') L.link.modem = mv;

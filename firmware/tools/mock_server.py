@@ -96,7 +96,7 @@ FW = "1.9.0"
 MGMT_WORLD = False   # --mgmt
 # signed management (mgmt.cpp): paired or not, and a change waiting for its confirm (cfgsafe.cpp)
 MGMT = {"paired": False, "kid": None, "auth_fail": 0, "armed": 0.0, "pending": None, "rev": "3f9a1c0d5b7e2a64"}
-SECRETS = [("wifi", "ap_pass", "ap_open"), ("wifi", "sta_pass", None), ("halow", "pass", "open")]   # + lora.link.key
+SECRETS = [("wifi", "ap_pass", "ap_open"), ("wifi", "sta_pass", "sta_open"), ("halow", "pass", "open")]   # + lora.link.key
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {
@@ -1694,12 +1694,14 @@ def apply_config(body):
         if v:
             if open_ is True:
                 return f"{sec}.{ok} is true but {sec}.{k} is set: send one of them"
+            if not ok and bo.get(k + "_clear") is True:
+                return f"{sec}.{k}_clear is true but {sec}.{k} is set: send one of them"
             no[k] = v
         elif open_ is True:
             no[k] = ""
         elif open_ is False and not co.get(k):
             return f"{sec}.{k} is required: the network is open now (send a password, or {sec}.{ok} true)"
-        elif not ok and bo.get(k + "_set") is False:
+        elif not ok and bo.get(k + "_clear") is True:   # lora.link.key_clear: back to "derived from the HaLow network"
             no[k] = ""
         else:
             no[k] = co.get(k, "")

@@ -172,5 +172,8 @@
   ["HaLow password empty keeps the saved one (1.9)", {"halow": {"pass": ""}}, null, {"via": "check"}],
   ["Wi-Fi AP opened explicitly (1.9)", {"wifi": {"ap_open": true}}, null, {"via": "check"}],
   ["HaLow open on every build (1.9)", {"halow": {"open": true, "pass": "x"}}, "halow.open is true but halow.pass is set", {"board": "*", "backend": "*"}],
-  ["parent pairing off (1.9)", {"sys": {"mgmt_parent_pair": false}}, null, {"via": "check", "board": "*", "backend": "*"}]
+  ["parent pairing off (1.9)", {"sys": {"mgmt_parent_pair": false}}, null, {"via": "check", "board": "*", "backend": "*"}],
+  ["Wi-Fi client open with a password (1.9)", {"wifi": {"sta_open": true, "sta_pass": "longenough1"}}, "wifi.sta_open is true but wifi.sta_pass is set"],
+  ["LoRa link key cleared with a key beside it (1.9)", {"lora": {"link": {"key_clear": true, "key": "longenough1"}}}, "lora.link.key_clear is true but lora.link.key is set"],
+  ["LoRa link key back to derived (1.9)", {"lora": {"link": {"key_clear": true}}}, null, {"via": "check"}]
 ]
