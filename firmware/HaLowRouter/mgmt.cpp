@@ -682,21 +682,21 @@ static String selftest() {
     const char *body = "{\"halow\":{\"channel\":28}}";
     char fm[13];
     strcpy(fm, s_fm);
-    strcpy(s_fm, "2884859DD8EC");   // the vectors' unit
+    strcpy(s_fm, "0E5EA1000042");   // the vectors' unit
     String c = mgmtCanonical("POST", "/api/config", k, v, 2, "application/json", (const uint8_t *)body, strlen(body),
                              "00112233445566778899aabb", kid);
     expect("canonical", c, "HLR1\nPOST\n/api/config\n6:if_rev16:9f86d081884c7d659:confirm_s3:120\napplication/json\n24\n"
                            "4299c1e5e66628fe1e9334a5532faa6fb6f2b97183d1e90110b464858a2cc70b\n00112233445566778899aabb\n"
-                           "2884859DD8EC\nba7d4e6aec199216");
+                           "0E5EA1000042\nba7d4e6aec199216");
     hmacHex(key, c, hex);
-    expect("request sig", hex, "d9893298d1e94ddfada0787a981fad2bae6989b45789c0413086d84ab3d5e125");
+    expect("request sig", hex, "8b9d5aebec1fd5512f4ea549e79897d83438bbf60fccaf61c62448680aa08a42");
     String k2[2] = {"host", "note"}, v2[2] = {"a b", "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d"};
     c = mgmtCanonical("POST", "/api/ping", k2, v2, 2, "application/json", (const uint8_t *)"{}", 2, "00112233445566778899aabb", kid);
     hmacHex(key, c, hex);
-    expect("utf-8 request sig", hex, "c9ddf845d39b553043af4ce4629121a8e84c3c2ae20a83641aea4fc53d734888");
+    expect("utf-8 request sig", hex, "402ab95cbaf875d16aea9a98ed3b0a70051ee1af85b513c1382c1f128186313b");
     c = mgmtCanonical("GET", "/api/status", nullptr, nullptr, 0, "", nullptr, 0, "00112233445566778899aabb", kid);
     hmacHex(key, c, hex);
-    expect("GET sig", hex, "0c18e8a9578e4ea7152c9cc7ac3110e8d2834f883da56f4cb73aabcda0ddff30");
+    expect("GET sig", hex, "81524da077ea28f128acbf15b506f8ab9d1890a78d1c8c0d4930c8b524cdaa15");
     strcpy(s_fm, fm);
   }
   // a reply and the /api/mgmt signature
@@ -709,11 +709,11 @@ static String selftest() {
     mgmtSha256Hex("", 0, bh);
     hmacHex(key, String("HLR1R\n00112233445566778899aabb\n204\nffeeddccbbaa998877665544\n") + bh, hex);
     expect("empty reply sig", hex, "d8582884f58f9a00cc70bd448cb01816413873e4ac3b5bc7551008655be09c26");
-    const char *mb = "{\"api\":1,\"fw\":\"1.9.0\",\"board\":\"rc32\",\"fm\":\"2884859DD8EC\",\"paired\":true,\"kid\":\"ba7d4e6aec199216\","
+    const char *mb = "{\"api\":1,\"fw\":\"1.9.0\",\"board\":\"rc32\",\"fm\":\"0E5EA1000042\",\"paired\":true,\"kid\":\"ba7d4e6aec199216\","
                      "\"boot\":\"1a2b3c4d\",\"nonce\":\"00112233445566778899aabb\"}";
     mgmtSha256Hex(mb, strlen(mb), bh);
     hmacHex(key, String("HLR1M\n0123456789abcdef0123456789abcdef\n") + bh, hex);
-    expect("mgmt sig", hex, "ee0b696bba7b414cda59d72f69bca9a00fa5aa480fa4adc499b96337585a05cc");
+    expect("mgmt sig", hex, "c194fc62bd588154d48f20019f7f4f7df5daebee0ce4c9e8e16f0365fa949695");
   }
   // pairing with the vectors' fixed private keys
   {
@@ -721,15 +721,15 @@ static String selftest() {
     memset(upriv, 0x22, 32);
     char upub[65], proof[65], pkid[17];
     String err;
-    if (!pairWith(upriv, "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13", "2884859DD8EC", pk, upub, proof, err)) {
+    if (!pairWith(upriv, "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13", "0E5EA1000042", pk, upub, proof, err)) {
       bad += String(bad.length() ? ", " : "") + "pairing (" + err + ")";
     } else {
       expect("unit pub", upub, "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20");
       hexOf(pk, 32, hex);
-      expect("pair key", hex, "d31b4ed8edea1cfd8e0c283158ea5c6df41111381f017d79f1b1dddf49b06b1c");
+      expect("pair key", hex, "d1a228a78b40f193efd8be5278c298b58e16f1f47bd1d405fed4b20c285c3767");
       kidOf(pk, pkid);
-      expect("pair kid", pkid, "1cef34fc577dad9f");
-      expect("proof", proof, "f9bb31fa3ecfe4a61a26636f8084b70a785096b0f9df2bc99c8ad3ae29b1e9f7");
+      expect("pair kid", pkid, "04fb3fef8b6b9745");
+      expect("proof", proof, "677b8ab66b9b7eeb18d8e6775e12ccb54bf2ba1219baeb7976f06cd936ec0eb0");
     }
   }
   // secret fields

@@ -147,7 +147,7 @@ def dec_field(key: bytes, path: str, value: dict) -> str:
 
 def vectors():
     key = bytes(range(32))                      # 000102...1f
-    fm = "2884859DD8EC"
+    fm = "0E5EA1000042"  # fictional
     kid = kid_of(key)
     nonce = "00112233445566778899aabb"
     nxt = "ffeeddccbbaa998877665544"

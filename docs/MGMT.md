@@ -18,7 +18,7 @@ secrets never cross the network in clear.
 - **Management key:** 32 random bytes per unit, shared by the unit and the server, set by pairing (§5). One key
   per unit, never per site.
 - **kid:** the first 8 bytes of `SHA-256("HLR1 kid" || key)`, as 16 lowercase hex digits.
-- **fm:** the factory MAC (the USB serial number), 12 uppercase hex digits, no separators, e.g. `2884859DD8EC`.
+- **fm:** the factory MAC (the USB serial number), 12 uppercase hex digits, no separators, e.g. `0E5EA1000042`.
 - **Storage on the unit:** A/B records with a CRC in the `spiffs` partition (RC32 0x670000, XIAO 0x710000), which no
   other code uses. The key is never in NVS, never in the config blob, export, restore, templates or revert. A
   factory reset (`/api/factory`, the console's `factory`) erases it.
@@ -79,7 +79,7 @@ refusal of a request that carries `X-HLR-Auth`, the 400 `canonical` ones before 
 - `GET /api/mgmt[?c=<challenge>]` is open (no Basic, any source; the Host check stays) and answers
 
   ```json
-  {"api":1,"fw":"1.9.0","board":"rc32","fm":"2884859DD8EC","paired":true,"kid":"ba7d4e6aec199216",
+  {"api":1,"fw":"1.9.0","board":"rc32","fm":"0E5EA1000042","paired":true,"kid":"ba7d4e6aec199216",
    "boot":"1a2b3c4d","nonce":"00112233445566778899aabb",
    "parent_pair":{"enabled":true,"open":false,"remaining_s":0}}
   ```

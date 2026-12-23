@@ -623,6 +623,15 @@ network on the factory HaLow credentials. `tools/mgmt_ref.py` was the signing cl
 - **Bench artifact:** the AP's port-forward relay refused about 2% of the connections under the test's rapid
   connection churn (`port_forwards[].errors` 7 of 332); the test client retries a refused connection (the request
   never reached the station).
+**Release images (2026-12-23).** The shared vectors were regenerated with a fictional factory MAC (0E5EA1000042, in
+place of a real board's) before the release; only the on-device self-test's expected values changed in `mgmt.cpp`.
+The release images were rebuilt from the release commit (RC32 d813c37e, XIAO b6fbb014, XIAO Elecrow 204a29a5); the
+images tested above (RC32 e2791dbc, XIAO b2026874) were the same tree before that change, rebuilt byte for byte from
+it. The RC32 release image went onto the test network's AP over HaLow (a web upload through the GL-MT1300 and the RC32
+on its USB, 2.8 MB in 2 minutes): booted on trial, kept after 60 s healthy, and the management server read both
+stations' configuration over the signed path through it. End to end with the SegAP management server (pairing over
+USB and over HaLow, signed changes with confirm and revert): see the server's DESIGN.md, "Signed management".
+
 - **Not tested:** the app-level rollback fallback (every bootloader here supports rollback); an online install with
   `confirm_s` that downloads (the test network has no internet: the job started and failed with "cannot connect to
   GitHub"); the NVS room refusal (NVS was never full); `lat` / `lon` / `fix_s` (no GPS fix indoors); pairing through a
