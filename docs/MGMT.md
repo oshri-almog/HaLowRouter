@@ -321,7 +321,8 @@ What the contract above leaves open, as firmware 1.10 does it. None of it change
 - **Status.** `sys.mgmt.tunnel` = `{"leases","conns","refused","bytes_in","bytes_out","opened","port","list"}`:
   `leases` and `conns` are open now (`conns` counts connections in their handshake too), `refused` counts `ERR`
   answers since the boot, `bytes_in` opener → destination, `bytes_out` back, `opened` connections spliced since
-  the boot, `port` the listener's (0: none), `list` one `{"from","expires_s","conns"}` per live lease.
+  the boot, `port` the listener's (0: none, the unit is unpaired), `list` one `{"from","expires_s","conns"}` per
+  live lease.
 - **Signed upload.** Checked when the file part starts: the canonical rules of §3 over the query arguments (a
   missing or upper-case `sha256`, or a `size` that is not a positive decimal number, is 400 `canonical` with a
   fresh, unsigned `X-HLR-Next`), the content type before `;` must be `multipart/form-data` (any case), then
