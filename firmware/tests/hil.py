@@ -14,7 +14,7 @@ Topology:
 
   python tests/hil.py [group ...]
   groups: api validate validate_morse net dns clients fwd e2e halow wifi sys ota stress usb usbwan multiwan multibase
-          meshgw relay (run only when named)
+          meshgw relay mgmt (run only when named)
 
 Bench settings (environment):
   ANDROID_SERIAL    the phone, when more than one adb device is connected
@@ -83,6 +83,10 @@ firmware has the selector.
   HIL_ETH_SRC       with HIL_ETH=w5100: the PC's address on REMOTE's W5100 LAN (default: found from
                     the local 169.254 addresses)
   Passwords read from consoles stay in memory; record() scrubs them from all output.
+
+Signed management (group "mgmt", firmware 1.9, docs/MGMT.md; run by name only, phoneless): a unit under
+test reached on its uplink side and on its LAN, with tools/mgmt_ref.py as the signing client. See the
+HIL_MGMT_* settings at g_mgmt below (HIL_MGMT_URL, HIL_MGMT_LAN, HIL_MGMT_COM, HIL_MGMT_TIERS, ...).
 
 Several gateways on one 802.11s mesh (group "meshgw", F3; run by name only, it reconfigures BASE and REMOTE):
   tier A: BASE a classic mesh gateway with REMOTE a mesh point (A0, A0b), then BASE numbered gateway 1
@@ -316,6 +320,17 @@ class Router:
         "" when no such line came."""
         out = self.serial(cmd, wait=wait, until=lambda b: re.search(rb"(?m)^(OK|ERR)\b.*\n", b) is not None)
         return next((ln.strip() for ln in out.splitlines() if re.match(r"(OK|ERR)\b", ln.strip())), "")
+
+    def serial_export(self):
+        """The config with its secrets: `config export` (1.9 masks them in `config`, as GET /api/config does);
+        `config` on older firmware, which printed them."""
+        try:
+            c = self.serial_json("config export")
+            if isinstance(c, dict) and "sys" in c:
+                return c
+        except ValueError:
+            pass
+        return self.serial_json("config")
 
     def serial_apply(self, patch, wait=20):
         out = self.serial("config set " + json.dumps(patch), wait=2)
@@ -1171,8 +1186,8 @@ def g_halow():
     remote_link(180)
 
     def open_net():
-        REMOTE.serial_apply({"halow": {"pass": ""}}, wait=2)
-        BASE.apply({"halow": {"pass": ""}})
+        REMOTE.serial_apply({"halow": {"open": True}}, wait=2)   # 1.9: open is explicit ("" keeps the password)
+        BASE.apply({"halow": {"open": True}})
         s2 = remote_link(180)
         sc = REMOTE.get("/api/scan/halow", timeout=90).json().get("results", [])
         sec = [r["security"] for r in sc if r["ssid"] == "HaLowRouter"]
@@ -1248,7 +1263,7 @@ def g_wifi():
     check("Wi-Fi AP: hidden SSID, channel 11, TX power 8.5 dBm", ap_props)
 
     def ap_open():
-        REMOTE.apply({"wifi": {"ap_hidden": False, "ap_pass": "", "tx_power_qdbm": 0, "ap_channel": 6}}, timeout=150)
+        REMOTE.apply({"wifi": {"ap_hidden": False, "ap_open": True, "tx_power_qdbm": 0, "ap_channel": 6}}, timeout=150)
         remote_link()
         sc = BASE.get("/api/scan/wifi", timeout=60).json()["results"]
         e = [r for r in sc if r["ssid"] == "HaLowRouter-DD60"]
@@ -3224,12 +3239,12 @@ def g_meshgw():
         record("meshgw group", "SKIP", f"needs Heltec firmware with several-gateway mesh support on BASE ({why})")
         return
     okr, whyr = mg_support(REMOTE)
-    before = BASE.serial_json("config")
+    before = BASE.serial_export()
     hl0 = before["halow"]
     radio = {k: hl0[k] for k in ("region", "channel", "bw")}
     restore = {"halow": {k: hl0[k] for k in MG_SAVE_HALOW if k in hl0},
                "sys": {"dns_proxy": before["sys"]["dns_proxy"]}}
-    rbefore = REMOTE.serial_json("config") if okr else None
+    rbefore = REMOTE.serial_export() if okr else None
     rchanged = False
     base_host = before["sys"]["hostname"]
     tiers = (os.environ.get("HIL_MESHGW_TIERS") or "ABCD").upper()
@@ -3927,7 +3942,7 @@ def g_multiwan():
             # the phone on BASE's AP (192.168.4.x too, routed to REMOTE's HaLow address) is refused
             # with remote_admin off
             name = "multiwan T13 admin on REMOTE's HaLow address from BASE's AP (peer inside REMOTE's LAN subnet) -> 403"
-            bl = BASE.serial_json("config") if online else {}
+            bl = BASE.serial_export() if online else {}
             if not online:   # the phone may then send traffic beyond BASE's AP over mobile data
                 record(name, "BLOCKED", "BASE uplink has no internet")
             elif not (bl["halow"]["lan"].get("nat") is True or bl["wifi"]["lan"].get("nat") is False):
@@ -4087,9 +4102,9 @@ class MbBlocked(Exception):
 
 
 def mb_config(U):
-    """U's running config over its console. The console prints the Wi-Fi and HaLow passwords in
-    clear; they are registered with secret() and this copy is never recorded unredacted."""
-    c = U.serial_json("config")
+    """U's running config over its console, with the Wi-Fi and HaLow passwords in clear (`config export`);
+    they are registered with secret() and this copy is never recorded unredacted."""
+    c = U.serial_export()
     for blk, k in (("wifi", "sta_pass"), ("wifi", "ap_pass"), ("halow", "pass")):
         secret((c.get(blk) or {}).get(k))
     return c
@@ -6985,14 +7000,832 @@ def g_relay():
         record("relay: counters", "INFO", end)
 
 
+# ---------------------------------------------------------------------------
+# signed management (firmware 1.9, docs/MGMT.md): group "mgmt", run by name only
+# ---------------------------------------------------------------------------
+#
+# The unit under test (UUT) is reached twice: from its uplink side (HIL_MGMT_URL: through its parent,
+# e.g. a TCP port forward on a HaLow AP to the station's HaLow address, so the UUT sees the AP's
+# address, an uplink-side peer) and on its own LAN (HIL_MGMT_LAN, e.g. a XIAO's USB LAN), plus its
+# console (HIL_MGMT_COM). tools/mgmt_ref.py is the signing client (the same code the shared vectors
+# come from). The UUT must not be on the factory HaLow credentials (the parent-pairing window
+# refuses those) and its HaLow uplink must be the only way the HIL_MGMT_URL path works.
+#
+#   HIL_MGMT_URL     uplink-side base URL of the UUT (required)
+#   HIL_MGMT_LAN     LAN base URL of the UUT (required)
+#   HIL_MGMT_COM     the UUT's console port (required)
+#   HIL_MGMT_PASS    a non-default admin password the group sets for the parent-pairing cases and
+#                    restores to "admin" at the end (default: hil-mgmt-pass)
+#   HIL_MGMT_TIERS   comma-separated, in order (default: basic,attacks,secrets,config,confirm):
+#                      basic    /api/mgmt, caps, the pairing paths and their refusals, re-key, unpair
+#                      attacks  replay, unknown / evicted nonces, wrong kid, bad signature, forms,
+#                               "plain", NUL bytes, duplicate / empty keys, tampering, Host, CSRF,
+#                               the Basic-failure block (a signature is never blocked), heap
+#                      secrets  masking, *_set / open flags, "" = unchanged, encrypted fields, exports
+#                      config   rev, if_rev 409, ?saved=1, merge while a restart is pending, /api/config/check
+#                      confirm  commit-confirm: live keep / live revert, reboot keep, revert endpoint,
+#                               refusals while pending, apply=0 then confirm after the reboot
+#                      slow     nonce expiry (125 s), a wrong halow.pass with confirm_s=120 (the station
+#                               drops and comes back by itself), revert after 3 boots without a confirm
+#                      window   the 30-minute parent-pairing window expiring (sets a non-default admin
+#                               password first, then waits for uptime 1800 s) and POST /api/mgmt/arm
+#                      factory  a signed POST /api/factory: answered signed with the erased key, the unit
+#                               unpaired with factory settings; then the LAN export from before is restored
+#                      ota      HIL_MGMT_OTA_BIN uploaded on the LAN: pending verify, kept after 60 s;
+#                               HIL_MGMT_BROKEN_BIN (a build that keeps HaLow off): rolled back by itself;
+#                               an upload with confirm_s: kept only after POST /api/fwup/confirm
+#   HIL_MGMT_AP_LAN  the parent AP's LAN URL (slow tier: it lists the station again after the revert)
+
+MGMT_PASS = os.environ.get("HIL_MGMT_PASS", "hil-mgmt-pass")
+secret(MGMT_PASS)
+
+
+def _mref():
+    sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+    import mgmt_ref  # noqa: E402  (tools/mgmt_ref.py, the reference implementation)
+    return mgmt_ref
+
+
+def _mg_http(method, url, **kw):
+    """requests.request, retried when the connection is refused or reset before an answer: the bench's
+    uplink path is a TCP port forward on the parent AP, whose relay now and then refuses a connection
+    under rapid churn (counted in its status port_forwards[].errors); such a request never reached the
+    unit under test, so its nonce is still unused."""
+    for i in range(4):
+        try:
+            return requests.request(method, url, **kw)
+        except requests.ConnectionError:
+            if i == 3:
+                raise
+            time.sleep(2)
+
+
+class MgmtUnit:
+    """A unit reached on its uplink side (signed) and on its LAN (Basic)."""
+
+    def __init__(self):
+        self.url = os.environ["HIL_MGMT_URL"].rstrip("/")
+        self.lan = os.environ["HIL_MGMT_LAN"].rstrip("/")
+        self.com = os.environ["HIL_MGMT_COM"]
+        self.M = _mref()
+        self.key = None
+        self.fm = None
+        self.nxt = None
+        self.pw = "admin"
+        self.console = Router("UUT", self.com, 0, "")
+
+    # --- open endpoint / LAN Basic
+    def info(self, base=None, c=None):
+        return _mg_http("GET", (base or self.url) + "/api/mgmt" + (f"?c={c}" if c else ""), timeout=15)
+
+    def nonce(self):
+        return self.info().json()["nonce"]
+
+    def lget(self, path, auth=None, **kw):
+        return requests.get(self.lan + path, auth=auth or ("admin", self.pw), headers=XRW, timeout=30, **kw)
+
+    def lpost(self, path, body=b"", auth=None, headers=None, **kw):
+        h = dict(XRW)
+        h.update(headers or {})
+        return requests.post(self.lan + path, data=body, auth=auth or ("admin", self.pw), headers=h, timeout=30, **kw)
+
+    def lstatus(self):
+        return self.lget("/api/status").json()
+
+    # --- signed requests
+    def sreq(self, method, path, args=(), body=None, ctype=None, nonce=None, headers=None, key=None, fm=None,
+             sign_args=None, sign_body=None, sign_method=None, sign_path=None, base=None, csrf=True, raw_query=None):
+        """One signed request; returns (response, reply signature valid). sign_*: sign other values than
+        those sent (tampering cases). The X-HLR-Next nonce of the reply is kept for the next request."""
+        from urllib.parse import quote, urlencode
+        key = key or self.key
+        n = nonce or self.nxt or self.nonce()
+        self.nxt = None
+        b = body.encode() if isinstance(body, str) else body
+        ct = ctype if ctype is not None else ("application/json" if b is not None else "")
+        sb = b if sign_body is None else (sign_body.encode() if isinstance(sign_body, str) else sign_body)
+        auth = self.M.sign_request(key, sign_method or method, sign_path or path, list(sign_args if sign_args is not None else args),
+                                   ct, sb or b"", n, fm or self.fm)
+        q = raw_query if raw_query is not None else urlencode(list(args), quote_via=quote)
+        h = {"X-HLR-Auth": auth}
+        if csrf:
+            h.update(XRW)
+        if ct:
+            h["Content-Type"] = ct
+        h.update(headers or {})
+        r = _mg_http(method, (base or self.url) + path + ("?" + q if q else ""), data=b, headers=h, timeout=60)
+        nx, rs = r.headers.get("X-HLR-Next"), r.headers.get("X-HLR-RSig")
+        ok = bool(nx and rs) and rs == self.M.reply_sig(key, n, r.status_code, nx, r.content)
+        if nx and self.M.NONCE_RE.match(nx):
+            self.nxt = nx
+        return r, ok
+
+    def sget(self, path, args=(), **kw):
+        return self.sreq("GET", path, args, **kw)
+
+    def spost(self, path, body=None, args=(), **kw):
+        return self.sreq("POST", path, args, body=body if body is not None else None, **kw)
+
+    def sstatus(self):
+        r, ok = self.sget("/api/status")
+        if r.status_code != 200 or not ok:
+            raise RuntimeError(f"signed status: {r.status_code} sig {ok} {r.text[:120]}")
+        return r.json()
+
+    # --- pairing helpers
+    def pair_body(self):
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        priv = X25519PrivateKey.generate()
+        pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        return priv, pub.hex()
+
+    def finish_pair(self, priv, pub_hex, j):
+        """Derive the key from the unit's answer and check its proof, kid and fm; adopt the key."""
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+        shared = priv.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(j["pub"])))
+        key = self.M.pair_key(shared, pub_hex, j["pub"], j["fm"])
+        ok = bool(j.get("ok") is True and j["proof"] == self.M.pair_proof(key, pub_hex, j["pub"], j["fm"]) and
+                  j["kid"] == self.M.kid_of(key) and self.M.FM_RE.match(j["fm"]))
+        if ok:
+            self.key, self.fm, self.nxt = key, j["fm"], None
+        return ok
+
+    def lan_pair(self):
+        priv, pub = self.pair_body()
+        r = self.lpost("/api/mgmt/pair", json.dumps({"pub": pub}))
+        return r, (r.status_code == 200 and self.finish_pair(priv, pub, r.json()))
+
+    def unpair_lan(self):
+        r = self.lpost("/api/mgmt/unpair")
+        self.key = None
+        return r
+
+    def wait_lan(self, timeout=120, cond=None):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                s = self.lstatus()
+                if cond is None or cond(s):
+                    return s
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(3)
+        raise TimeoutError("UUT not back on its LAN")
+
+    def wait_signed(self, timeout=150, cond=None):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                self.nxt = None
+                s = self.sstatus()
+                if cond is None or cond(s):
+                    return s
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(4)
+        raise TimeoutError("UUT not reachable signed on its uplink side")
+
+    def lan_apply(self, patch, timeout=120):
+        """POST a config change on the LAN (reboots unless live) and wait until it is back. A new
+        sys.admin_pass in the patch is used from then on."""
+        up0 = self.lstatus()["sys"]["uptime"]
+        r = self.lpost("/api/config", json.dumps(patch))
+        if r.status_code != 200:
+            raise RuntimeError(f"config rejected: {r.status_code} {r.text[:200]}")
+        self.pw = (patch.get("sys") or {}).get("admin_pass") or self.pw
+        j = r.json()
+        if j.get("reboot"):
+            time.sleep(8)
+            return self.wait_lan(timeout, cond=lambda s: s["sys"]["uptime"] < up0 or s["sys"]["uptime"] < 60), j
+        return self.lstatus(), j
+
+
+def mg_basic(U):
+    M = U.M
+    st = U.lstatus()
+    caps = (st["sys"].get("caps") or {}).get("mgmt") or {}
+    check("mgmt: sys.caps.mgmt is api 1 with every capability (tunnel false)", lambda: (
+        caps == {"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
+                 "fw_verify": True, "tunnel": False}, caps))
+    check("mgmt: console selftest reproduces the shared vectors", lambda: (
+        U.console.serial_reply("mgmt selftest", wait=6).startswith("OK"), U.console.serial_reply("mgmt selftest", wait=6)))
+    U.unpair_lan()
+    r = U.info()
+    j = r.json()
+    check("mgmt: GET /api/mgmt open from the uplink side, unpaired", lambda: (
+        r.status_code == 200 and j["api"] == 1 and j["paired"] is False and j["kid"] is None and M.NONCE_RE.match(j["nonce"])
+        and M.FM_RE.match(j["fm"]) and re.fullmatch(r"[0-9a-f]{8}", j["boot"]) and j["fw"] == st["sys"]["fw"] and
+        set(j["parent_pair"]) == {"enabled", "open", "remaining_s"} and "X-HLR-RSig" not in r.headers, j))
+    U.fm = j["fm"]
+    check("mgmt: fm is the factory MAC", lambda: (U.fm == st["sys"]["mac"].replace(":", ""), (U.fm, st["sys"]["mac"])))
+    r = requests.get(U.url + "/api/status", auth=("admin", U.pw), headers=XRW, timeout=15)
+    check("mgmt: unsigned admin from the uplink side is refused (403)", lambda: (r.status_code == 403, r.status_code))
+    U.key = bytes(range(32))
+    r, ok = U.sget("/api/status")
+    check("mgmt: signed request to an unpaired unit: 401 unpaired with a fresh X-HLR-Next", lambda: (
+        r.status_code == 401 and r.json().get("code") == "unpaired" and M.NONCE_RE.match(r.headers.get("X-HLR-Next", "")) and
+        "X-HLR-RSig" not in r.headers, (r.status_code, r.text[:120], dict(r.headers))))
+    # parent pairing (uplink side, Basic): refused with the default admin password
+    if st["sys"].get("default_pass"):
+        priv, pub = U.pair_body()
+        r = requests.post(U.url + "/api/mgmt/pair", data=json.dumps({"pub": pub}), auth=("admin", "admin"), headers=XRW, timeout=30)
+        check("mgmt: parent pairing refused while the admin password is the default (403 default_pass)", lambda: (
+            r.status_code == 403 and "default_pass" in r.text, (r.status_code, r.text[:160])))
+        U.lan_apply({"sys": {"admin_pass": MGMT_PASS}})
+    else:
+        U.pw = MGMT_PASS
+        record("mgmt: default_pass refusal", "SKIP", "the admin password is not the default one")
+    st = U.lstatus()
+    pp = st["sys"]["mgmt"]["parent_pair"]
+    check("mgmt: status sys.mgmt (paired, kid, auth_fail, last_ok_s, parent_pair)", lambda: (
+        {"paired", "kid", "auth_fail", "last_ok_s", "parent_pair"} <= set(st["sys"]["mgmt"]) and st["sys"]["mgmt"]["paired"] is False,
+        st["sys"]["mgmt"]))
+    if st["sys"].get("halow_default_creds"):
+        check("mgmt: parent pairing closed on the factory HaLow credentials", lambda: (pp["blocked"] == "default_halow", pp))
+        record("mgmt: parent pairing", "SKIP", "the UUT uses the factory HaLow credentials")
+        return
+    # refused with sys.mgmt_parent_pair off
+    U.lan_apply({"sys": {"mgmt_parent_pair": False}})
+    priv, pub = U.pair_body()
+    r = requests.post(U.url + "/api/mgmt/pair", data=json.dumps({"pub": pub}), auth=("admin", U.pw), headers=XRW, timeout=30)
+    check("mgmt: parent pairing refused with sys.mgmt_parent_pair off (403 disabled)", lambda: (
+        r.status_code == 403 and "disabled" in r.text, (r.status_code, r.text[:160])))
+    j = U.info().json()
+    check("mgmt: /api/mgmt parent_pair enabled false, closed", lambda: (
+        j["parent_pair"] == {"enabled": False, "open": False, "remaining_s": 0}, j["parent_pair"]))
+    U.lan_apply({"sys": {"mgmt_parent_pair": True}})
+    j = U.info().json()
+    check("mgmt: /api/mgmt parent_pair open after the boot (non-default password and HaLow credentials)", lambda: (
+        j["parent_pair"]["enabled"] and j["parent_pair"]["open"] and 1700 < j["parent_pair"]["remaining_s"] <= 1800, j["parent_pair"]))
+    r = requests.post(U.url + "/api/mgmt/pair", data=json.dumps({"pub": pub}), auth=("admin", "wrong-pass"), headers=XRW, timeout=30)
+    check("mgmt: parent pairing needs the admin login (401)", lambda: (r.status_code == 401, r.status_code))
+    r = requests.post(U.url + "/api/mgmt/pair", data=json.dumps({"pub": pub}), auth=("admin", U.pw), timeout=30)
+    check("mgmt: parent pairing needs X-Requested-With (400)", lambda: (r.status_code == 400, r.status_code))
+    r = requests.post(U.url + "/api/mgmt/pair", data=json.dumps({"pub": pub}), auth=("admin", U.pw), headers=XRW, timeout=30)
+    ok = r.status_code == 200 and U.finish_pair(priv, pub, r.json())
+    check("mgmt: parent pairing from the uplink side inside the window (proof, kid, fm check out)", lambda: (ok, r.text[:200]))
+    if not ok:
+        return
+    r, sig = U.sget("/api/status")
+    check("mgmt: signed GET /api/status from the uplink side: 200 with a valid reply signature", lambda: (
+        r.status_code == 200 and sig and r.json()["sys"]["mgmt"]["paired"] and r.json()["sys"]["mgmt"]["kid"] == M.kid_of(U.key),
+        (r.status_code, sig)))
+    r2, sig2 = U.sget("/api/config")
+    check("mgmt: X-HLR-Next chains the next signed request (no GET /api/mgmt in between)", lambda: (
+        r2.status_code == 200 and sig2 and "rev" in r2.json(), (r2.status_code, sig2)))
+    priv2, pub2 = U.pair_body()
+    r = requests.post(U.url + "/api/mgmt/pair", data=json.dumps({"pub": pub2}), auth=("admin", U.pw), headers=XRW, timeout=30)
+    check("mgmt: parent pairing refused once paired (403 paired)", lambda: (r.status_code == 403 and "paired" in r.text, (r.status_code, r.text[:120])))
+    c = "0123456789abcdef0123456789abcdef"
+    r = U.info(c=c)
+    check("mgmt: GET /api/mgmt?c= is signed with the key when paired (HLR1M)", lambda: (
+        r.headers.get("X-HLR-RSig") == M.mgmt_sig(U.key, c, r.content) and r.json()["kid"] == M.kid_of(U.key), dict(r.headers)))
+    r = U.info(c="xyz")
+    check("mgmt: GET /api/mgmt?c= with a bad challenge: 400", lambda: (r.status_code == 400, r.status_code))
+    # signed re-key: the reply is signed with the old key, the proof with the new one
+    old = U.key
+    priv3, pub3 = U.pair_body()
+    r, sig = U.spost("/api/mgmt/pair", json.dumps({"pub": pub3}))
+    okk = r.status_code == 200 and sig and U.finish_pair(priv3, pub3, r.json())
+    check("mgmt: signed re-key (reply signed with the old key, proof with the new one)", lambda: (okk and U.key != old, (r.status_code, sig, r.text[:160])))
+    r, sig = U.sget("/api/status", key=old)
+    check("mgmt: the old key is refused after the re-key (401 kid)", lambda: (r.status_code == 401 and r.json().get("code") == "kid", r.text[:120]))
+    # LAN pairing while paired (the local admin may re-pair)
+    r, ok = U.lan_pair()
+    check("mgmt: LAN pairing with Basic while paired (re-pair)", lambda: (ok, r.text[:160]))
+    # console pairing
+    priv4, pub4 = U.pair_body()
+    out = U.console.serial(f"mgmt pair {pub4}", wait=4, until=lambda b: b'"proof"' in b and b"}" in b.split(b'"proof"')[-1])
+    line = next((ln.strip() for ln in out.splitlines() if ln.strip().startswith('{"ok":true')), "")
+    okc = bool(line) and U.finish_pair(priv4, pub4, json.loads(line))
+    check("mgmt: console `mgmt pair <pub>` prints the same answer and pairs", lambda: (okc, line[:160] or out[-200:]))
+    st = U.sstatus()
+    check("mgmt: signed status after console pairing", lambda: (st["sys"]["mgmt"]["kid"] == M.kid_of(U.key), st["sys"]["mgmt"]))
+    # unpair (signed), then pair again on the LAN for the next tiers
+    r, sig = U.spost("/api/mgmt/unpair")
+    check("mgmt: signed unpair (reply signed with the erased key)", lambda: (r.status_code == 200 and sig, (r.status_code, sig)))
+    r, sig = U.sget("/api/status")
+    check("mgmt: after unpair: 401 unpaired", lambda: (r.status_code == 401 and r.json().get("code") == "unpaired", r.text[:120]))
+    r = requests.post(U.url + "/api/mgmt/unpair", auth=("admin", U.pw), headers=XRW, timeout=15)
+    check("mgmt: unpair with Basic from the uplink side refused (403)", lambda: (r.status_code == 403, r.status_code))
+    r, ok = U.lan_pair()
+    check("mgmt: paired again on the LAN", lambda: (ok, r.text[:120]))
+
+
+def mg_attacks(U):
+    M = U.M
+    # replay: the same nonce twice
+    n = U.nonce()
+    r1, s1 = U.sget("/api/status", nonce=n)
+    r2, s2 = U.sget("/api/status", nonce=n)
+    check("mgmt: replay (the same nonce twice): 200 then 401 nonce", lambda: (
+        r1.status_code == 200 and s1 and r2.status_code == 401 and r2.json().get("code") == "nonce", (r1.status_code, r2.status_code, r2.text[:100])))
+    r, _ = U.sget("/api/status", nonce="00" * 12)
+    check("mgmt: an unknown nonce: 401 nonce", lambda: (r.status_code == 401 and r.json().get("code") == "nonce", r.text[:100]))
+    # wrong kid: refused before the nonce is looked at, so that nonce still works
+    n = U.nonce()
+    r, _ = U.sget("/api/status", nonce=n, key=os.urandom(32))
+    r2, s2 = U.sget("/api/status", nonce=n)
+    check("mgmt: wrong kid: 401 kid, the nonce is not consumed", lambda: (
+        r.status_code == 401 and r.json().get("code") == "kid" and r2.status_code == 200 and s2, (r.text[:100], r2.status_code)))
+    # bad signature: consumes the nonce, counts in auth_fail
+    af0 = U.sstatus()["sys"]["mgmt"]["auth_fail"]
+    n = U.nonce()
+    r, _ = U.sget("/api/status", nonce=n, sign_path="/api/config")
+    r2, _ = U.sget("/api/status", nonce=n)
+    af1 = U.sstatus()["sys"]["mgmt"]["auth_fail"]
+    check("mgmt: bad signature: 401 signature, nonce consumed, sys.mgmt.auth_fail + 1", lambda: (
+        r.status_code == 401 and r.json().get("code") == "signature" and r2.json().get("code") == "nonce" and af1 == af0 + 1,
+        (r.text[:80], r2.text[:80], af0, af1)))
+    # evicted: a fifth nonce evicts the oldest of the same peer
+    ns = [U.nonce() for _ in range(5)]
+    r, _ = U.sget("/api/status", nonce=ns[0])
+    r2, s2 = U.sget("/api/status", nonce=ns[4])
+    check("mgmt: at most 4 outstanding nonces (the 5th evicts the 1st)", lambda: (
+        r.status_code == 401 and r.json().get("code") == "nonce" and r2.status_code == 200, (r.status_code, r2.status_code)))
+    # canonicalisation refusals (400 before the signature is looked at)
+    r, _ = U.spost("/api/config/check", "a=1&b=2", ctype="application/x-www-form-urlencoded")
+    check("mgmt: form-urlencoded body refused (400 canonical)", lambda: (r.status_code == 400 and r.json().get("code") == "canonical", r.text[:120]))
+    check("mgmt: a 400 canonical refusal carries a fresh X-HLR-Next, unsigned", lambda: (
+        M.NONCE_RE.match(r.headers.get("X-HLR-Next", "")) is not None and "X-HLR-RSig" not in r.headers and r.json().get("ok") is False,
+        dict(r.headers)))
+    bnd = "hilboundary"
+    mp = f"--{bnd}\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--{bnd}--\r\n"
+    r, _ = U.spost("/api/config/check", mp, ctype=f"multipart/form-data; boundary={bnd}")
+    check("mgmt: multipart body refused (400 canonical)", lambda: (r.status_code == 400 and r.json().get("code") == "canonical", r.text[:120]))
+    r, _ = U.sget("/api/log", raw_query="plain=x", sign_args=[])
+    check("mgmt: a query argument named plain refused (400)", lambda: (r.status_code == 400 and "plain" in r.text, r.text[:120]))
+    r, _ = U.spost("/api/config/check", b'{"sys":{}}\x00{"x":1}')
+    check("mgmt: a NUL byte in the body refused (400: shorter than Content-Length)", lambda: (r.status_code == 400 and r.json().get("code") == "canonical", r.text[:120]))
+    r, _ = U.sget("/api/log", raw_query="a=1&a=2", sign_args=[("a", "1")])
+    check("mgmt: duplicate argument refused (400)", lambda: (r.status_code == 400 and "duplicate" in r.text, r.text[:120]))
+    r, _ = U.sget("/api/log", raw_query="=x", sign_args=[])
+    check("mgmt: empty argument name refused (400)", lambda: (r.status_code == 400 and "empty" in r.text, r.text[:120]))
+    r, _ = U.sget("/api/log", raw_query="a=1%002", sign_args=[("a", "1")])
+    check("mgmt: a NUL byte in an argument refused (400)", lambda: (r.status_code == 400 and "NUL" in r.text, r.text[:120]))
+    r, _ = U.sget("/api/sta~tus", sign_path="/api/status")   # "~" is not in [A-Za-z0-9/_.-]
+    check("mgmt: a path that is not signable refused (400)", lambda: (r.status_code == 400, (r.status_code, r.text[:100])))
+    r = requests.get(U.url + "/api/status", headers={"X-HLR-Auth": "v1 kid=ABC nonce=1 sig=2"}, timeout=15)
+    check("mgmt: malformed X-HLR-Auth refused (400 canonical)", lambda: (r.status_code == 400 and r.json().get("code") == "canonical", r.text[:120]))
+    # tampering (401 signature)
+    r, _ = U.sget("/api/log", args=[("since", "2")], sign_args=[("since", "1")])
+    check("mgmt: a tampered argument: 401 signature", lambda: (r.status_code == 401 and r.json().get("code") == "signature", r.text[:100]))
+    r, _ = U.spost("/api/config/check", '{"sys":{"ntp":"b"}}', sign_body='{"sys":{"ntp":"a"}}')
+    check("mgmt: a tampered body: 401 signature", lambda: (r.status_code == 401 and r.json().get("code") == "signature", r.text[:100]))
+    r, _ = U.sreq("POST", "/api/log/clear", sign_method="GET")
+    check("mgmt: another method than signed: 401 signature", lambda: (r.status_code == 401 and r.json().get("code") == "signature", r.text[:100]))
+    r, _ = U.sget("/api/status", fm="000000000000")
+    check("mgmt: signed for another unit (fm): 401 signature", lambda: (r.status_code == 401 and r.json().get("code") == "signature", r.text[:100]))
+    # CSRF and Host stay; their refusals are signed replies
+    r, sig = U.spost("/api/log/clear", csrf=False)
+    check("mgmt: signed POST without X-Requested-With: 400, reply signed", lambda: (r.status_code == 400 and sig, (r.status_code, sig)))
+    r, sig = U.sget("/api/status", headers={"Host": "attacker.example"})
+    check("mgmt: signed request with a foreign Host: 403, reply signed", lambda: (r.status_code == 403 and sig, (r.status_code, sig)))
+    r, sig = U.sget("/api/no-such-thing")
+    check("mgmt: signed 404 is a signed reply too", lambda: (r.status_code == 404 and sig, (r.status_code, sig)))
+    r, sig = U.spost("/api/log/clear", body=b"", ctype="application/json")
+    check("mgmt: a bodyless POST with Content-Type application/json and Content-Length 0 (as the relays send)", lambda: (
+        r.status_code == 200 and sig, (r.status_code, r.text[:100])))
+    r0, sig0 = U.sget("/", headers={"Accept-Encoding": "identity"})
+    check("mgmt: a signed reply is never compressed (GET / answers a signed request with 406, signed)", lambda: (
+        r0.status_code == 406 and sig0 and "Content-Encoding" not in r0.headers, (r0.status_code, dict(r0.headers))))
+    r, sig = U.sget("/api/ping", args=[("count", "1"), ("host", "127.0.0.1")])
+    check("mgmt: arguments with values (signed GET /api/ping)", lambda: (r.status_code == 200 and sig, (r.status_code, r.text[:80])))
+    r, sig = U.spost("/api/config/check", json.dumps({"sys": {"ntp": "a b.example"}}), args=[("note", "\u05e9\u05dc\u05d5\u05dd a+b")])
+    check("mgmt: UTF-8 and space in an argument (percent-encoded) verify", lambda: (r.status_code == 200 and sig, (r.status_code, r.text[:100])))
+    # Basic failures are blocked per peer, a valid signature never
+    for _ in range(5):
+        requests.get(U.lan + "/api/status", auth=("admin", "wrong-pass"), headers=XRW, timeout=15)
+    r = requests.get(U.lan + "/api/status", auth=("admin", U.pw), headers=XRW, timeout=15)
+    check("mgmt: 5 failed Basic logins block that peer (429 with Retry-After, also with the right password)", lambda: (
+        r.status_code == 429 and int(r.headers.get("Retry-After", "0")) > 0, (r.status_code, dict(r.headers))))
+    r, sig = U.sget("/api/status", base=U.lan)
+    check("mgmt: a valid signature from the blocked peer is admitted (never 429)", lambda: (r.status_code == 200 and sig, r.status_code))
+    time.sleep(31)
+    r = requests.get(U.lan + "/api/status", auth=("admin", U.pw), headers=XRW, timeout=15)
+    check("mgmt: the block ends after 30 s", lambda: (r.status_code == 200, r.status_code))
+    # heap: a burst of signed requests
+    h0 = U.sstatus()["sys"]
+    for _ in range(40):
+        U.sget("/api/status")
+    h1 = U.sstatus()["sys"]
+    check("mgmt: 40 signed status requests: no heap leak (heap_free within 8 KB)", lambda: (
+        h1["heap_free"] > h0["heap_free"] - 8192, {"before": (h0["heap_free"], h0["heap_min"]), "after": (h1["heap_free"], h1["heap_min"])}))
+    record("mgmt: heap", "INFO", {"heap_free": h1["heap_free"], "heap_min": h1["heap_min"]})
+
+
+def mg_secrets(U):
+    M = U.M
+    r, sig = U.sget("/api/config")
+    c = r.json()
+    h, w, ll = c["halow"], c["wifi"], c["lora"]["link"]
+    check("mgmt: GET /api/config masks every secret, with *_set and open flags", lambda: (
+        c["sys"]["admin_pass"] == "" and h["pass"] == "" and w["ap_pass"] == "" and w["sta_pass"] == "" and ll["key"] == "" and
+        isinstance(h.get("pass_set"), bool) and isinstance(w.get("ap_pass_set"), bool) and isinstance(w.get("sta_pass_set"), bool) and
+        isinstance(ll.get("key_set"), bool) and h["open"] is (not h["pass_set"]) and w["ap_open"] is (not w["ap_pass_set"]),
+        {"halow": {k: h.get(k) for k in ("pass", "pass_set", "open")}, "wifi": {k: w.get(k) for k in ("ap_pass_set", "ap_open", "sta_pass_set")}}))
+    lx = U.lget("/api/config?export=1").json()
+    check("mgmt: LAN export with Basic has the secrets in clear", lambda: (
+        lx["halow"]["pass"] != "" and lx["sys"]["admin_pass"] == U.pw and "pass_set" not in lx["halow"], {"admin": lx["sys"]["admin_pass"] == U.pw}))
+    r, sig = U.sget("/api/config", args=[("export", "1")])
+    sx = r.json()
+    dec = {}
+    try:
+        for path in M.SECRET_PATHS:
+            a, b = path.rsplit(".", 1)
+            o = sx
+            for p in a.split("."):
+                o = o[p]
+            dec[path] = M.dec_field(U.key, path, o[b])
+    except Exception as e:  # noqa: BLE001
+        dec["error"] = repr(e)
+    check("mgmt: signed export: every secret encrypted, decrypts to the LAN export's value", lambda: (
+        sig and dec.get("halow.pass") == lx["halow"]["pass"] and dec.get("sys.admin_pass") == lx["sys"]["admin_pass"] and
+        dec.get("wifi.ap_pass") == lx["wifi"]["ap_pass"] and dec.get("lora.link.key") == lx["lora"]["link"]["key"], list(dec)))
+    # encrypted secrets in a signed /api/config/check
+    iv = os.urandom(12)
+    body = {"halow": {"pass": M.enc_field(U.key, "halow.pass", "fresh-halow-pass", iv)}}
+    r, sig = U.spost("/api/config/check", json.dumps(body))
+    check("mgmt: signed /api/config/check with an encrypted halow.pass: ok", lambda: (r.status_code == 200 and sig and r.json()["ok"], r.text[:160]))
+    body = {"halow": {"pass": M.enc_field(U.key, "wifi.ap_pass", "fresh-halow-pass", iv)}}
+    r, sig = U.spost("/api/config/check", json.dumps(body))
+    check("mgmt: an encrypted value under another field's AAD is refused", lambda: (
+        r.status_code == 200 and r.json()["ok"] is False and "cannot decrypt" in r.json()["errors"][0], r.text[:160]))
+    body = {"halow": {"pass": M.enc_field(os.urandom(32), "halow.pass", "fresh-halow-pass", iv)}}
+    r, sig = U.spost("/api/config", json.dumps(body), args=[("apply", "0")])
+    check("mgmt: a value encrypted under another key: 400, nothing saved", lambda: (r.status_code == 400 and "cannot decrypt" in r.text, r.text[:160]))
+    r = U.lpost("/api/config/check", json.dumps({"halow": {"pass": M.enc_field(U.key, "halow.pass", "x" * 9, iv)}}))
+    check("mgmt: an encrypted value without a signature: refused (must be a string)", lambda: (
+        r.status_code == 200 and r.json()["ok"] is False and "must be a string" in r.json()["errors"][0], r.text[:160]))
+    # open flags and "" = unchanged (check only: nothing saved)
+    check("mgmt: wifi.sta_open in GET /api/config (open Wi-Fi uplink network)", lambda: (
+        isinstance(w.get("sta_open"), bool) and w["sta_open"] is (not w["sta_pass_set"]), {k: w.get(k) for k in ("sta_pass_set", "sta_open")}))
+    for patch, ok, needle in (({"halow": {"pass": ""}}, True, None),
+                              ({"wifi": {"sta_open": True, "sta_pass": "something1"}}, False, "wifi.sta_open is true"),
+                              ({"lora": {"link": {"key_clear": True, "key": "something1"}}}, False, "lora.link.key_clear is true"),
+                              ({"lora": {"link": {"key_clear": True}}}, True, None),
+                              ({"halow": {"open": True, "pass": "something1"}}, False, "halow.open is true"),
+                              ({"wifi": {"ap_open": True, "ap_pass": "something1"}}, False, "wifi.ap_open is true"),
+                              ({"wifi": {"ap_open": True}}, True, None)):
+        r, sig = U.spost("/api/config/check", json.dumps(patch))
+        j = r.json()
+        check(f"mgmt: check {json.dumps(patch)} -> {'ok' if ok else needle}", lambda j=j, ok=ok, needle=needle: (
+            j["ok"] is ok and (ok or needle in j["errors"][0]), j))
+    # the LAN web UI's round trip: it posts back what GET gave it (masked, with the flags): nothing changes
+    rev0 = U.lget("/api/config").json()["rev"]
+    form = U.lget("/api/config").json()
+    r = U.lpost("/api/config/check", json.dumps(form))
+    check("mgmt: the web form's round trip (GET, post the same document back) validates", lambda: (r.json()["ok"], r.text[:160]))
+    r = U.lpost("/api/config?apply=0", json.dumps(form))
+    after = U.lget("/api/config?export=1").json()
+    check("mgmt: posting the masked document back keeps every secret (export unchanged)", lambda: (
+        r.status_code == 200 and all(after[a][b] == lx[a][b] for a, b in (("halow", "pass"), ("wifi", "ap_pass"), ("wifi", "sta_pass"), ("sys", "admin_pass"))),
+        r.text[:120]))
+    rev1 = U.lget("/api/config").json()["rev"]
+    record("mgmt: rev after a no-change round trip", "INFO", {"before": rev0, "after": rev1})
+
+
+def mg_config(U):
+    r, sig = U.sget("/api/config")
+    c = r.json()
+    st = U.sstatus()
+    check("mgmt: GET /api/config has rev (16 hex) = status sys.rev", lambda: (
+        re.fullmatch(r"[0-9a-f]{16}", c.get("rev", "")) and c["rev"] == st["sys"]["rev"], (c.get("rev"), st["sys"].get("rev"))))
+    rev = c["rev"]
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"update_hour": c["sys"]["update_hour"]}}), args=[("if_rev", "0" * 16)])
+    check("mgmt: POST ?if_rev= with a stale rev: 409 conflict with the current rev", lambda: (
+        r.status_code == 409 and r.json() == {"ok": False, "error": "conflict", "rev": rev} and sig, (r.status_code, r.text)))
+    r, sig = U.spost("/api/config/check", json.dumps({"halow": {"max_stas": 9}}))
+    j = r.json()
+    check("mgmt: POST /api/config/check with an invalid value: ok false, the validator's message", lambda: (
+        r.status_code == 200 and j["ok"] is False and "between 1 and 8" in j["errors"][0] and isinstance(j["warnings"], list), j))
+    r, sig = U.spost("/api/config/check", json.dumps({"sys": {"ntp": "time.example"}}))
+    j = r.json()
+    check("mgmt: POST /api/config/check with a valid change: ok true, nothing saved", lambda: (
+        j["ok"] is True and j["errors"] == [] and U.sstatus()["sys"]["rev"] == rev, j))
+    # live key with if_rev: applied without a restart, new rev
+    hour = (c["sys"]["update_hour"] + 1) % 24
+    up0 = st["sys"]["uptime"]
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"update_hour": hour}}), args=[("if_rev", rev)])
+    j = r.json()
+    check("mgmt: POST with the current if_rev: saved, a live key applies without a restart, new rev in the reply", lambda: (
+        r.status_code == 200 and j["live"] and not j["reboot"] and j["rev"] != rev, j))
+    rev2 = j.get("rev")
+    st = U.sstatus()
+    check("mgmt: the running config has the live change, no restart", lambda: (
+        st["sys"]["rev"] == rev2 and st["sys"]["uptime"] >= up0 and st["sys"]["restart_pending"] is False, st["sys"].get("restart_pending")))
+    # apply=0: saved, restart pending; ?saved=1 shows it; the next POST merges onto it
+    ntp0 = c["sys"]["ntp"]
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"ntp": "hil-a.example"}}), args=[("apply", "0")])
+    r2, sig = U.spost("/api/config", json.dumps({"sys": {"tz": "CET-1CEST,M3.5.0,M10.5.0/3"}}), args=[("apply", "0")])
+    run = U.sget("/api/config")[0].json()
+    sav = U.sget("/api/config", args=[("saved", "1")])[0].json()
+    st = U.sstatus()
+    check("mgmt: apply=0 twice: restart pending, ?saved=1 has both changes, the running config neither", lambda: (
+        r.status_code == 200 and r2.status_code == 200 and st["sys"]["restart_pending"] is True and
+        sav["sys"]["ntp"] == "hil-a.example" and sav["sys"]["tz"].startswith("CET") and run["sys"]["ntp"] == ntp0 and run["rev"] == sav["rev"],
+        {"saved": (sav["sys"]["ntp"], sav["sys"]["tz"]), "running": (run["sys"]["ntp"], run["sys"]["tz"])}))
+    # put them back (saved again = running): restart no longer pending
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"ntp": ntp0, "tz": c["sys"]["tz"]}}), args=[("apply", "0")])
+    st = U.sstatus()
+    check("mgmt: saving the running values again: no restart pending", lambda: (st["sys"]["restart_pending"] is False, st["sys"]["rev"]))
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"update_hour": c["sys"]["update_hour"]}}))
+    check("mgmt: live key back", lambda: (r.json().get("live") is True, r.text[:100]))
+
+
+def mg_confirm(U):
+    c = U.sget("/api/config")[0].json()
+    hour = c["sys"]["update_hour"]
+    st0 = U.sstatus()
+    check("mgmt: nothing pending: sys.config_pending null", lambda: (st0["sys"]["config_pending"] is None, st0["sys"]["config_pending"]))
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"update_hour": (hour + 2) % 24}}), args=[("confirm_s", "30")])
+    check("mgmt: confirm_s below 60 refused (400)", lambda: (r.status_code == 400 and "confirm_s" in r.text, r.text[:100]))
+    # live change kept
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"update_hour": (hour + 2) % 24}}), args=[("confirm_s", "60")])
+    j = r.json()
+    p = U.sstatus()["sys"]["config_pending"]
+    check("mgmt: live change with confirm_s=60: applied, pending (started, live) with the new rev", lambda: (
+        j["live"] and j["confirm_s"] == 60 and p and p["rev"] == j["rev"] and p["started"] and p["live"] and 50 <= p["remaining_s"] <= 60
+        and p["prev_rev"] == c["rev"], (j, p)))
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"ntp": "x.example"}}))
+    check("mgmt: another change while one waits: 409 pending_confirm", lambda: (r.status_code == 409 and r.json()["error"] == "pending_confirm", r.text[:120]))
+    r, sig = U.spost("/api/config/confirm", args=[("rev", "0" * 16)])
+    check("mgmt: confirm with another rev: 409", lambda: (r.status_code == 409, r.text[:120]))
+    r, sig = U.spost("/api/config/confirm", args=[("rev", j["rev"])])
+    st = U.sstatus()
+    check("mgmt: confirm with the new rev: kept, nothing pending", lambda: (
+        r.status_code == 200 and sig and st["sys"]["config_pending"] is None and st["sys"]["rev"] == j["rev"], (r.text[:100], st["sys"]["config_pending"])))
+    r, sig = U.spost("/api/config/confirm", args=[("rev", j["rev"])])
+    check("mgmt: a repeated confirm of the kept rev: 200 (idempotent)", lambda: (r.status_code == 200, r.text[:100]))
+    # live change not confirmed: reverts live
+    rev1 = st["sys"]["rev"]
+    up0 = st["sys"]["uptime"]
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"update_hour": (hour + 3) % 24}}), args=[("confirm_s", "60")])
+    time.sleep(70)
+    st = U.sstatus()
+    cc = U.sget("/api/config")[0].json()
+    check("mgmt: live change without a confirm reverts live after confirm_s (no restart)", lambda: (
+        st["sys"]["config_pending"] is None and st["sys"]["rev"] == rev1 and cc["sys"]["update_hour"] == (hour + 2) % 24 and
+        st["sys"]["uptime"] > up0, (st["sys"]["config_pending"], cc["sys"]["update_hour"], st["sys"]["uptime"])))
+    # revert endpoint (a live change: no restart)
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"update_hour": hour}}), args=[("confirm_s", "120")])
+    r2, sig2 = U.spost("/api/config/revert")
+    cc = U.sget("/api/config")[0].json()
+    check("mgmt: POST /api/config/revert reverts now (live: no restart)", lambda: (
+        r2.status_code == 200 and r2.json()["reboot"] is False and cc["sys"]["update_hour"] == (hour + 2) % 24 and
+        U.sstatus()["sys"]["config_pending"] is None, r2.text[:120]))
+    r, sig = U.spost("/api/config/revert")
+    check("mgmt: revert with nothing pending: 409", lambda: (r.status_code == 409, r.status_code))
+    # a change that needs a restart, kept after it
+    ntp0 = cc["sys"]["ntp"]
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"ntp": "hil-confirm.example", "update_hour": hour}}), args=[("confirm_s", "90")])
+    j = r.json()
+    time.sleep(10)
+    st = U.wait_signed(150, cond=lambda s: s["sys"]["uptime"] < 120)
+    p = st["sys"]["config_pending"]
+    check("mgmt: a change with a restart and confirm_s=90: after the restart it waits (boot 1, started)", lambda: (
+        j["reboot"] and p and p["rev"] == j["rev"] and p["boots"] == 1 and p["started"] and not p["live"], (j, p)))
+    r, sig = U.spost("/api/config/confirm", args=[("rev", j["rev"])])
+    cc = U.sget("/api/config")[0].json()
+    check("mgmt: confirmed after the restart: the change stays", lambda: (
+        r.status_code == 200 and cc["sys"]["ntp"] == "hil-confirm.example" and U.sstatus()["sys"]["config_pending"] is None, r.text[:100]))
+    # apply=0 with confirm_s: the trial starts at the next restart
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"ntp": ntp0}}), args=[("apply", "0"), ("confirm_s", "90")])
+    j = r.json()
+    p = U.sstatus()["sys"]["config_pending"]
+    check("mgmt: apply=0 with confirm_s: pending but not started (remaining = confirm_s)", lambda: (
+        p and not p["started"] and p["remaining_s"] == 90 and not j["reboot"], p))
+    r, sig = U.spost("/api/reboot")
+    time.sleep(10)
+    st = U.wait_signed(150, cond=lambda s: s["sys"]["uptime"] < 120)
+    p = st["sys"]["config_pending"]
+    check("mgmt: after the restart the apply=0 change is on trial (boot 1)", lambda: (p and p["started"] and p["boots"] == 1, p))
+    r, sig = U.spost("/api/config/confirm", args=[("rev", j["rev"])])
+    check("mgmt: and confirmed", lambda: (r.status_code == 200 and U.sget("/api/config")[0].json()["sys"]["ntp"] == ntp0, r.text[:100]))
+
+
+def mg_slow(U):
+    M = U.M
+    n = U.nonce()
+    time.sleep(125)
+    r, _ = U.sget("/api/status", nonce=n)
+    check("mgmt: an expired nonce (125 s old): 401 nonce", lambda: (r.status_code == 401 and r.json().get("code") == "nonce", r.text[:100]))
+    # revert after 3 boots without a confirm
+    c = U.sget("/api/config")[0].json()
+    r, sig = U.spost("/api/config", json.dumps({"sys": {"ntp": "hil-boots.example"}}), args=[("confirm_s", "900")])
+    j = r.json()
+    boots = []
+    for i in range(3):
+        time.sleep(10)
+        st = U.wait_signed(150, cond=lambda s: s["sys"]["uptime"] < 120)
+        boots.append((st["sys"]["config_pending"] or {}).get("boots"))
+        if i < 2:
+            U.spost("/api/reboot")
+    U.spost("/api/reboot")
+    time.sleep(10)
+    st = U.wait_signed(150, cond=lambda s: s["sys"]["uptime"] < 120)
+    cc = U.sget("/api/config")[0].json()
+    check("mgmt: a change never confirmed is reverted on the 4th boot (boots 1, 2, 3, then reverted)", lambda: (
+        boots == [1, 2, 3] and st["sys"]["config_pending"] is None and cc["sys"]["ntp"] == c["sys"]["ntp"] and cc["rev"] == c["rev"],
+        {"boots": boots, "ntp": cc["sys"]["ntp"], "pending": st["sys"]["config_pending"]}))
+    # T4: a wrong halow.pass with confirm_s=120: the station drops, reverts by itself, comes back
+    t0 = time.time()
+    body = {"halow": {"pass": M.enc_field(U.key, "halow.pass", "wrong-pass-123", os.urandom(12))}}
+    r, sig = U.spost("/api/config", json.dumps(body), args=[("confirm_s", "120")])
+    check("mgmt: wrong halow.pass (encrypted) with confirm_s=120 accepted", lambda: (r.status_code == 200 and r.json()["reboot"], r.text[:120]))
+    time.sleep(45)
+    gone = True
+    try:
+        U.nxt = None
+        U.sstatus()
+        gone = False
+    except Exception:  # noqa: BLE001
+        pass
+    check("mgmt: the station is cut off with the wrong password", lambda: (gone, "still reachable over the uplink"))
+    st = U.wait_signed(300)
+    dt = time.time() - t0
+    lr = st["sys"]["last_restart"]
+    check("mgmt: it reverts by itself and comes back over HaLow (restart cause config_revert)", lambda: (
+        st["sys"]["config_pending"] is None and lr["cause"] == "config_revert" and dt < 330, {"after_s": round(dt), "last_restart": lr}))
+    ap = os.environ.get("HIL_MGMT_AP_LAN")
+    if ap:
+        kk = requests.get(ap.rstrip("/") + "/api/clients", auth=AUTH, headers=XRW, timeout=20).json()
+        u = next((x for x in kk.get("units", []) if x.get("fm") == U.fm), None)
+        check("mgmt: the parent lists the station again, with fm and mg in its sharing record", lambda: (
+            u is not None and u.get("mg") == 2, u))
+
+
+def mg_window(U):
+    # the 30-minute window: closed once the unit has been up that long (unpaired for the check); the
+    # admin password must not be the factory one, else the window is closed for that reason instead
+    if U.pw == "admin":
+        U.lan_apply({"sys": {"admin_pass": MGMT_PASS}})
+        U.wait_signed(150)
+    up = U.sstatus()["sys"]["uptime"]
+    if up < 1805:
+        time.sleep(1805 - up)
+    U.unpair_lan()
+    j = U.info().json()
+    priv, pub = U.pair_body()
+    r = requests.post(U.url + "/api/mgmt/pair", data=json.dumps({"pub": pub}), auth=("admin", U.pw), headers=XRW, timeout=30)
+    check("mgmt: 30 minutes after the boot the parent-pairing window is closed (403 expired)", lambda: (
+        r.status_code == 403 and "expired" in r.text and j["parent_pair"]["open"] is False, (r.status_code, r.text[:120], j["parent_pair"])))
+    r = U.lpost("/api/mgmt/arm")
+    j2 = U.info().json()
+    check("mgmt: the local admin re-arms it (POST /api/mgmt/arm on the LAN): open for 30 min", lambda: (
+        r.status_code == 200 and j2["parent_pair"]["open"] and j2["parent_pair"]["remaining_s"] > 1790, (r.text[:120], j2["parent_pair"])))
+    r = requests.post(U.url + "/api/mgmt/pair", data=json.dumps({"pub": pub}), auth=("admin", U.pw), headers=XRW, timeout=30)
+    check("mgmt: parent pairing works again in the armed window", lambda: (r.status_code == 200 and U.finish_pair(priv, pub, r.json()), r.text[:120]))
+    r = requests.post(U.url + "/api/mgmt/arm", auth=("admin", U.pw), headers=XRW, timeout=15)
+    check("mgmt: arming from the uplink side is refused", lambda: (r.status_code == 403, r.status_code))
+
+
+def mg_factory(U):
+    keep = U.lget("/api/config?export=1").json()
+    key = U.key
+    r, sig = U.spost("/api/factory")
+    check("mgmt: signed POST /api/factory: 200, the reply signed with the key that admitted it", lambda: (
+        r.status_code == 200 and sig, (r.status_code, sig, r.text[:80])))
+    time.sleep(20)
+    U.pw = "admin"
+    st = U.wait_lan(180)
+    check("mgmt: after the factory reset the unit is unpaired with the factory admin password", lambda: (
+        st["sys"]["mgmt"]["paired"] is False and st["sys"]["default_pass"], st["sys"]["mgmt"]))
+    r2, _ = U.sget("/api/status", key=key, base=U.lan)
+    check("mgmt: the erased key is refused (401 unpaired)", lambda: (r2.status_code == 401 and r2.json()["code"] == "unpaired", r2.text[:80]))
+    keep.pop("rev", None)
+    r3 = U.lpost("/api/config", json.dumps(keep))
+    U.pw = keep["sys"]["admin_pass"] or "admin"
+    time.sleep(20)
+    st = U.wait_lan(180)
+    check("mgmt: the LAN export restores every setting (secrets included)", lambda: (
+        r3.status_code == 200 and U.lget("/api/config?export=1").json()["halow"]["pass"] == keep["halow"]["pass"], r3.text[:100]))
+
+
+def mg_ota(U):
+    def upload(path, extra=""):
+        data = open(path, "rb").read()
+        r = requests.post(U.lan + f"/api/ota?size={len(data)}{extra}", files={"firmware": (os.path.basename(path), data)},
+                          auth=("admin", U.pw), headers=XRW, timeout=900)
+        return r
+    good = os.environ.get("HIL_MGMT_OTA_BIN")
+    broken = os.environ.get("HIL_MGMT_BROKEN_BIN")
+    # /api/fwup/install: version, force and confirm_s (signed or LAN callers); without internet the job fails
+    r, sig = U.spost("/api/fwup/install", args=[("version", "1.9.0"), ("force", "1"), ("confirm_s", "30")])
+    check("mgmt: fwup install with confirm_s below 60: 400", lambda: (r.status_code == 400 and sig, r.text[:100]))
+    r, sig = U.spost("/api/fwup/install", args=[("version", "1.9.0")])
+    check("mgmt: fwup install without force of a version that is not the newest found: refused", lambda: (
+        r.status_code in (400, 409) and sig, r.text[:120]))
+    r, sig = U.spost("/api/fwup/install", args=[("confirm_s", "300"), ("force", "1"), ("version", "1.9.0")])
+    check("mgmt: signed fwup install with force and confirm_s starts (the job then needs internet)", lambda: (
+        r.status_code == 200 and sig and r.json()["state"] in ("downloading", "error"), r.text[:160]))
+    end = time.time() + 120
+    f = {}
+    while time.time() < end:
+        f = U.lget("/api/fwup").json()
+        if f["state"] in ("error", "idle"):
+            break
+        time.sleep(3)
+    record("mgmt: fwup install outcome on this bench", "INFO", {k: f.get(k) for k in ("state", "error", "installing")})
+    if not good:
+        record("mgmt: ota", "SKIP", "HIL_MGMT_OTA_BIN not set")
+        return
+    r = upload(good)
+    time.sleep(15)
+    st = U.wait_lan(180, cond=lambda s: s["sys"]["uptime"] < 120)
+    f = U.lget("/api/fwup").json()
+    check("mgmt: after an upload the new image is on trial (pending_verify, rollback by the bootloader)", lambda: (
+        r.status_code == 200 and f["pending_verify"] and f["verify"]["rollback"] in ("bootloader", "app") and f["remaining_s"] > 0, f.get("verify")))
+    r2 = U.lpost("/api/config", json.dumps({"sys": {"ntp": "x.example"}}))
+    check("mgmt: config changes wait while the firmware is on trial (409 fw_pending_verify)", lambda: (
+        r2.status_code == 409 and "fw_pending_verify" in r2.text, r2.text[:120]))
+    end = time.time() + 150
+    while time.time() < end and U.lget("/api/fwup").json()["pending_verify"]:
+        time.sleep(5)
+    f = U.lget("/api/fwup").json()
+    check("mgmt: kept after 60 s healthy", lambda: (not f["pending_verify"] and f["verify_note"].startswith("kept"), f["verify_note"]))
+    # an upload that asks for a confirm
+    r = upload(good, "&confirm_s=200")
+    time.sleep(15)
+    U.wait_lan(180, cond=lambda s: s["sys"]["uptime"] < 120)
+    time.sleep(70)
+    f = U.lget("/api/fwup").json()
+    check("mgmt: an upload with confirm_s waits for the confirm after 60 s healthy", lambda: (
+        f["pending_verify"] and f["verify"]["confirm"] and not f["verify"]["confirmed"] and f["verify"]["healthy_s"] >= 60, f.get("verify")))
+    r = U.lpost("/api/fwup/confirm")
+    f = U.lget("/api/fwup").json()
+    check("mgmt: POST /api/fwup/confirm keeps it", lambda: (r.status_code == 200 and not f["pending_verify"], (r.text[:100], f["verify_note"])))
+    r = U.lpost("/api/fwup/confirm")
+    check("mgmt: confirm with no firmware on trial: 409", lambda: (r.status_code == 409, r.status_code))
+    if not broken:
+        record("mgmt: broken image rollback", "SKIP", "HIL_MGMT_BROKEN_BIN not set")
+        return
+    fw0 = U.lstatus()["sys"]["fw"]
+    r = upload(broken)
+    time.sleep(15)
+    st = U.wait_lan(180, cond=lambda s: s["sys"]["uptime"] < 120)
+    f = U.lget("/api/fwup").json()
+    check("mgmt: the broken image (HaLow off) boots on trial", lambda: (f["pending_verify"], f.get("verify")))
+    t0 = time.time()
+    st = U.wait_lan(800, cond=lambda s: s["sys"]["last_restart"]["cause"] == "fw_rollback")
+    record("mgmt: broken image rolled back after", "INFO", f"{round(time.time() - t0)} s")
+    f = U.lget("/api/fwup").json()
+    check("mgmt: the broken image rolls back by itself (cause fw_rollback, previous image, not on trial)", lambda: (
+        st["sys"]["last_restart"]["cause"] == "fw_rollback" and not f["pending_verify"] and st["sys"]["fw"] == fw0, st["sys"]["last_restart"]))
+
+
+def g_mgmt():
+    """Signed management (firmware 1.9, docs/MGMT.md). Run by name: python tests/hil.py mgmt"""
+    missing = [k for k in ("HIL_MGMT_URL", "HIL_MGMT_LAN", "HIL_MGMT_COM") if not os.environ.get(k)]
+    if missing:
+        record("mgmt group", "SKIP", "set " + ", ".join(missing))
+        return
+    U = MgmtUnit()
+    try:
+        if U.info(U.lan).json().get("api") != 1:
+            raise ValueError("no api 1")
+    except Exception as e:  # noqa: BLE001
+        record("mgmt group", "SKIP", f"the UUT has no signed management (firmware before 1.9?): {e}")
+        return
+    st = U.lstatus() if requests.get(U.lan + "/api/status", auth=("admin", "admin"), headers=XRW, timeout=15).status_code == 200 else None
+    if st is None:
+        U.pw = MGMT_PASS
+    tiers = [t.strip() for t in os.environ.get("HIL_MGMT_TIERS", "basic,attacks,secrets,config,confirm").split(",") if t.strip()]
+    fns = {"basic": mg_basic, "attacks": mg_attacks, "secrets": mg_secrets, "config": mg_config, "confirm": mg_confirm,
+           "slow": mg_slow, "window": mg_window, "factory": mg_factory, "ota": mg_ota}
+    try:
+        for t in tiers:
+            print(f"--- mgmt tier {t}", flush=True)
+            try:
+                if t != "basic" and (U.key is None or not U.info().json().get("paired")):
+                    r, ok = U.lan_pair()   # the other tiers need a key
+                    if not ok:
+                        raise RuntimeError(f"pairing on the LAN failed: {r.status_code} {r.text[:120]}")
+                fns[t](U)
+            except Exception as e:  # noqa: BLE001
+                record(f"mgmt tier {t} aborted", False, f"{type(e).__name__}: {e}")
+    finally:
+        try:   # leave it unpaired with the factory admin password, as it came
+            for pw in (U.pw, MGMT_PASS, "admin"):
+                if requests.get(U.lan + "/api/status", auth=("admin", pw), headers=XRW, timeout=15).status_code == 200:
+                    U.pw = pw
+                    break
+            U.unpair_lan()
+            if U.pw != "admin":
+                U.lan_apply({"sys": {"admin_pass": "admin"}})
+        except Exception as e:  # noqa: BLE001
+            record("mgmt: restore (unpaired, admin password)", False, f"{type(e).__name__}: {e}")
+
+
 ALL = {"api": g_api, "validate": g_validate, "validate_morse": g_validate_morse, "net": g_net, "dns": g_dns,
        "clients": g_clients, "fwd": g_fwd, "e2e": g_e2e, "halow": g_halow, "wifi": g_wifi, "sys": g_sys, "ota": g_ota,
        "stress": g_stress, "usb": g_usb, "usbwan": g_usbwan, "multiwan": g_multiwan, "multibase": g_multibase,
-       "meshgw": g_meshgw, "relay": g_relay}
+       "meshgw": g_meshgw, "relay": g_relay, "mgmt": g_mgmt}
 # groups that never use the phone (adb, its relays): a run of only these skips the phone preflight
-PHONELESS = {"multibase", "relay", "usbwan"}
-# groups that run only when named (they change BASE's settings and need a second HaLow station)
-BY_NAME = {"relay"}
+PHONELESS = {"multibase", "relay", "usbwan", "mgmt"}
+# groups that run only when named (they change BASE's settings and need a second HaLow station; mgmt its own bench)
+BY_NAME = {"relay", "mgmt"}
 
 
 def main():

@@ -498,6 +498,14 @@ int gpsSummary(int *sats) {
   return F.have && millis() - F.fixMs < 5000 ? 3 : 2;
 }
 
+bool gpsPosition(double *lat, double *lon, uint32_t *ageS) {
+  if (!cfg.gps.enabled || !F.have) return false;
+  *lat = F.lat;
+  *lon = F.lon;
+  *ageS = (millis() - F.fixMs) / 1000;
+  return true;
+}
+
 static void fill(cJSON *o) {
   uint32_t now = millis();
   cJSON_AddBoolToObject(o, "enabled", cfg.gps.enabled);

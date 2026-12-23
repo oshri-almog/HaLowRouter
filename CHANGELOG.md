@@ -1,5 +1,51 @@
 # Changelog
 
+## v1.9.0 (2026-12-23)
+
+### Added
+- **Signed management** ([docs/MGMT.md](docs/MGMT.md), api 1). A unit paired with the SegAP management server
+  takes requests signed with its own key from any address (over HaLow through the AP above it, through a phone,
+  over USB) without remote admin: HMAC-SHA256 over a canonical form of the request, bound to a single-use nonce the
+  unit issued (`GET /api/mgmt`, open), and every reply signed too. Pairing is an X25519 exchange
+  (`POST /api/mgmt/pair`): from the LAN with the admin login, on the console (`mgmt pair`), re-keyed by a signed
+  request, or from the uplink side with the admin login within 30 minutes of a boot while the unit is unpaired and
+  neither the admin password nor the HaLow credentials are the factory ones (`sys.mgmt_parent_pair`, on by
+  default; the LAN can open a new window; only over the HaLow uplink). The key lives in its own flash records, never in NVS or the config,
+  and a factory reset erases it. Secret fields can be sent AES-256-GCM encrypted. `mgmt selftest` checks the
+  firmware against the shared test vectors (`firmware/tests/mgmt_vectors.json`).
+- **Safe config changes.** `rev` (an id of the saved config) in `GET /api/config` and `/api/status`;
+  `POST /api/config?if_rev=` answers 409 when the config moved; `?saved=1`; a POST while a restart is pending
+  merges onto the saved config; `POST /api/config/check` validates without saving; a save that would not fit in
+  NVS is refused before anything is written. **Commit-confirm:** `?confirm_s=60..900` keeps the previous config,
+  and unless `POST /api/config/confirm?rev=` arrives in time (or after 3 boots without it) the unit goes back to it
+  by itself; `POST /api/config/revert`; `sys.config_pending`; the web UI asks **Keep these settings?**.
+- **Firmware on trial.** A new image is kept only after 60 s healthy (uplink up, AP serving) and, when asked
+  for, a `POST /api/fwup/confirm`; otherwise it rolls back to the previous image by itself (restart cause
+  `fw_rollback`). `POST /api/fwup/install` takes `force=1` and `confirm_s` for signed and LAN callers (reinstall
+  or downgrade), a web upload takes `confirm_s`. `GET /api/fwup` adds `pending_verify` and `remaining_s`.
+- **Status:** `sys.caps.mgmt`, `sys.mgmt`, `sys.config_pending`, `sys.restart_pending`, `sys.rev`,
+  `sys.halow_default_creds`; restart causes `config_revert` and `fw_rollback`. The client-sharing record carries
+  the factory MAC (`fm`), the management state (`mg`) and the last GPS position (`lat`, `lon`, `fix_s`);
+  `/api/clients` units show them.
+- **Web UI:** System → **Management server** card (paired, key id, pairing window, unpair); open-network boxes for
+  the HaLow and Wi-Fi APs; the new-firmware-on-trial banner.
+- **Console:** `config export` (the config with its secrets), `mgmt ...`, `update confirm`.
+- Failed Basic logins are blocked per address: 5 in a row block it for 30 s, doubling up to 15 min (429); a
+  good login clears it.
+
+### Changed
+- **Saved passwords are never shown.** `GET /api/config`, the web UI and the console's `config` return `""` for
+  every secret (admin, HaLow, Wi-Fi AP, Wi-Fi client, LoRa link key) with `*_set` flags; `""` in a POST keeps the
+  saved value. An open network is now explicit: `halow.open` / `wifi.ap_open` true (an empty password no longer
+  means open in a POST), `wifi.sta_open` for an open Wi-Fi uplink network, and `lora.link.key_clear` true puts the
+  LoRa link key back to "derived from the HaLow network". A backup from
+  `?export=1` still has everything and restores as before; a backup of an open network from an older version
+  restores with its password kept (tick *Open network* afterwards). Tools that read passwords from the console
+  use `config export`.
+- `?export=1` (the config with its secrets) is refused to callers admitted only by remote admin.
+- While a config change waits for its confirm or new firmware is on trial, config changes and firmware
+  installs are refused (409 `pending_confirm` / `fw_pending_verify`).
+
 ## v1.8.1 (2026-12-21)
 
 ### Added

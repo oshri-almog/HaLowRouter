@@ -2,6 +2,9 @@
 """Serve web/index.html with a fake JSON API so the UI can be developed (and screenshotted) on a PC.
 Not yet modelled from 1.8.0: the TFT display (caps.display, display config, /api/display*), eth.speed,
 and the status objects ipfrag, traffic and cpu; the GitHub Pages demo (docs/demo) has them.
+From 1.9.0 (signed management, docs/MGMT.md): the masked secrets (*_set, halow.open, wifi.ap_open, "" keeps
+a secret), rev, sys.caps.mgmt, sys.mgmt, sys.config_pending with /api/config/confirm and /api/config/revert,
+/api/mgmt/arm and /api/mgmt/unpair; not the signatures themselves.
 
     python firmware/tools/mock_server.py            ->  http://localhost:8080/
     python firmware/tools/mock_server.py --port 9000
@@ -14,6 +17,8 @@ and the status objects ipfrag, traffic and cpu; the GitHub Pages demo (docs/demo
     python firmware/tools/mock_server.py --mesh gw      ->  numbered mesh gateway 1 of several
     python firmware/tools/mock_server.py --mesh point   ->  mesh point that follows several gateways
     python firmware/tools/mock_server.py --usb-wan      ->  RC32 whose uplink is a phone on its USB port (SegAP)
+    python firmware/tools/mock_server.py --mgmt         ->  paired with a management server, a change waiting
+                                                            for its confirm (the "Keep these settings?" banner)
 
 The sample data describes a "base" unit: Ethernet (W5500 hat) WAN to a home router, a 2.4 GHz
 Wi-Fi AP for phones and laptops, and a HaLow AP with one remote unit associated. The remote unit
@@ -87,16 +92,24 @@ MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
 USB_WAN = False   # --usb-wan
 ADMIN_PASS = ["admin"]   # the running admin password (GET /api/config hides it): the factory one until changed
-FW = "1.8.1"
+FW = "1.9.0"
+MGMT_WORLD = False   # --mgmt
+# signed management (mgmt.cpp): paired or not, and a change waiting for its confirm (cfgsafe.cpp)
+MGMT = {"paired": False, "kid": None, "auth_fail": 0, "armed": 0.0, "pending": None, "rev": "3f9a1c0d5b7e2a64"}
+SECRETS = [("wifi", "ap_pass", "ap_open"), ("wifi", "sta_pass", "sta_open"), ("halow", "pass", "open")]   # + lora.link.key
 
 # sys.caps per board (what /api/status reports; the UI hides what the board cannot do)
 CAPS = {
     "rc32": {"halow_modes": ["off", "ap", "sta", "mesh_gw", "mesh_point"], "regions": None, "wifi": True,
              "eth": True, "halow_scan": True, "max_uplinks": 4, "halow_bases": 4, "halow_scan_async": True,
-             "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021", "gps": True, "usb_modes": ["off", "lan", "wan"]},
+             "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021", "gps": True, "usb_modes": ["off", "lan", "wan"],
+             "mgmt": {"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
+                      "fw_verify": True, "tunnel": False}},
     "xiao": {"halow_modes": ["off", "sta"], "regions": ["US", "CA", "AU"], "wifi": False, "eth": False,
              "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True, "mesh_gw_max": 0,
-             "lora": True, "lora_chip": "SX1262", "gps": True, "usb_modes": ["off", "lan"]},
+             "lora": True, "lora_chip": "SX1262", "gps": True, "usb_modes": ["off", "lan"],
+             "mgmt": {"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
+                      "fw_verify": True, "tunnel": False}},
 }
 
 
@@ -141,7 +154,8 @@ WAN_ADDR = {"dhcp": True, "ip": "192.168.1.2", "mask": "255.255.255.0", "gw": "1
 CFG = {
     "sys": {"hostname": "halow-router-ddc4", "admin_user": "admin", "admin_pass": "", "ntp": "pool.ntp.org",
             "tz": "UTC0", "remote_admin": False, "dns_proxy": True, "dns1": "0.0.0.0", "dns2": "0.0.0.0",
-            "wan_watchdog_min": 0, "mdns": True, "share_clients": True, "auto_update": False, "update_hour": 4},
+            "wan_watchdog_min": 0, "mdns": True, "share_clients": True, "auto_update": False, "update_hour": 4,
+            "mgmt_parent_pair": True},
     # the legacy keys mirror the primary uplink's block in "ifs"
     "wan": {**WAN_ADDR, "order": list(UL_ORDER), "ifs": {k: dict(WAN_ADDR) for k in ("eth", "wifi", "halow", "usb")},
             "inet_probe": "auto", "probe": ["1.1.1.1", "8.8.8.8"], "probe_s": 5, "fail_n": 3, "ok_n": 3,
@@ -224,7 +238,9 @@ def status():
     s["sys"].update({"board": BOARD, "halow_backend": BACKEND,
                      "image_tag": f"HLRBOARD={BOARD};HLRHALOW={BACKEND};", "caps": caps(),
                      # the factory STA MAC (the unit's identity) and whether the password is still "admin"
-                     "mac": SAMPLE_MAC[BOARD], "default_pass": ADMIN_PASS[0] == "admin"})
+                     "mac": SAMPLE_MAC[BOARD], "default_pass": ADMIN_PASS[0] == "admin",
+                     "halow_default_creds": CFG["halow"]["ssid"] == "HaLowRouter" or CFG["halow"]["pass"] == "halowrouter"})
+    s["sys"].update(mgmt_status())
     s["wifi"]["radio_init"] = BOARD != "xiao"
     if BOARD == "xiao":
         xiao_status(s)
@@ -1662,6 +1678,33 @@ def apply_config(body):
     Returns the error text, or "" when saved."""
     new = copy.deepcopy(CFG)
     merge(new, body)
+    new.pop("rev", None)   # GET's rev names the saved config; a document posted back carries it, ignored
+    # secrets (config.cpp netPassIn / plainSecretIn): "" keeps the saved one, the open flags say open
+    for sec, k, ok in SECRETS + [("lora.link", "key", None)]:
+        bo, no, co = body, new, CFG
+        for part in sec.split("."):
+            bo = bo.get(part) if isinstance(bo, dict) else None
+            no, co = no.get(part, {}), co.get(part, {})
+        bo = bo if isinstance(bo, dict) else {}
+        v, open_ = bo.get(k), bo.get(ok) if ok else None
+        if v is not None and not isinstance(v, str):
+            return f"{sec}.{k} must be a string (an encrypted value needs a signed request)"
+        for x in (k + "_set", k + "_clear", ok):
+            no.pop(x, None)
+        if v:
+            if open_ is True:
+                return f"{sec}.{ok} is true but {sec}.{k} is set: send one of them"
+            if not ok and bo.get(k + "_clear") is True:
+                return f"{sec}.{k}_clear is true but {sec}.{k} is set: send one of them"
+            no[k] = v
+        elif open_ is True:
+            no[k] = ""
+        elif open_ is False and not co.get(k):
+            return f"{sec}.{k} is required: the network is open now (send a password, or {sec}.{ok} true)"
+        elif not ok and bo.get(k + "_clear") is True:   # lora.link.key_clear: back to "derived from the HaLow network"
+            no[k] = ""
+        else:
+            no[k] = co.get(k, "")
     err = parse_bases(body.get("halow"), new["halow"])   # parseInto reads halow before the legacy wan keys
     if err:
         return err
@@ -1743,24 +1786,58 @@ def apply_config(body):
     if isinstance(sb.get("admin_pass"), str) and sb["admin_pass"]:   # empty = unchanged
         ADMIN_PASS[0] = sb["admin_pass"]
     new["sys"]["admin_pass"] = ""
+    if isinstance(sb.get("mgmt_parent_pair"), bool):
+        new["sys"]["mgmt_parent_pair"] = sb["mgmt_parent_pair"]
     CFG.clear()
     CFG.update(new)
+    MGMT["rev"] = "%016x" % (int(MGMT["rev"], 16) * 6364136223846793005 % (1 << 64))   # a new rev for a new saved config
     return ""
 
 
 USB_TEMPLATE = dict(WAN_ADDR)   # wanTemplate()
 
 
-def config_json():
+def mgmt_status():
+    """sys.mgmt, sys.config_pending, sys.restart_pending and sys.rev (mgmt.cpp, cfgsafe.cpp)."""
+    up = time.time() - START
+    left = max(0, int(30 * 60 - up)) if not MGMT["armed"] else max(0, int(MGMT["armed"] + 1800 - time.time()))
+    blocked = ("paired" if MGMT["paired"] else "disabled" if not CFG["sys"].get("mgmt_parent_pair", True) else
+               "expired" if not left else "default_pass" if ADMIN_PASS[0] == "admin" else
+               "default_halow" if CFG["halow"]["ssid"] == "HaLowRouter" or CFG["halow"]["pass"] == "halowrouter" else "")
+    p = MGMT["pending"]
+    if p and p["started"] and time.time() >= p["due"]:   # no confirm in time: reverted (the mock keeps the values)
+        MGMT["pending"] = p = None
+    return {"mgmt": {"paired": MGMT["paired"], "kid": MGMT["kid"], "auth_fail": MGMT["auth_fail"],
+                     "last_ok_s": 7 if MGMT["paired"] else None, "fm": SAMPLE_MAC[BOARD].replace(":", ""),
+                     "parent_pair": {"enabled": CFG["sys"].get("mgmt_parent_pair", True), "open": not blocked,
+                                     "remaining_s": left, "blocked": blocked}},
+            "config_pending": None if not p else {"rev": p["rev"], "prev_rev": p["prev_rev"], "boots": 1, "confirm_s": p["confirm_s"],
+                                                  "remaining_s": max(0, int(p["due"] - time.time())), "live": False, "started": True},
+            "restart_pending": False, "rev": MGMT["rev"]}
+
+
+def config_json(export=False):
     """GET /api/config as configToJson() writes it: a USB uplink that was never used (USB not in "wan" mode,
     last in wan.order, its address block the template) is left out of wan.order and wan.ifs, so that
-    firmware up to 1.5.0, which knows three uplinks, still reads a backup or a downgraded unit's config."""
+    firmware up to 1.5.0, which knows three uplinks, still reads a backup or a downgraded unit's config.
+    The secrets are "" with their *_set flags unless export (a LAN export); "rev" names the saved config."""
     c, w = copy.deepcopy(CFG), CFG["wan"]
     if c["usb"]["mode"] != "wan" and w["order"][-1:] == ["usb"] and \
             all(w["ifs"]["usb"].get(k) == v for k, v in USB_TEMPLATE.items()):
         c["wan"]["order"] = [x for x in w["order"] if x != "usb"]
         c["wan"]["ifs"].pop("usb")
-    return c
+    for sec, k, ok in SECRETS + [("lora.link", "key", None)]:
+        o = c
+        for part in sec.split("."):
+            o = o.get(part, {})
+        v = o.get(k, "")
+        if not export:
+            o[k], o[k + "_set"] = "", v != ""
+        if ok:
+            o[ok] = v == ""
+    if export:
+        c["sys"]["admin_pass"] = ADMIN_PASS[0]
+    return {"rev": MGMT["rev"], **c}
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -1802,7 +1879,13 @@ class H(http.server.BaseHTTPRequestHandler):
                                          "snr": 11.25, "peer_rssi": -47, "peer_snr": 11.5} for i in range(n)],
                             "sent": n, "received": n, "avg_rtt_ms": 409})
         elif u.path == "/api/config":
-            self._json(config_json())
+            self._json(config_json(q.get("export", [""])[0] == "1"))
+        elif u.path == "/api/mgmt":   # open: the unit's identity and a nonce (signatures are not modelled)
+            st = mgmt_status()["mgmt"]
+            pp = st["parent_pair"]
+            self._json({"api": 1, "fw": FW, "board": BOARD, "fm": st["fm"], "paired": st["paired"], "kid": st["kid"],
+                        "boot": "1a2b3c4d", "nonce": "%024x" % int(time.time() * 1e6),
+                        "parent_pair": {"enabled": pp["enabled"], "open": pp["open"], "remaining_s": pp["remaining_s"] if pp["open"] else 0}})
         elif u.path == "/api/fwup":
             self._json(fwup_status())
         elif u.path == "/api/channels":
@@ -1855,7 +1938,44 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self._json({"error": "command must be status, reboot or halow"}, 409)
             return self._json({"peer": "barn-remote" if peer == "77C4A1" else "halow-router-9a1c", "node_id": peer,
                                "command": cmd, "ok": True, "reply": reply, "rtt_ms": 38, "rssi": -91.0})
+        if u.path == "/api/config/confirm":   # cfgsafe.cpp cfgsafeConfirm
+            p, rev = MGMT["pending"], q.get("rev", [""])[0]
+            if not rev:
+                return self._json({"ok": False, "error": "rev missing (POST /api/config/confirm?rev=<the new rev>)"}, 400)
+            if not p:
+                ok = rev == MGMT["rev"]
+                return self._json({"ok": ok, ("msg" if ok else "error"): "nothing pending: this config is already kept" if ok else "nothing to confirm", "rev": MGMT["rev"]}, 200 if ok else 409)
+            if rev != p["rev"]:
+                return self._json({"ok": False, "error": "rev mismatch: the pending change is " + p["rev"], "rev": MGMT["rev"]}, 409)
+            MGMT["pending"] = None
+            return self._json({"ok": True, "msg": "confirmed", "rev": MGMT["rev"]})
+        if u.path == "/api/config/revert":
+            if not MGMT["pending"]:
+                return self._json({"ok": False, "error": "nothing pending"}, 409)
+            MGMT["rev"] = MGMT["pending"]["prev_rev"]
+            MGMT["pending"] = None
+            return self._json({"ok": True, "msg": "reverted", "reboot": False, "rev": MGMT["rev"]})
+        if u.path == "/api/config/check":   # configCheckJson: the same parse and rules, nothing saved
+            keep = (copy.deepcopy(CFG), ADMIN_PASS[0], MGMT["rev"])
+            try:
+                err = apply_config(json.loads(body or b"{}"))
+            except ValueError as e:
+                err = f"malformed JSON ({e})"
+            CFG.clear()
+            CFG.update(keep[0])
+            ADMIN_PASS[0], MGMT["rev"] = keep[1], keep[2]
+            return self._json({"ok": not err, "errors": [err] if err else [], "warnings": [], "rev": MGMT["rev"]})
+        if u.path == "/api/mgmt/arm":
+            MGMT["armed"] = time.time()
+            st = mgmt_status()["mgmt"]["parent_pair"]
+            return self._json({"ok": True, "open": st["open"], "remaining_s": st["remaining_s"], "blocked": st["blocked"]})
+        if u.path == "/api/mgmt/unpair":
+            MGMT.update(paired=False, kid=None)
+            return self._json({"ok": True, "msg": "unpaired", "reboot": False})
         if u.path == "/api/config":
+            if MGMT["pending"]:
+                return self._json({"ok": False, "error": "pending_confirm", "rev": MGMT["pending"]["rev"],
+                                   "msg": "a config change waits for its confirm (POST /api/config/confirm or /api/config/revert)"}, 409)
             was = copy.deepcopy(CFG)
             try:
                 err = apply_config(json.loads(body or b"{}"))
@@ -1928,6 +2048,8 @@ if __name__ == "__main__":
     ap.add_argument("--bignet", action="store_true", help="larger network in /api/clients (several routers, every link type)")
     ap.add_argument("--mesh", choices=["gw", "point"], help="several gateways on one mesh: numbered gateway 1, or a mesh point")
     ap.add_argument("--mesh-conflict", action="store_true", help="with --mesh: gateway 3 announces number 1")
+    ap.add_argument("--mgmt", action="store_true",
+                    help="paired with a management server, a change waiting for its confirm (the Keep these settings? banner)")
     ap.add_argument("--usb-wan", action="store_true",
                     help="the uplink is a phone on the USB port (usb.mode wan, static 10.48.1.2/24), Ethernet off (rc32, heltec)")
     a = ap.parse_args()
@@ -1937,6 +2059,13 @@ if __name__ == "__main__":
     MULTIWAN, NO_ETH, MULTIBASE, BIGNET = a.multiwan, a.no_eth, a.multibase, a.bignet
     MESH, MESH_CONFLICT = a.mesh, a.mesh_conflict
     USB_WAN = a.usb_wan
+    MGMT_WORLD = a.mgmt
+    if MGMT_WORLD:   # paired; the server's last change (rev 7c41...) waits for its confirm, 4 minutes left
+        MGMT.update(paired=True, kid="ba7d4e6aec199216", pending={"rev": "7c41e09ab2d35f18", "prev_rev": MGMT["rev"],
+                                                                   "confirm_s": 300, "started": True, "due": time.time() + 240})
+        MGMT["rev"] = "7c41e09ab2d35f18"
+        ADMIN_PASS[0] = "not-the-default"
+        CFG["halow"].update({"ssid": "FarmNet", "pass": "farmnet-halow-key"})
     if USB_WAN and BACKEND != "heltec":
         ap.error("--usb-wan needs an rc32 with the heltec backend (USB uplink needs the Heltec HaLow backend)")
     if MESH and (BACKEND != "heltec" or MULTIWAN or MULTIBASE):

@@ -35,6 +35,9 @@
 //        apsta gate mesh lan wan, then + (up) or - (down): "hap+ wsta- elan+"; "bt" battery % (0..100,
 //        only with a cell); "gp" GPS 1 no receiver, 2 no fix, 3 fix and "gs" its satellites (only when
 //        GPS is on); "up" uptime in s when the record was made.
+// Signed management (docs/MGMT.md §10, optional, "v" stays 1):
+//  unit  "fm" the factory MAC (12 upper-case hex digits, the USB serial number) and "mg" 0 not capable, 1 capable,
+//        2 paired; "lat"/"lon" the last GPS position (6 decimals) and "fix_s" its age in s when the record was made.
 #include "halow_if.h"   // must come first: lwIP struct layout (see netmgr.cpp)
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -62,6 +65,7 @@
 #include "linkprobe.h"
 #include "battery.h"
 #include "gps.h"
+#include "mgmt.h"
 
 static const char *const kIfName[CIF_COUNT] = {"eth", "wifi", "halow", "usb"};
 const char *clientIfName(uint8_t iface) { return iface < CIF_COUNT ? kIfName[iface] : "?"; }
@@ -703,6 +707,12 @@ struct URec {
   int8_t bat;         // %, -1 = none
   uint8_t gps, gpsSats;
   uint32_t upS;       // uptime when this record was made
+  // signed management (optional): factory MAC ("" unknown), capability, last GPS position
+  char fm[13];
+  uint8_t mg;         // 0 not capable, 1 capable, 2 paired
+  bool hasPos;
+  int32_t latE7, lonE7;
+  uint32_t fixS;      // age of the position when this record was made
 };
 
 enum : uint8_t { IR_OFF = 0, IR_AP, IR_STA, IR_APSTA, IR_GATE, IR_MESH, IR_LAN, IR_WAN, IR_COUNT, IR_UP = 0x80 };
@@ -965,6 +975,15 @@ static void buildMerged(bool withUp, uint32_t now) {
   me.u.gps = (uint8_t)gpsSummary(&sats);
   me.u.gpsSats = (uint8_t)(sats > 99 ? 99 : sats);
   me.u.upS = (uint32_t)(esp_timer_get_time() / 1000000ULL);   // millis() wraps after 49.7 days
+  scpy(me.u.fm, sizeof(me.u.fm), mgmtFm());
+  me.u.mg = mgmtPaired() ? 2 : 1;
+  double la, lo;
+  uint32_t fixAge;
+  if ((me.u.hasPos = gpsPosition(&la, &lo, &fixAge))) {
+    me.u.latE7 = (int32_t)lround(la * 1e7);
+    me.u.lonE7 = (int32_t)lround(lo * 1e7);
+    me.u.fixS = fixAge;
+  }
 
   // our own devices
   portENTER_CRITICAL(&s_regMux);
@@ -1124,7 +1143,7 @@ static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const ch
   w.id = ++s_msgId;
   w.watch = linkProbeWatchLeftS();
   bool skipU[M_UNITS];
-  char e[320], ip[16], gw[16], mac[18];
+  char e[448], ip[16], gw[16], mac[18];
   for (int k = 0; k < s_mun; k++) {
     const URec &u = s_mu[k].u;
     skipU[k] = skip && viewFind(*skip, u.name) >= 0;
@@ -1145,6 +1164,9 @@ static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const ch
       if (u.bat >= 0) catf(e, sizeof(e), ",\"bt\":%d", u.bat);
       if (u.gps) catf(e, sizeof(e), ",\"gp\":%u,\"gs\":%u", (unsigned)u.gps, (unsigned)u.gpsSats);
     }
+    if (u.fm[0]) catf(e, sizeof(e), ",\"fm\":\"%s\",\"mg\":%u", u.fm, (unsigned)u.mg);
+    if (u.hasPos)
+      catf(e, sizeof(e), ",\"lat\":%.6f,\"lon\":%.6f,\"fix_s\":%u", u.latE7 / 1e7, u.lonE7 / 1e7, (unsigned)u.fixS);
     catf(e, sizeof(e), "}");
     if (!w.add(e, false)) break;
   }
@@ -1236,6 +1258,21 @@ static void parsePart(const cJSON *root, View &v) {
       r.bat = r.has && jint(cJSON_GetObjectItemCaseSensitive(it, "bt"), 0, 100, &a) ? (int8_t)a : -1;
       r.gps = r.has && jint(cJSON_GetObjectItemCaseSensitive(it, "gp"), 1, 3, &a) ? (uint8_t)a : 0;
       r.gpsSats = r.gps && jint(cJSON_GetObjectItemCaseSensitive(it, "gs"), 0, 99, &a) ? (uint8_t)a : 0;
+      // signed management details (optional)
+      const char *fm = jstr(it, "fm");
+      r.fm[0] = 0;
+      r.mg = 0;
+      if (fm && strlen(fm) == 12 && strspn(fm, "0123456789ABCDEF") == 12) {
+        memcpy(r.fm, fm, 13);
+        r.mg = jint(cJSON_GetObjectItemCaseSensitive(it, "mg"), 0, 2, &a) ? (uint8_t)a : 0;
+      }
+      const cJSON *la = cJSON_GetObjectItemCaseSensitive(it, "lat"), *lo = cJSON_GetObjectItemCaseSensitive(it, "lon");
+      r.hasPos = cJSON_IsNumber(la) && cJSON_IsNumber(lo) && fabs(la->valuedouble) <= 90 && fabs(lo->valuedouble) <= 180;
+      if (r.hasPos) {
+        r.latE7 = (int32_t)lround(la->valuedouble * 1e7);
+        r.lonE7 = (int32_t)lround(lo->valuedouble * 1e7);
+        r.fixS = jint(cJSON_GetObjectItemCaseSensitive(it, "fix_s"), 0, 2147483647.0, &a) ? (uint32_t)a : 0;
+      }
     }
   }
   const cJSON *d = cJSON_GetObjectItemCaseSensitive(root, "d");
@@ -1566,6 +1603,15 @@ String clientsJson(bool watch) {
       if (u.bat >= 0) snprintf(bt, sizeof(bt), "%d", u.bat);
       if (u.gps) snprintf(gp, sizeof(gp), "{\"state\":\"%s\",\"sats\":%u}", gpsName[u.gps & 3], (unsigned)u.gpsSats);
       snprintf(b, sizeof(b), "],\"battery\":%s,\"gps\":%s,\"uptime_s\":%lu", bt, gp, (unsigned long)u.upS + u.ageS);
+      o += b;
+    }
+    // signed management (optional): factory MAC, capability (0 none, 1 capable, 2 paired), last position and its age now
+    if (u.fm[0]) {
+      snprintf(b, sizeof(b), ",\"fm\":\"%s\",\"mg\":%u", u.fm, (unsigned)u.mg);
+      o += b;
+    }
+    if (u.hasPos) {
+      snprintf(b, sizeof(b), ",\"lat\":%.6f,\"lon\":%.6f,\"fix_s\":%lu", u.latE7 / 1e7, u.lonE7 / 1e7, (unsigned long)u.fixS + u.ageS);
       o += b;
     }
     o += "}";

@@ -21,6 +21,8 @@
 #include "basesel.h"
 #include "meshgw.h"
 #include "fwupdate.h"
+#include "mgmt.h"
+#include "cfgsafe.h"
 
 static WebServer server(80);
 static uint32_t s_rebootAt = 0;
@@ -35,6 +37,59 @@ static void scheduleReboot(uint32_t ms, uint8_t cause) {
   s_rebootCause = cause;
 }
 
+static uint32_t peerIp() { return (uint32_t)server.client().remoteIP(); }
+
+// ---- replies -----------------------------------------------------------------------------------
+// Every reply goes through here: the reply to a validly signed request (errors included) carries
+// X-HLR-Next (the next nonce) and X-HLR-RSig over the exact body (docs/MGMT.md §5).
+
+static void reply(int code, const char *ctype, const String &body) {
+  if (mgmtRequestSigned()) {
+    char next[25], rsig[65];
+    mgmtReplyHeaders(code, (const uint8_t *)body.c_str(), body.length(), next, rsig);
+    server.sendHeader("X-HLR-Next", next);
+    server.sendHeader("X-HLR-RSig", rsig);
+  }
+  server.send(code, ctype, body);
+}
+
+static void sendJson(const String &body, int code = 200) {
+  server.sendHeader("Cache-Control", "no-store");
+  reply(code, "application/json", body);
+}
+
+static void sendOk(const char *msg = "ok", bool reboot = false) {
+  String s = String("{\"ok\":true,\"msg\":\"") + msg + "\",\"reboot\":" + (reboot ? "true" : "false") + "}";
+  sendJson(s);
+}
+
+static String jsonEsc(const String &msg) {
+  String esc;
+  esc.reserve(msg.length() + 8);
+  for (size_t i = 0; i < msg.length(); i++) {
+    char c = msg[i];
+    if (c == '\\' || c == '"') { esc += '\\'; esc += c; }
+    else if ((uint8_t)c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", (uint8_t)c); esc += b; }
+    else esc += c;
+  }
+  return esc;
+}
+
+static void sendErr(const String &msg, int code = 400) {
+  sendJson("{\"ok\":false,\"error\":\"" + jsonEsc(msg) + "\"}", code);
+}
+
+// A refused signed request (docs/MGMT.md §3): the 400 canonical refusals and every 401. Not signed
+// (it was not validly signed); every one carries a fresh nonce
+static void sendMgmtFail(int status, MgmtVerdict v, const String &msg) {
+  char next[25];
+  mgmtIssueNonce(next, peerIp());
+  server.sendHeader("X-HLR-Next", next);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(status, "application/json",
+              "{\"ok\":false,\"error\":\"" + jsonEsc(msg) + "\",\"code\":\"" + mgmtVerdictCode(v) + "\"}");
+}
+
 // ---- access control ----------------------------------------------------------
 
 // Admin is reachable from hosts inside a LAN subnet always, and from anywhere
@@ -47,12 +102,14 @@ static void scheduleReboot(uint32_t ms, uint8_t cause) {
 // The USB uplink (usb.mode "wan", usb.wan_admin on) is the one exception on the WAN side: the
 // USB host itself, the phone app that is our router, may manage the unit. Checked first (its
 // address is an uplink address), on both ends of the connection: see netUsbWanAdminPeer.
-static bool allowedSource() {
-  if (cfg.sys.remoteAdmin) return true;
+// localCaller: the same without sys.remote_admin (a LAN host or the USB host).
+static bool localCaller() {
   if (netUsbWanAdminPeer(server.client().localIP(), server.client().remoteIP())) return true;
   if (uplinksMulti() && netIsWanAddress(server.client().localIP())) return false;   // accepted on an uplink address
   return netIsLanClient(server.client().remoteIP());
 }
+
+static bool allowedSource() { return cfg.sys.remoteAdmin || localCaller(); }
 
 // DNS-rebinding defence: only answer for Host names that are ours (or IP
 // literals). A page on attacker.example rebound to our IP sends its own name.
@@ -69,7 +126,165 @@ static bool hostAllowed() {
   return h == hn || h == hn + ".lan" || h == hn + ".local";
 }
 
-static bool checkAuth() {
+// Failed Basic logins, per peer address: 5 in a row block that peer for 30 s, doubling with each
+// further block up to 15 min; a good login clears it. Signed requests never pass through here, so
+// a valid signature is never rate-limited.
+struct BasicFail { uint32_t ip, lastMs, untilMs; uint8_t fails, level; };
+static BasicFail s_bf[8];
+
+static BasicFail *bfFind(uint32_t ip, bool make) {
+  BasicFail *oldest = &s_bf[0];
+  for (BasicFail &b : s_bf) {
+    if (b.ip == ip && ip) return &b;
+    if (!b.ip || b.lastMs < oldest->lastMs) oldest = &b;
+  }
+  if (!make) return nullptr;
+  memset(oldest, 0, sizeof(*oldest));
+  oldest->ip = ip;
+  return oldest;
+}
+
+static uint32_t basicBlockedS(uint32_t ip) {
+  BasicFail *b = bfFind(ip, false);
+  if (!b || !b->untilMs) return 0;
+  int32_t left = (int32_t)(b->untilMs - millis());
+  if (left <= 0) { b->untilMs = 0; return 0; }
+  return (uint32_t)(left + 999) / 1000;
+}
+
+static void basicNote(uint32_t ip, bool ok) {
+  if (ok) {
+    BasicFail *b = bfFind(ip, false);
+    if (b) memset(b, 0, sizeof(*b));
+    return;
+  }
+  BasicFail *b = bfFind(ip, true);
+  if (b->lastMs && millis() - b->lastMs > 15 * 60000UL) b->fails = b->level = 0;   // quiet for 15 min: forgiven
+  b->lastMs = millis() | 1;
+  if (++b->fails < 5) return;
+  uint32_t s = 30UL << (b->level < 5 ? b->level : 5);
+  if (s > 900) s = 900;
+  b->untilMs = millis() + s * 1000;
+  b->fails = 0;
+  b->level++;
+  logf("web: %u failed logins from %s, blocked for %u s", 5u, IPAddress(ip).toString().c_str(), (unsigned)s);
+}
+
+// Basic auth (no source test): false = answered (429 or the 401 challenge)
+static bool basicAuth() {
+  uint32_t ip = peerIp(), left = basicBlockedS(ip);
+  if (left) {
+    server.sendHeader("Retry-After", String(left));
+    sendErr("too many failed logins from this address, try again in " + String(left) + " s", 429);
+    return false;
+  }
+  if (!server.authenticate(cfg.sys.adminUser, cfg.sys.adminPass)) {
+    if (server.hasHeader("Authorization")) basicNote(ip, false);
+    server.requestAuthentication(BASIC_AUTH, FW_NAME);
+    return false;
+  }
+  basicNote(ip, true);
+  return true;
+}
+
+// The request being handled: whether its admission ran (handlers call checkAuth once; a second
+// call must not consume another nonce) and how it was admitted
+static struct {
+  uint8_t state;   // 0 unchecked, 1 admitted, 2 refused (answered)
+  bool local;      // a Basic caller admitted as a LAN host or the USB host (not by remote admin)
+} s_rq;
+
+static const char *methodName() {
+  switch (server.method()) {
+    case HTTP_GET: return "GET";
+    case HTTP_POST: return "POST";
+    case HTTP_PUT: return "PUT";
+    case HTTP_DELETE: return "DELETE";
+    case HTTP_PATCH: return "PATCH";
+    case HTTP_HEAD: return "HEAD";
+    case HTTP_OPTIONS: return "OPTIONS";
+    default: return "?";
+  }
+}
+
+static bool ctIsJson(const String &ct) {   // application/json, parameters (charset) allowed
+  if (ct.length() < 16 || strncasecmp(ct.c_str(), "application/json", 16)) return false;
+  return ct.length() == 16 || ct[16] == ';' || ct[16] == ' ' || ct[16] == '\t';
+}
+
+static bool pathSignable(const String &p) {
+  if (!p.length() || p[0] != '/') return false;
+  for (size_t i = 0; i < p.length(); i++) {
+    char c = p[i];
+    if (!isalnum((unsigned char)c) && c != '/' && c != '_' && c != '.' && c != '-') return false;
+  }
+  return true;
+}
+
+// A request carrying X-HLR-Auth (docs/MGMT.md §3): the canonicalisation rules (400), then
+// paired, kid, nonce and signature (401). true: admitted, its reply will be signed.
+static bool checkSigned() {
+  MgmtAuth a;
+  String hdr = server.header("X-HLR-Auth");
+  hdr.trim();
+  if (!mgmtParseAuth(hdr, a)) { sendMgmtFail(400, MV_SYNTAX, "malformed X-HLR-Auth (v1 kid=<16 hex> nonce=<24 hex> sig=<64 hex>)"); return false; }
+  String path = server.uri();
+  if (!pathSignable(path)) { sendMgmtFail(400, MV_SYNTAX, "path not signable"); return false; }
+  String ct = server.header("Content-Type");
+  ct.trim();
+  int n = server.args(), nq = n;
+  size_t clen = server.clientContentLength() > 0 ? (size_t)server.clientContentLength() : 0;
+  String plain;
+  if (ct.length() && !ctIsJson(ct)) {   // forms would have turned into arguments
+    sendMgmtFail(400, MV_SYNTAX, "a signed request's body must be application/json");
+    return false;
+  }
+  if (clen) {
+    if (!ct.length() || n < 1 || server.argName(n - 1) != "plain") { sendMgmtFail(400, MV_SYNTAX, "body not received as JSON"); return false; }
+    plain = server.arg(n - 1);
+    if (plain.length() != clen) { sendMgmtFail(400, MV_SYNTAX, "body shorter than Content-Length (a NUL byte?)"); return false; }
+    nq = n - 1;
+  }
+  String *keys = new String[nq > 0 ? nq : 1], *vals = new String[nq > 0 ? nq : 1];
+  const char *bad = nullptr;
+  for (int i = 0; i < nq && !bad; i++) {
+    keys[i] = server.argName(i);
+    vals[i] = server.arg(i);
+    if (!keys[i].length()) bad = "empty argument name";
+    else if (keys[i] == "plain") bad = "an argument named plain";
+    else if (memchr(keys[i].c_str(), 0, keys[i].length()) || memchr(vals[i].c_str(), 0, vals[i].length())) bad = "a NUL byte in an argument";
+    for (int j = 0; j < i && !bad; j++)
+      if (keys[j] == keys[i]) bad = "a duplicate argument";
+  }
+  bool ok = !bad;
+  if (bad) {
+    sendMgmtFail(400, MV_SYNTAX, String("not signable: ") + bad);
+  } else {
+    String c = mgmtCanonical(methodName(), path, keys, vals, nq, ct, (const uint8_t *)plain.c_str(), clen, a.nonce, a.kid);
+    MgmtVerdict v = mgmtVerify(a, c, peerIp());
+    if (v != MV_OK) {
+      static const char *const msg[] = {"", "", "this unit is not paired", "unknown key id", "nonce unknown, used or expired",
+                                        "bad signature"};
+      sendMgmtFail(401, v, msg[v]);
+      ok = false;
+    }
+  }
+  delete[] keys;
+  delete[] vals;
+  return ok;
+}
+
+static bool checkAuthOnce() {
+  if (server.hasHeader("X-HLR-Auth")) {
+    // a valid signature admits the request from any source, ahead of the LAN/WAN test and the
+    // several-uplinks refusal, and skips Basic auth; the Host check stays
+    if (!checkSigned()) return false;
+    if (!hostAllowed()) {
+      sendErr("Unknown Host header (open the router by its IP address or hostname)", 403);
+      return false;
+    }
+    return true;
+  }
   if (!allowedSource()) {
     server.send(403, "text/plain", "Admin access from the WAN is disabled");
     return false;
@@ -78,11 +293,14 @@ static bool checkAuth() {
     server.send(403, "text/plain", "Unknown Host header (open the router by its IP address or hostname)");
     return false;
   }
-  if (!server.authenticate(cfg.sys.adminUser, cfg.sys.adminPass)) {
-    server.requestAuthentication(BASIC_AUTH, FW_NAME);
-    return false;
-  }
+  if (!basicAuth()) return false;
+  s_rq.local = localCaller();
   return true;
+}
+
+static bool checkAuth() {
+  if (!s_rq.state) s_rq.state = checkAuthOnce() ? 1 : 2;
+  return s_rq.state == 1;
 }
 
 // State-changing or expensive requests (POSTs, scans, ping) must carry
@@ -91,33 +309,16 @@ static bool checkAuth() {
 static bool checkPost() {
   if (!checkAuth()) return false;
   if (!server.hasHeader("X-Requested-With")) {
-    server.send(400, "text/plain", "missing X-Requested-With");
+    if (mgmtRequestSigned()) reply(400, "text/plain", "missing X-Requested-With");
+    else server.send(400, "text/plain", "missing X-Requested-With");
+    s_rq.state = 2;
     return false;
   }
   return true;
 }
 
-static void sendJson(const String &body, int code = 200) {
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(code, "application/json", body);
-}
-
-static void sendOk(const char *msg = "ok", bool reboot = false) {
-  String s = String("{\"ok\":true,\"msg\":\"") + msg + "\",\"reboot\":" + (reboot ? "true" : "false") + "}";
-  sendJson(s);
-}
-
-static void sendErr(const String &msg, int code = 400) {
-  String esc;
-  esc.reserve(msg.length() + 8);
-  for (size_t i = 0; i < msg.length(); i++) {
-    char c = msg[i];
-    if (c == '\\' || c == '"') { esc += '\\'; esc += c; }
-    else if ((uint8_t)c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", (uint8_t)c); esc += b; }
-    else esc += c;
-  }
-  sendJson("{\"ok\":false,\"error\":\"" + esc + "\"}", code);
-}
+// A signed request or a LAN / USB-host Basic caller (not one admitted by remote admin)
+static bool trustedCaller() { return mgmtRequestSigned() || s_rq.local; }
 
 // ---- ping --------------------------------------------------------------------
 
@@ -191,41 +392,231 @@ static void handlePing() {
 
 static void handleIndex() {
   if (!checkAuth()) return;
+  // the page exists only gzipped, and a signed reply is never compressed (relays may decode it,
+  // and the signature covers the exact bytes): the page is for browsers, not for signed callers
+  if (mgmtRequestSigned()) {
+    sendErr("the web UI is not served to signed requests (it is gzip only)", 406);
+    return;
+  }
   server.sendHeader("Content-Encoding", "gzip");
   server.sendHeader("Cache-Control", "no-cache");
   server.send_P(200, "text/html", (const char *)WEB_UI_GZ, WEB_UI_GZ_LEN);
 }
 
+// "rev" (the saved config's id) as the first key of a config document
+static String withRev(const String &j) {
+  String r = String("{\"rev\":\"") + configSavedRev() + "\"";
+  return r + (j.length() > 2 ? "," + j.substring(1) : String("}"));
+}
+
+static bool argInt(const char *name, long lo, long hi, long &out, String &err) {
+  String v = server.arg(name);
+  char *end = nullptr;
+  long n = strtol(v.c_str(), &end, 10);
+  if (!v.length() || *end || n < lo || n > hi) {
+    err = String(name) + " must be a whole number between " + lo + " and " + hi;
+    return false;
+  }
+  out = n;
+  return true;
+}
+
+// Config changes wait while the new firmware is on trial or a change waits for its confirm
+static bool configChangeRefused() {
+  if (fwupPendingVerify()) {
+    sendJson("{\"ok\":false,\"error\":\"fw_pending_verify\",\"msg\":\"the new firmware is being verified; config changes wait until it is kept\"}", 409);
+    return true;
+  }
+  if (cfgsafePending()) {
+    sendJson(String("{\"ok\":false,\"error\":\"pending_confirm\",\"rev\":\"") + cfgsafePendingRev() +
+                 "\",\"msg\":\"a config change waits for its confirm (POST /api/config/confirm or /api/config/revert)\"}",
+             409);
+    return true;
+  }
+  return false;
+}
+
 static void handleConfigGet() {
   if (!checkAuth()) return;
   bool secrets = server.arg("export") == "1";
-  if (secrets) {
-    server.sendHeader("Content-Disposition", String("attachment; filename=\"") + cfg.sys.hostname + "-config.json\"");
+  // secrets only to a LAN / USB-host caller with Basic auth, or encrypted to a signed caller
+  if (secrets && !trustedCaller()) {
+    sendErr("an export with secrets needs a LAN connection or a signed request", 403);
+    return;
   }
-  sendJson(configToJson(secrets));
+  RouterConfig *saved = nullptr;
+  if (server.arg("saved") == "1" && configRestartPending()) {   // else the saved config is the running one
+    String err;
+    saved = new RouterConfig();
+    if (!configLoadSaved(*saved, err)) {
+      delete saved;
+      sendErr(err, 500);
+      return;
+    }
+  }
+  String j = configToJson(saved ? *saved : cfg, secrets);
+  delete saved;
+  if (secrets && mgmtRequestSigned() && !mgmtEncryptConfigSecrets(j)) {
+    sendErr("encrypting the export failed", 500);
+    return;
+  }
+  if (secrets) server.sendHeader("Content-Disposition", String("attachment; filename=\"") + cfg.sys.hostname + "-config.json\"");
+  sendJson(withRev(j));
 }
 
 static void handleConfigPost() {
   if (!checkPost()) return;
-  String body = server.arg("plain");
-  String err;
+  if (configChangeRefused()) return;
+  if (server.hasArg("if_rev") && server.arg("if_rev") != configSavedRev()) {
+    sendJson(String("{\"ok\":false,\"error\":\"conflict\",\"rev\":\"") + configSavedRev() + "\"}", 409);
+    return;
+  }
+  String err, body = server.arg("plain");
+  long confirmS = 0;
+  if (server.hasArg("confirm_s") && !argInt("confirm_s", CFGSAFE_CONFIRM_MIN_S, CFGSAFE_CONFIRM_MAX_S, confirmS, err)) {
+    sendErr(err);
+    return;
+  }
+  if (mgmtRequestSigned() && !mgmtDecryptConfigSecrets(body, err)) {
+    sendErr(err);
+    return;
+  }
   // Saved to flash only; the running config changes at the reboot below
   // (apply=0: saved now, applied at the next reboot). A change of halow.ap_isolate alone
   // applies at once, without the reboot (configSaveJson).
   bool live = false;
-  if (!configSaveJson(body.c_str(), err, &live)) {
+  String prev, prevRev = configSavedRev();
+  if (!configSaveJson(body.c_str(), err, &live, confirmS ? &prev : nullptr)) {
     logf("web: config rejected: %s", err.c_str());
     sendErr(err, err.startsWith("saving") ? 500 : 400);
     return;
   }
-  if (live) {
-    sendOk("saved and applied");
+  if (confirmS && !cfgsafeArm(prev, prevRev.c_str(), configSavedRev(), (uint16_t)confirmS, live, err)) {
+    configWriteBlob(prev);   // a change that cannot be reverted is not kept
+    sendErr("commit-confirm failed (" + err + "); the change was not kept", 500);
     return;
   }
-  bool reboot = server.arg("apply") != "0";
-  logf("web: configuration saved%s", reboot ? ", rebooting to apply" : " (applies at next reboot)");
-  sendOk(reboot ? "saved" : "saved, applies at next reboot", reboot);
+  bool reboot = !live && server.arg("apply") != "0";
+  const char *msg = live ? "saved and applied" : reboot ? "saved" : "saved, applies at next reboot";
+  if (!live) logf("web: configuration saved%s", reboot ? ", rebooting to apply" : " (applies at next reboot)");
+  String r = String("{\"ok\":true,\"msg\":\"") + msg + "\",\"reboot\":" + (reboot ? "true" : "false") + ",\"live\":" +
+             (live ? "true" : "false") + ",\"rev\":\"" + configSavedRev() + "\"";
+  if (confirmS) r += ",\"confirm_s\":" + String(confirmS);
+  sendJson(r + "}");
   if (reboot) scheduleReboot(1500, RST_CONFIG);
+}
+
+// POST /api/config/check: the validator, nothing saved
+static void handleConfigCheck() {
+  if (!checkPost()) return;
+  String err, warn, body = server.arg("plain");
+  bool ok = (!mgmtRequestSigned() || mgmtDecryptConfigSecrets(body, err)) && configCheckJson(body.c_str(), err, &warn);
+  cJSON *o = cJSON_CreateObject();
+  cJSON_AddBoolToObject(o, "ok", ok);
+  cJSON *e = cJSON_AddArrayToObject(o, "errors");
+  if (!ok) cJSON_AddItemToArray(e, cJSON_CreateString(err.c_str()));
+  cJSON *w = cJSON_AddArrayToObject(o, "warnings");
+  int from = 0;
+  while (ok && from < (int)warn.length()) {
+    int nl = warn.indexOf('\n', from);
+    if (nl < 0) nl = warn.length();
+    cJSON_AddItemToArray(w, cJSON_CreateString(warn.substring(from, nl).c_str()));
+    from = nl + 1;
+  }
+  cJSON_AddStringToObject(o, "rev", configSavedRev());
+  char *j = cJSON_PrintUnformatted(o);
+  cJSON_Delete(o);
+  sendJson(j ? j : "{\"ok\":false,\"errors\":[\"out of memory\"],\"warnings\":[]}");
+  if (j) cJSON_free(j);
+}
+
+static void handleConfigConfirm() {
+  if (!checkPost()) return;
+  String rev = server.arg("rev"), msg;
+  if (!rev.length()) { sendErr("rev missing (POST /api/config/confirm?rev=<the new rev>)"); return; }
+  int code;
+  bool ok = cfgsafeConfirm(rev, msg, code);
+  sendJson(String("{\"ok\":") + (ok ? "true,\"msg\":\"" : "false,\"error\":\"") + jsonEsc(msg) + "\",\"rev\":\"" + configSavedRev() + "\"}",
+           code);
+}
+
+static void handleConfigRevert() {
+  if (!checkPost()) return;
+  bool reboot = false;
+  String err;
+  int code;
+  if (!cfgsafeRevert(&reboot, err, code)) { sendErr(err, code); return; }
+  sendJson(String("{\"ok\":true,\"msg\":\"reverted\",\"reboot\":") + (reboot ? "true" : "false") + ",\"rev\":\"" + configSavedRev() + "\"}");
+  if (reboot) scheduleReboot(1500, RST_CONFIG_REVERT);
+}
+
+// ---- signed management (docs/MGMT.md) ----------------------------------------------------------
+
+static bool challengeOk(const String &c) {
+  if (c.length() < 16 || c.length() > 64) return false;
+  for (size_t i = 0; i < c.length(); i++) if (!isxdigit((unsigned char)c[i])) return false;
+  return true;
+}
+
+// GET /api/mgmt: open (no Basic, any source; the Host check stays)
+static void handleMgmtInfo() {
+  if (!hostAllowed()) { server.send(403, "text/plain", "Unknown Host header"); return; }
+  String c = server.arg("c");
+  if (server.hasArg("c") && !challengeOk(c)) { sendErr("c must be 16-64 hex digits"); return; }
+  String body = mgmtInfoJson(peerIp());
+  char rs[65];
+  if (c.length() && mgmtInfoSig(c, body, rs)) server.sendHeader("X-HLR-RSig", rs);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", body);
+}
+
+// Pairing and unpairing admit, besides a signed request: a local (LAN / USB-host) Basic caller, and
+// for pairing a Basic caller on the uplink side while the parent-pairing window is open
+// The parent-pairing window is for the HaLow uplink side only: the request must reach the unit at its
+// HaLow uplink address (a station's or mesh point's), not over another uplink.
+static bool checkMgmtBasic(bool pairing) {
+  if (!hostAllowed()) { server.send(403, "text/plain", "Unknown Host header (open the router by its IP address or hostname)"); return false; }
+  if (!localCaller() && !pairing) { sendErr("needs a LAN connection or a signed request", 403); return false; }
+  if (!localCaller() && !netIsHalowUplinkAddress(server.client().localIP())) {
+    sendErr("pairing from the uplink side works only over the HaLow uplink (or from a LAN, or signed)", 403);
+    return false;
+  }
+  if (!basicAuth()) return false;
+  if (!localCaller()) {
+    const char *why;
+    if (!mgmtParentPairOpen(&why)) { sendErr(String("pairing from the uplink side is closed (") + why + ")", 403); return false; }
+  }
+  if (!server.hasHeader("X-Requested-With")) { server.send(400, "text/plain", "missing X-Requested-With"); return false; }
+  return true;
+}
+
+static void handleMgmtPair() {
+  if (server.hasHeader("X-HLR-Auth") ? !checkPost() : !checkMgmtBasic(true)) return;
+  cJSON *j = cJSON_Parse(server.arg("plain").c_str());
+  cJSON *p = j ? cJSON_GetObjectItemCaseSensitive(j, "pub") : nullptr;
+  String pub = cJSON_IsString(p) ? String(p->valuestring) : String(), json, err;
+  cJSON_Delete(j);
+  // a signed re-key answers signed with the key the request was checked with (mgmt.cpp keeps a copy)
+  if (!mgmtPair(pub, json, err)) { sendErr(err, err.startsWith("pub") ? 400 : 500); return; }
+  logf("web: management pairing from %s%s", IPAddress(peerIp()).toString().c_str(), mgmtRequestSigned() ? " (signed re-key)" : "");
+  sendJson(json);
+}
+
+static void handleMgmtUnpair() {
+  if (server.hasHeader("X-HLR-Auth") ? !checkPost() : !checkMgmtBasic(false)) return;
+  if (!mgmtUnpair()) { sendErr("erasing the key failed", 500); return; }
+  sendOk("unpaired");
+}
+
+// POST /api/mgmt/arm: a local admin opens a new 30-minute parent-pairing window
+static void handleMgmtArm() {
+  if (!checkPost()) return;
+  if (!trustedCaller()) { sendErr("needs a LAN connection or a signed request", 403); return; }
+  mgmtParentPairArm();
+  const char *why;
+  bool open = mgmtParentPairOpen(&why);
+  sendJson(String("{\"ok\":true,\"open\":") + (open ? "true" : "false") + ",\"remaining_s\":" + mgmtParentPairRemainingS() +
+           ",\"blocked\":\"" + why + "\"}");
 }
 
 // OTA, written for a unit that receives the image over its own 2.4 GHz AP.
@@ -242,6 +633,7 @@ static const esp_partition_t *s_otaPart = nullptr;
 static String s_otaErr;
 static uint8_t *s_otaBuf = nullptr;   // PSRAM staging buffer
 static bool s_otaDone = false;        // an image was written and the boot partition switched
+static uint16_t s_otaConfirmS = 0;    // ?confirm_s=: the new image also waits for POST /api/fwup/confirm
 static size_t s_otaCap = 0, s_otaLen = 0;
 static ImgTagScanner s_otaTag;        // streaming path: board tag seen so far
 static uint8_t s_otaHdr[4];           // first bytes of the image (flash mode / size)
@@ -266,7 +658,8 @@ static void handleOtaDone() {
     return;
   }
   s_otaDone = false;
-  logf("ota: firmware updated, rebooting");
+  fwupNoteUploadConfirm(s_otaConfirmS);
+  logf("ota: firmware updated, rebooting%s", s_otaConfirmS ? " (the new image waits for a confirm)" : "");
   sendOk("firmware updated", true);
   scheduleReboot(1500, RST_OTA);
 }
@@ -332,10 +725,25 @@ static void handleOtaUpload() {
     otaReset();
     s_otaTag.reset();
     memset(s_otaHdr, 0, sizeof(s_otaHdr));
-    s_otaAuthorized = allowedSource() && hostAllowed() && server.authenticate(cfg.sys.adminUser, cfg.sys.adminPass) &&
-                      server.hasHeader("X-Requested-With");
+    // Basic auth from the LAN as before (a signed upload is Phase 2: its multipart body cannot be
+    // signed, so checkPost refuses it with 400); failed logins count towards the per-peer block
+    uint32_t ip = peerIp();
+    bool basic = false;
+    if (!server.hasHeader("X-HLR-Auth") && allowedSource() && hostAllowed() && !basicBlockedS(ip)) {
+      basic = server.authenticate(cfg.sys.adminUser, cfg.sys.adminPass);
+      if (basic || server.hasHeader("Authorization")) basicNote(ip, basic);
+    }
+    s_otaAuthorized = basic && server.hasHeader("X-Requested-With");
     if (!s_otaAuthorized) { s_otaFailed = true; logf("ota: rejected (auth/CSRF)"); return; }
     if (fwupBusy()) { otaFail("an online update is being installed"); return; }
+    if (fwupPendingVerify()) { otaFail("the running firmware is still on trial (pending verify): keep it or let it roll back first"); return; }
+    if (cfgsafePending()) { otaFail("a config change waits for its confirm: confirm or revert it first"); return; }
+    s_otaConfirmS = 0;
+    if (server.hasArg("confirm_s")) {
+      long cs = server.arg("confirm_s").toInt();
+      if (cs < CFGSAFE_CONFIRM_MIN_S || cs > CFGSAFE_CONFIRM_MAX_S) { otaFail("confirm_s must be 60-900"); return; }
+      s_otaConfirmS = (uint16_t)cs;
+    }
     // The WebServer gives up on an upload after 5 s without data (the socket
     // timeout). Wireless clients pause longer than that now and then (phone
     // background scans, retransmission backoff), which aborted multi-MB uploads.
@@ -394,6 +802,7 @@ static void handleOtaUpload() {
       // the WebServer reports ABORTED when the client vanished right after END: the
       // image is already committed, so activate it instead of leaving it pending
       logf("ota: client gone after the image was committed, rebooting into it");
+      fwupNoteUploadConfirm(s_otaConfirmS);
       scheduleReboot(1500, RST_OTA);
       return;
     }
@@ -405,8 +814,8 @@ static void handleOtaUpload() {
 }
 
 void webBegin() {
-  const char *hdrs[] = {"X-Requested-With"};
-  server.collectHeaders(hdrs, 1);
+  const char *hdrs[] = {"X-Requested-With", "X-HLR-Auth", "Content-Type"};
+  server.collectHeaders(hdrs, 3);
 
   server.on("/", HTTP_GET, handleIndex);
   server.on("/api/status", HTTP_GET, [] { if (checkAuth()) sendJson(netStatusJson()); });
@@ -434,6 +843,14 @@ void webBegin() {
   server.on("/api/clients", HTTP_GET, [] { if (checkAuth()) sendJson(clientsJson(server.arg("watch") == "1")); });
   server.on("/api/config", HTTP_GET, handleConfigGet);
   server.on("/api/config", HTTP_POST, handleConfigPost);
+  server.on("/api/config/check", HTTP_POST, handleConfigCheck);
+  server.on("/api/config/confirm", HTTP_POST, handleConfigConfirm);
+  server.on("/api/config/revert", HTTP_POST, handleConfigRevert);
+  // signed management (docs/MGMT.md): open info + nonce, pairing, unpairing, the parent-pairing window
+  server.on("/api/mgmt", HTTP_GET, handleMgmtInfo);
+  server.on("/api/mgmt/pair", HTTP_POST, handleMgmtPair);
+  server.on("/api/mgmt/unpair", HTTP_POST, handleMgmtUnpair);
+  server.on("/api/mgmt/arm", HTTP_POST, handleMgmtArm);
   server.on("/api/channels", HTTP_GET, [] { if (checkAuth()) sendJson(netChannelsJson(server.arg("region").c_str())); });
   // async=1: the scan engine without blocking (start=1 starts a web scan, else the latest scan's
   // state and results); without it the blocking scan
@@ -514,7 +931,7 @@ void webBegin() {
   server.on("/api/log", HTTP_GET, [] {
     if (!checkAuth()) return;
     server.sendHeader("Cache-Control", "no-store");
-    server.send(200, "text/plain", logDump());
+    reply(200, "text/plain", logDump());
   });
   server.on("/api/log/clear", HTTP_POST, [] { if (checkPost()) { logClear(); sendOk(); } });
   server.on("/api/reboot", HTTP_POST, [] {
@@ -550,24 +967,44 @@ void webBegin() {
     if (!fwupStartCheck(err, code)) { sendErr(err, code); return; }
     sendJson(fwupStatusJson());
   });
+  // version (the newest stable release found by the last check, newer than this firmware); a signed
+  // or local caller may add force=1 (any published release: reinstall or downgrade) and confirm_s
+  // (the new image waits that long for POST /api/fwup/confirm, else it rolls back)
   server.on("/api/fwup/install", HTTP_POST, [] {
     if (!checkPost()) return;
     String err;
     int code = 200;
-    if (!fwupStartInstall(server.arg("version").c_str(), false, err, code)) { sendErr(err, code); return; }
-    logf("web: online update to %s requested", server.arg("version").c_str());
+    bool force = server.arg("force") == "1";
+    long confirmS = 0;
+    if (server.hasArg("confirm_s") && !argInt("confirm_s", CFGSAFE_CONFIRM_MIN_S, CFGSAFE_CONFIRM_MAX_S, confirmS, err)) { sendErr(err); return; }
+    if ((force || confirmS) && !trustedCaller()) { sendErr("force and confirm_s need a signed request or a LAN connection", 403); return; }
+    if (configChangeRefused()) return;
+    if (!fwupStartInstall(server.arg("version").c_str(), force, (uint16_t)confirmS, err, code)) { sendErr(err, code); return; }
+    logf("web: online update to %s requested%s%s", server.arg("version").c_str(), force ? " (force)" : "",
+         confirmS ? " with a confirm" : "");
     sendJson(fwupStatusJson());
+  });
+  // the new image on trial: kept once healthy for 60 s and, when the install asked for it, confirmed here
+  server.on("/api/fwup/confirm", HTTP_POST, [] {
+    if (!checkPost()) return;
+    String msg;
+    int code = 200;
+    bool ok = fwupConfirm(msg, code);
+    sendJson(String("{\"ok\":") + (ok ? "true,\"msg\":\"" : "false,\"error\":\"") + jsonEsc(msg) + "\"}", code);
   });
   server.onNotFound([] {
     if (!checkAuth()) return;
-    server.send(404, "text/plain", "not found");
+    reply(404, "text/plain", "not found");
   });
   server.begin();
   logf("web: admin UI on port 80");
 }
 
 void webLoop() {
+  s_rq.state = 0;   // handleClient() handles at most one request per call
+  s_rq.local = false;
   server.handleClient();
+  mgmtRequestEnd();
   if (s_rebootAt && (int32_t)(millis() - s_rebootAt) >= 0) netRestart(s_rebootCause);
   if (s_flashModeAt && (int32_t)(millis() - s_flashModeAt) >= 0) {
     s_flashModeAt = 0;

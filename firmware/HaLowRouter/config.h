@@ -5,7 +5,7 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.8.1"
+#define FW_VERSION "1.9.0"
 
 #define MAX_PORT_FORWARDS 16
 #define HLR_BASES 4                        // BASEs a HaLow client can list (halow.bases)
@@ -230,6 +230,7 @@ struct SysCfg {
   bool shareClients;    // exchange client lists with the other units (UDP 5356)
   bool autoUpdate;      // install new stable releases from GitHub by itself (fwupdate.cpp)
   uint8_t updateHour;   // ... at a random minute of this local hour (0-23)
+  bool mgmtParentPair;  // signed management: the parent may pair this unit from the uplink side (mgmt.h)
 };
 
 struct RouterConfig {
@@ -258,19 +259,33 @@ IPAddress configUsbDefaultIp();          // 192.168.N.1
 bool configLoad();                       // load from NVS (defaults if absent/corrupt)
 bool configSave();                       // write the running cfg to NVS
 void configErase();                      // factory reset
+// includeSecrets false (GET /api/config, the console's `config`): every secret is "" and
+// halow.pass_set, wifi.ap_pass_set, wifi.sta_pass_set and lora.link.key_set say whether one is set;
+// halow.open, wifi.ap_open and wifi.sta_open are in both forms. true: the stored form (NVS, exports).
 String configToJson(bool includeSecrets);
 String configToJson(const RouterConfig &c, bool includeSecrets);
 // Parse JSON on top of `base`, validate, and on success store it in `out`. posted: a user's
-// change on top of the running config (web POST, serial `config set`), not a stored config.
+// change on top of the running config (web POST, serial `config set`), not a stored config. In a
+// posted document a secret given as "" is unchanged; open networks are halow.open / wifi.ap_open /
+// wifi.sta_open true, and lora.link.key_clear true clears the LoRa link key.
 bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, String &err, bool posted = false);
-// Parse + validate on top of the running cfg and save to flash WITHOUT touching
-// the running cfg (applied at the next boot). Exception: when the only change is one that
-// applies without a restart (halow.ap_isolate), it is copied into the running cfg too and
-// *live is set (callers then skip the reboot).
-bool configSaveJson(const char *json, String &err, bool *live = nullptr);
+// Parse + validate on top of the saved config (the running one unless a restart is pending) and
+// save to flash WITHOUT touching the running cfg (applied at the next boot). Exception: when the
+// only change is one that applies without a restart (halow.ap_isolate, sys.auto_update,
+// sys.update_hour), it is copied into the running cfg too and *live is set (callers then skip the
+// reboot). prevBlob: the saved blob this write replaced ("" = none: factory defaults). A save that
+// would not fit in NVS is refused before anything is written.
+bool configSaveJson(const char *json, String &err, bool *live = nullptr, String *prevBlob = nullptr);
 // The same parse and validation as configSaveJson, but nothing is saved or changed (serial
-// `config check`).
-bool configCheckJson(const char *json, String &err);
+// `config check`, POST /api/config/check). warnings: notes on a valid config.
+bool configCheckJson(const char *json, String &err, String *warnings = nullptr);
+// ---- the saved config (signed management, docs/MGMT.md §8) ----
+const char *configSavedRev();               // rev: 16 hex digits naming the saved config
+bool configReadBlob(String &out);           // the saved NVS blob (false and "" when none)
+bool configWriteBlob(const String &blob);   // a blob back to NVS as is ("" removes it: defaults)
+bool configLoadSaved(RouterConfig &out, String &err);   // the saved config, parsed like at boot
+bool configRestartPending();                // saved != running (apply=0, or the reboot is due)
+void configNoteRunning();                   // the running config is the saved one now (a live change)
 // Parse into the running cfg (boot time only, before anything reads it).
 bool configFromJson(const char *json, String &err);
 // The configured primary: the first configured uplink in wan.order (WAN_NONE if none).

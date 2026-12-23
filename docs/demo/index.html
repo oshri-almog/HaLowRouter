@@ -105,6 +105,10 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <a data-p="log">System Log</a>
 </nav>
 <main>
+<div class="card hide" id="pendCard" style="border-color:var(--warn)"><b class="warn">Keep these settings?</b> <span id="pendTxt"></span>
+ <div class="bar" style="margin-top:8px"><button class="btn pri" onclick="pendKeep()">Keep</button><button class="btn" onclick="pendRevert()">Revert now</button></div></div>
+<div class="card hide" id="fwvCard" style="border-color:var(--warn)"><b class="warn">New firmware on trial.</b> <span id="fwvTxt"></span>
+ <div class="bar" style="margin-top:8px"><button class="btn pri" id="fwvKeepB" onclick="fwConfirm()">Keep this firmware</button></div></div>
 
 <!-- ============ STATUS ============ -->
 <section id="p-status">
@@ -170,7 +174,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
     <option>US</option><option>EU</option><option>AU</option><option>CA</option><option>GB</option><option>IN</option><option>JP</option><option>KR</option><option>NZ</option></select>
     <div class="help">Must match your country's sub-GHz rules and the other HaLow devices.</div></div>
    <div class="row"><label id="hlSsidLbl">SSID</label><input type="text" maxlength="32" data-k="halow.ssid"></div>
-   <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="64" data-k="halow.pass"><button class="btn" onclick="pw(this)">show</button></div>
+   <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="64" data-k="halow.pass" data-pw="halow"><button class="btn" onclick="pw(this)">show</button></div><label class="mut"><input type="checkbox" data-k="halow.open"> Open network (no password)</label>
     <div class="help">WPA3-SAE, at least 8 characters. Leave empty for an open network.</div></div>
    <div data-show="halow.mode!=sta">
     <div class="row"><label>Channel</label><select id="hlChan" onchange="chanPicked()"></select>
@@ -239,7 +243,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <div class="card" data-show="wifi.mode==ap|wifi.mode==apsta">
   <h3>Access point</h3>
   <div class="row"><label>SSID</label><input type="text" maxlength="32" data-k="wifi.ap_ssid"></div>
-  <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="63" data-k="wifi.ap_pass"><button class="btn" onclick="pw(this)">show</button></div><div class="help">WPA2, 8-63 characters. Empty = open.</div></div>
+  <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="63" data-k="wifi.ap_pass" data-pw="ap"><button class="btn" onclick="pw(this)">show</button></div><label class="mut"><input type="checkbox" data-k="wifi.ap_open"> Open network (no password)</label><div class="help">WPA2, 8-63 characters. The router never shows a saved password: leave the field empty to keep it.</div></div>
   <div class="row"><label>Channel</label><select data-k="wifi.ap_channel" data-num></select><div class="help">In AP + client mode set this to your uplink network's channel: the radio is shared, and the router only searches for the uplink on this channel so the AP stays up. Channels 12 and 13 are not available.</div></div>
   <div class="row"><label>Hidden SSID</label><input type="checkbox" data-k="wifi.ap_hidden"></div>
   <div class="row"><label>Max clients</label><input type="number" min="1" max="10" data-k="wifi.ap_max_clients"></div>
@@ -248,7 +252,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <div class="card" data-show="wifi.mode==sta|wifi.mode==apsta">
   <h3>Client uplink</h3>
   <div class="row"><label>Network (SSID)</label><div class="bar"><input type="text" maxlength="32" data-k="wifi.sta_ssid" id="wifiStaSsid"><button class="btn" onclick="scanWifi()">Scan</button></div></div>
-  <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="64" data-k="wifi.sta_pass"><button class="btn" onclick="pw(this)">show</button></div></div>
+  <div class="row"><label>Password</label><div class="pwwrap"><input type="password" maxlength="64" data-k="wifi.sta_pass" data-pw="sta"><button class="btn" onclick="pw(this)">show</button></div><label class="mut"><input type="checkbox" data-k="wifi.sta_open"> No password (open network)</label><div class="help">The router never shows a saved password: leave the field empty to keep it.</div></div>
   <div class="tw"><table id="wifiScan"></table></div>
  </div>
 </section>
@@ -333,7 +337,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
     <div class="row"><label>FLRC bit rate</label><select data-k="lora.link.flrc_kbps" data-num><option value="260">260 kbps (444 kHz, longest range)</option><option value="325">325 kbps (444 kHz)</option><option value="520">520 kbps (769 kHz)</option><option value="650">650 kbps (888 kHz)</option><option value="1040">1040 kbps (1.3 MHz)</option><option value="1300">1300 kbps (1.3 MHz)</option><option value="2080">2080 kbps (2.2 MHz)</option><option value="2600">2600 kbps (2.7 MHz)</option></select><div class="help">The same on every unit. EU/GB: 260 or 325 kbps only (the 868.0-868.6 MHz sub-band is 600 kHz wide).</div></div>
    </div>
    <div data-show="lora.mode==link">
-    <div class="row"><label>Link key</label><div class="pwwrap"><input type="password" maxlength="32" data-k="lora.link.key" placeholder="(from the HaLow network)"><button class="btn" onclick="pw(this)">show</button></div><div class="help">Shared by every unit on the link; every packet is signed with it. Empty = derived from the HaLow SSID and password, so units on one HaLow network find each other with no setup.</div></div>
+    <div class="row"><label>Link key</label><div class="pwwrap"><input type="password" maxlength="32" data-k="lora.link.key" data-pw="lkey" placeholder="(from the HaLow network)"><button class="btn" onclick="pw(this)">show</button><button class="btn" onclick="pwClear('lora.link','key')">from HaLow</button></div><div class="help">Shared by every unit on the link; every packet is signed with it. Empty = derived from the HaLow SSID and password, so units on one HaLow network find each other with no setup.</div></div>
     <div class="row"><label>Beacon every (s)</label><input type="number" min="5" max="600" data-k="lora.link.beacon_s"></div>
     <div class="row"><label>Accept commands</label><input type="checkbox" data-k="lora.link.remote_cmds"><div class="help">Let other units on the link reboot this one or make it reconnect HaLow. Each command is signed and can only run once.</div></div>
    </div>
@@ -495,6 +499,13 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <div class="row"><label>Username</label><input type="text" maxlength="31" data-k="sys.admin_user"></div>
   <div class="row"><label>New password</label><div class="pwwrap"><input type="password" maxlength="63" data-k="sys.admin_pass" placeholder="unchanged"><button class="btn" onclick="pw(this)">show</button></div></div>
  </div>
+ <div class="card" id="mgmtCard">
+  <h3>Management server</h3>
+  <p class="mut">The SegAP management server configures a paired unit with signed requests from wherever it reaches it, over HaLow too, without remote admin; secrets cross the network encrypted.</p>
+  <div class="kv" id="mgmtKv"></div>
+  <div class="row"><label>Allow pairing through the parent</label><input type="checkbox" data-k="sys.mgmt_parent_pair"><div class="help">While this unit is unpaired, the server may pair it from the uplink side (through the HaLow AP above it) with the admin login, for 30 minutes after a restart or after <i>Open pairing window</i>, and only when the admin password and the HaLow SSID and password are not the factory ones. Pairing from a LAN with the admin login always works.</div></div>
+  <div class="bar"><button class="btn" onclick="mgmtArm()">Open pairing window (30 min)</button><button class="btn dan hide" id="mgmtUnpairB" onclick="mgmtUnpair()">Unpair</button></div>
+ </div>
 <div class="card">
   <h3>Battery</h3>
   <div class="row"><label>Battery sense pin</label><input type="number" style="width:70px" min="-1" max="48" data-k="battery.pin"><div class="help">The ADC GPIO with the battery voltage divider, -1 = no battery monitor. The RC32 measures its VBAT pin (the battery port of the GPS hat) on GPIO 7. Serial <code>battery scan</code> shows the voltage on each free ADC pin. Applied at boot.</div></div>
@@ -570,7 +581,7 @@ let C=null,S=null,K=null,dirty=false,page='status',chans=[],timer=null;
 
 // ---------- helpers ----------
 function toast(m,err){const t=$('#toast');t.textContent=m;t.className='toast'+(err?' err':'');t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',err?7000:3500)}
-async function api(u,o={}){o.headers=Object.assign({'X-Requested-With':'fetch'},o.headers||{});const r=await fetch(u,o);const ct=r.headers.get('content-type')||'';const b=ct.includes('json')?await r.json():await r.text();if(!r.ok)throw new Error(b.error||b||r.statusText);return b}
+async function api(u,o={}){o.headers=Object.assign({'X-Requested-With':'fetch'},o.headers||{});const r=await fetch(u,o);const ct=r.headers.get('content-type')||'';const b=ct.includes('json')?await r.json():await r.text();if(!r.ok)throw new Error(b.msg||b.error||b||r.statusText);return b}
 const post=(u,body)=>api(u,{method:'POST',headers:{'X-Requested-With':'fetch','Content-Type':'application/json'},body:body||''});
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function getP(o,p){return p.split('.').reduce((a,k)=>a==null?a:a[k],o)}
@@ -591,9 +602,37 @@ function ipOk(s){return /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d
 
 // ---------- navigation ----------
 function go(p){page=p;$$('nav a').forEach(a=>a.classList.toggle('on',a.dataset.p===p));$$('main>section').forEach(s=>s.classList.toggle('hide',s.id!=='p-'+p));$('#nav').classList.remove('open');
- if(['status','clients','usb','wan','lora','gps','display'].includes(p))refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();if(p==='display')renderDispPages();if(p==='maint')fwPoll(true);location.hash=p}
+ if(['status','clients','usb','wan','lora','gps','display','system'].includes(p))refresh();if(p==='log')loadLog();if(p==='dhcp')renderDhcp();if(p==='fw')renderPf();if(p==='wizard')renderWizard();if(p==='halow')loadChannels();if(p==='display')renderDispPages();if(p==='maint')fwPoll(true);location.hash=p}
 $$('nav a').forEach(a=>a.onclick=()=>go(a.dataset.p));
 
+// ---------- masked secrets (signed management): the router never sends a saved password back ----------
+// "" keeps the saved one; the open-network boxes (halow.open, wifi.ap_open, wifi.sta_open) say open explicitly;
+// lora.link.key_clear puts the LoRa link key back to "derived from the HaLow network"
+function pwState(){if(!C)return;const P={halow:[C.halow,'pass','open'],ap:[C.wifi,'ap_pass','ap_open'],sta:[C.wifi,'sta_pass','sta_open'],lkey:[(C.lora||{}).link||{},'key',null]};
+ Object.entries(P).forEach(([id,[o,k,ok]])=>{const i=$(`[data-pw="${id}"]`);if(!i)return;const open=ok&&o[ok],set=o[k+'_set'];
+  if(open&&o[k]){o[k]='';i.value=''}i.disabled=!!open;
+  if(o[k]&&o[k+'_clear'])o[k+'_clear']=false;
+  i.placeholder=open?'open network':o[k+'_clear']?'from the HaLow network after Save':set?'unchanged (set)':id==='lkey'?'(from the HaLow network)':'enter a password'})}
+function pwClear(sec,k){const o=getP(C,sec);if(!o)return;o[k]='';o[k+'_clear']=true;fill();markDirty()}
+// ---------- commit-confirm and firmware on trial (sys.config_pending, GET /api/fwup) ----------
+let PEND=null,pendT=0;
+function mmss(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+function pendShow(){const p=S&&S.sys&&S.sys.config_pending;PEND=p?{p,t:Date.now()}:null;$('#pendCard').classList.toggle('hide',!p);clearInterval(pendT);if(!p)return;
+ const draw=()=>{const left=p.remaining_s-(Date.now()-PEND.t)/1000;$('#pendTxt').innerHTML=p.started?'A configuration change ('+esc(p.rev)+') is on trial: unless you keep it, the router goes back to the previous settings in <b>'+mmss(left)+'</b>'+(p.live?'.':' and restarts.')+(p.boots>1?' <span class="mut">(boot '+p.boots+' of 3 with it)</span>':''):'A configuration change ('+esc(p.rev)+') was saved without applying it: its '+mmss(p.confirm_s)+' trial starts at the next restart.'};
+ draw();if(p.started)pendT=setInterval(draw,1000)}
+async function pendKeep(){if(!PEND)return;try{await post('/api/config/confirm?rev='+encodeURIComponent(PEND.p.rev));toast('Settings kept.');refresh()}catch(e){toast(e.message,true)}}
+async function pendRevert(){if(!confirm('Go back to the previous settings now?'))return;try{const r=await post('/api/config/revert');toast(r.reboot?'Reverted, restarting...':'Reverted.');if(r.reboot)waitReboot();else{loadCfg();refresh()}}catch(e){toast(e.message,true)}}
+function fwvShow(f){const v=f&&f.pending_verify&&f.verify;$('#fwvCard').classList.toggle('hide',!v);if(!v)return;
+ $('#fwvTxt').innerHTML='Firmware '+esc(f.installed)+' is kept once it has been healthy for 60 s'+(v.confirm?' and confirmed':'')+' (healthy for '+v.healthy_s+' s'+(v.confirmed?', confirmed':'')+'); otherwise it rolls back to the previous firmware in '+mmss(f.remaining_s)+'. A restart before then also rolls back.';
+ $('#fwvKeepB').classList.toggle('hide',!v.confirm||v.confirmed)}
+async function fwConfirm(){try{const r=await post('/api/fwup/confirm');toast(r.msg||'Kept.');fwPoll()}catch(e){toast(e.message,true)}}
+// ---------- management server card (sys.mgmt) ----------
+function mgmtShow(){const m=S&&S.sys&&S.sys.mgmt;if(!m||!$('#mgmtKv'))return;const pp=m.parent_pair||{},bl={paired:'paired already',disabled:'turned off',expired:'the window is closed',default_pass:'the admin password is the factory one',default_halow:'the HaLow SSID or password is the factory one'};
+ kv('#mgmtKv',[['Paired',m.paired?yes(true,'yes')+' <span class="mut">key id '+esc(m.kid)+'</span>':'<span class="mut">no</span>'],['Unit id',esc(m.fm||'')],m.paired&&['Last signed request',m.last_ok_s==null?'<span class="mut">none since the restart</span>':ago(m.last_ok_s)],m.auth_fail&&['Bad signatures',m.auth_fail],
+  !m.paired&&['Pairing through the parent',pp.open?yes(true,'open')+' <span class="mut">('+mmss(pp.remaining_s)+' left)</span>':'<span class="mut">closed: '+(bl[pp.blocked]||esc(pp.blocked||''))+'</span>']]);
+ $('#mgmtUnpairB').classList.toggle('hide',!m.paired)}
+async function mgmtArm(){try{const r=await post('/api/mgmt/arm');toast(r.open?'Pairing through the parent is open for 30 minutes.':'Window opened, but pairing stays closed: '+(r.blocked||'?').replace(/_/g,' '));refresh()}catch(e){toast(e.message,true)}}
+async function mgmtUnpair(){if(!confirm('Unpair this unit from the management server? Its key is erased; the server can no longer manage it until it is paired again.'))return;try{await post('/api/mgmt/unpair');toast('Unpaired.');refresh()}catch(e){toast(e.message,true)}}
 // ---------- config binding ----------
 function buildLans(){$$('[data-lan]').forEach(d=>{if(d.children.length)return;d.appendChild($('#lanTpl').content.cloneNode(true));const L=d.dataset.lan+'.lan';d.querySelectorAll('[data-l]').forEach(i=>i.dataset.k=L+'.'+i.dataset.l)})}
 function setField(i){const v=getP(C,i.dataset.k);if(i.type==='checkbox')i.checked=!!v;else i.value=v??''}
@@ -604,8 +643,8 @@ document.addEventListener('input',e=>{const i=e.target;if(i.dataset&&i.dataset.k
 function markDirty(){dirty=true;$('#saveBar').classList.remove('hide')}
 // #bases: a client listing BASEs (probed like an uplink); #creds: one the factory HaLow network could capture
 function cond(c){return c.split('|').some(t=>{const u=upl(C),h=C.halow,b=h.mode==='sta'&&h.bases.some(x=>x);if(t==='#multi')return u.length>1;if(t==='#wifibackup')return u.length>1&&u.indexOf('wifi')>0;
- if(t==='#sx')return loraSx();if(t==='#lr')return !loraSx();if(t==='#linklora'||t==='#linkflrc'){const l=C.lora||{},k=(l.link||{}).modem||'auto',lo=l.mode==='link'&&(k==='lora'||(k==='auto'&&loraSx()));return t==='#linklora'?lo:l.mode==='link'&&!lo}if(t==='#bases')return b;if(t==='#meshgw')return h.mode==='mesh_gw'&&h.mesh_gw_id>0;if(t==='#creds')return b&&!h.bases_only&&(h.ssid==='HaLowRouter'||h.pass==='halowrouter');let m;if(m=t.match(/^(.+?)(==|!=|~)(.*)$/)){const v=String(getP(C,m[1]));return m[2]==='=='?v===m[3]:m[2]==='!='?v!==m[3]:v.includes(m[3])}return false})}
-function updateVis(){renderUplinks();usbOwn();$$('[data-show]').forEach(e=>e.classList.toggle('hide',!cond(e.dataset.show)));$('#hlSsidLbl').textContent=C.halow.mode.startsWith('mesh')?'Mesh ID':'SSID';const w=wanIf(C);$('#wanIfName').innerHTML=w==='none'?'<span class="warn">none configured</span>':'<b>'+ifName[w]+'</b>';wanLive()}
+ if(t==='#sx')return loraSx();if(t==='#lr')return !loraSx();if(t==='#linklora'||t==='#linkflrc'){const l=C.lora||{},k=(l.link||{}).modem||'auto',lo=l.mode==='link'&&(k==='lora'||(k==='auto'&&loraSx()));return t==='#linklora'?lo:l.mode==='link'&&!lo}if(t==='#bases')return b;if(t==='#meshgw')return h.mode==='mesh_gw'&&h.mesh_gw_id>0;if(t==='#creds')return b&&!h.bases_only&&(h.ssid==='HaLowRouter'||h.pass==='halowrouter'||!h.pass&&!!(S&&S.sys.halow_default_creds));let m;if(m=t.match(/^(.+?)(==|!=|~)(.*)$/)){const v=String(getP(C,m[1]));return m[2]==='=='?v===m[3]:m[2]==='!='?v!==m[3]:v.includes(m[3])}return false})}
+function updateVis(){renderUplinks();usbOwn();pwState();$$('[data-show]').forEach(e=>e.classList.toggle('hide',!cond(e.dataset.show)));$('#hlSsidLbl').textContent=C.halow.mode.startsWith('mesh')?'Mesh ID':'SSID';const w=wanIf(C);$('#wanIfName').innerHTML=w==='none'?'<span class="warn">none configured</span>':'<b>'+ifName[w]+'</b>';wanLive()}
 // WAN page: a row per interface in wan.order, with its own addressing (where one uplink is the limit:
 // the primary's fields only). Rebuilt only when the rows change, so a field being typed in keeps its focus.
 function renderUplinks(){const d=$('#ulList'),u=upl(C),mx=maxUl(),rows=mx>1?C.wan.order:u.slice(0,1),sig=rows+'|'+u+'|'+mx;if(d.dataset.sig===sig)return;d.dataset.sig=sig;
@@ -729,7 +768,7 @@ function pfAdd(){if(C.port_forwards.length>=16)return toast('Max 16 rules',true)
 function pfDel(i){C.port_forwards.splice(i,1);renderPf();markDirty()}
 
 // ---------- status ----------
-async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=S.sys;$('#hdrFw').textContent='fw '+s.fw+(s.board?' · '+s.board.toUpperCase()+' · '+s.halow_backend:'');applyCaps();
+async function refresh(){try{S=await api('/api/status')}catch(e){return}const s=S.sys;pendShow();mgmtShow();$('#hdrFw').textContent='fw '+s.fw+(s.board?' · '+s.board.toUpperCase()+' · '+s.halow_backend:'');applyCaps();
  $('#cfgWarn').classList.toggle('hide',!s.config_warning);$('#cfgWarnTxt').textContent=s.config_warning||'';const hm=S.halow.mesh;$('#meshWarn').classList.toggle('hide',!(hm&&hm.conflict));$('#meshWarnTxt').textContent=hm&&hm.conflict||'';
  kv('#stSys',[['Hostname',esc(s.hostname)],['Uptime',dur(s.uptime)],['Local time',s.time?new Date(s.time*1000).toLocaleString():'<span class="mut">not synced</span>'],['Free heap',bytes(s.heap_free)+' (min '+bytes(s.heap_min)+')'],['Free PSRAM',bytes(s.psram_free)],['Chip temp',s.temp_c.toFixed(1)+' °C'],['Last reset',s.reset_reason]]);
  const w=S.wan,m=w.multi;kv('#stWan',[['Interface',ifName[w.iface]],m&&w.iface!==w.primary&&['','<span class="warn">Running on backup uplink '+ifName[w.iface]+'</span>'],['Status',w.iface==='none'?'<span class="mut">no uplink configured</span>':yes(w.up,'connected','down'+(w.down_s?' for '+dur(w.down_s):''))],
@@ -1062,7 +1101,7 @@ async function act(u,q){if(!confirm(q))return;try{await post(u);toast('Done, res
 async function restoreCfg(inp){const f=inp.files[0];if(!f)return;try{const t=await f.text();JSON.parse(t);if(!confirm('Restore this configuration? The router reboots to apply it if needed.'))return;const r=await post('/api/config',t);if(r.reboot){toast('Restored, rebooting...');waitReboot()}else{toast('Restored and applied.');loadCfg();refresh()}}catch(e){toast(e.message,true)}inp.value=''}
 // online update (GET /api/fwup): poll while a check or install runs
 let FW=null,fwPollT=0;
-function fwShow(f){FW=f;$('#fwInst').textContent=f.installed+' ('+f.board.toUpperCase()+')';const st=f.state,busy=['checking','downloading','flashing','rebooting'].includes(st);
+function fwShow(f){FW=f;fwvShow(f);$('#fwInst').textContent=f.installed+' ('+f.board.toUpperCase()+')';const st=f.state,busy=['checking','downloading','flashing','rebooting'].includes(st);
  $('#fwLatest').innerHTML=st==='checking'?'checking...':f.latest?esc(f.latest)+(f.newer?' <span class="warn">update available</span>':' <span class="up">up to date</span>')+' <span class="mut">(checked '+ago(f.checked_s)+')</span>':'not checked yet';
  const b=$('#fwInstB');b.classList.toggle('hide',!f.newer||busy);b.textContent='Install '+f.latest;$('#fwCheckB').disabled=busy;
  $('#fwOnProg').innerHTML=st==='downloading'?'Downloading '+esc(f.installing)+(f.total?' '+Math.round(f.done*100/f.total)+'% ('+bytes(f.done)+' of '+bytes(f.total)+')':f.done?' '+bytes(f.done):'...'):
@@ -1083,8 +1122,8 @@ function flash(){const f=$('#fwFile').files[0];if(!f)return toast('Choose a .bin
  x.onerror=()=>toast('Upload failed',true);x.send(fd)}
 
 // ---------- boot ----------
-loadCfg().then(()=>{const h=location.hash.slice(1);go(h&&$('#p-'+h)?h:'status')}).catch(e=>toast(e.message,true));
-setInterval(()=>{if(['status','clients','usb','wan','lora','gps','display'].includes(page)&&!document.hidden)refresh()},4000);
+loadCfg().then(()=>{const h=location.hash.slice(1);go(h&&$('#p-'+h)?h:'status');pendShow();mgmtShow();fwPoll()}).catch(e=>toast(e.message,true));
+setInterval(()=>{if((['status','clients','usb','wan','lora','gps','display','system'].includes(page)||PEND)&&!document.hidden)refresh()},4000);
 </script>
 </body>
 </html>
