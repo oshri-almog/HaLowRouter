@@ -723,6 +723,8 @@ with rules) moved to PSRAM. RC32 build: `.dram0.bss` 96,984 B to 81,168 B (stati
 plus the watchdog task's ~3.4 KB at run time: about 19 KB more free internal RAM than 1.10.0, about 13 KB more than
 1.9.0. The guard's floors are unchanged (see the coordinator report).
 
-- **Builds** and hashes: in the coordinator report (fw1101).
+- **Builds** (3476a5a): every variant passed its post-link checks; each image carries `HaLowRouter/1.10.1` and its one
+  board tag. App images (SHA-256): RC32 `21c012d2…f150` (2845632 B), XIAO `f63a819c…cb1d` (2717488 B), XIAO Elecrow
+  `e80cb99e…5610` (2717536 B), RC32-Morse `419200e2…31cb` (2782656 B). Host tests: relay 7 of 7, parser 11 of 11.
 - **Not tested on hardware** yet: the rerun of the tunnel upload on the bench, and the AP's free internal RAM on 1.10.1.
 
