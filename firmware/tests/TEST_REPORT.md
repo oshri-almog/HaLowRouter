@@ -638,7 +638,7 @@ USB and over HaLow, signed changes with confirm and revert): see the server's DE
   phone (SegAP) and the management server; the USB-WAN pairing path (no RC32 in usb.mode wan on this bench); the
   Elecrow and RC32-Morse builds on hardware (built only); an AP with 6 stations.
 
-## v1.10.0 (unreleased): work in progress, 2026-12-23
+## v1.10.0 (2026-12-23, a pre-release; superseded by v1.10.1)
 
 Phase 2 of signed management (docs/MGMT.md §12): tunnels, signed uploads, `sys.boot`, `sys.remote_admin_from`; the
 loop watchdog; the vendored web server with a safe form parser. **Not run on hardware yet**: the PC's USB hub with the
@@ -679,7 +679,7 @@ admin password; images are kept unflashed until the coordinator clears it.
   flash-write time of a signed image against the 30 s tunnel idle timeout, `sys.boot`, `remote_admin_from` on a unit,
   the loop watchdog, the parser fixes, and the Elecrow and RC32-Morse images.
 
-## v1.10.1 (unreleased), 2026-12-23
+## v1.10.1 (2026-12-23)
 
 **The bench failure** (1.10.0, reported by the management-server session): the server's 2,844,672-byte image
 uploaded signed to the AP rc32-d8ec through the tunnel of rc32-ddc4 (the via unit, on the GL-MT1300's USB) stopped
@@ -774,5 +774,14 @@ about 96 KB: more than the unit has. Driver allocations then fail, and the HaLow
 without a record is recorded as `software` with the task that called it (a shutdown handler); the last 1.5 KB of the
 log is kept in RTC memory and printed at the start of the next boot. Builds (e5c02c9), app images (SHA-256): RC32
 `db597fb8…bfa7` (2847248 B), XIAO `9ba87ca8…a91d` (2719072 B), XIAO Elecrow `89940bff…70b1` (2719104 B), RC32-Morse
-`0469f35d…08f4` (2784192 B); every post-link check passed, the assert wrap included. Not yet run on hardware.
+`0469f35d…08f4` (2784192 B); every post-link check passed, the assert wrap included.
+
+**On the bench (the e5c02c9 build, the one released):** all four units installed it from the server's images (ddc4
+over USB, the AP through ddc4's tunnel, the two stations routed through ddc4 over two HaLow hops). Through both routed
+2.7-2.8 MB uploads ddc4's `int_min` stayed at 84 KB (34 KB on the earlier build) with no HaLow frame dropped, and no
+unit restarted by itself. The XIAO's upload answer was lost on the way (it restarted onto the image first; the
+management server now checks the unit in that case) and the image was kept. A reboot from the server is recorded as
+`{"cause":"reboot","uptime_s":231}` and the next boot's log starts with the previous boot's last lines ("the last
+lines before this restart (reset reason 3)"). The first boot after the update from the earlier 1.10.1 build reported
+`software` (that build's record is not read back by this one): once, on the upgrade.
 
