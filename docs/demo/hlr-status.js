@@ -920,11 +920,19 @@
              gws: rows, conflict: '', conflicts: [], fault: fault };
   }
 
+  // rev: an id of the saved config (the firmware's is an HMAC under a per-unit salt; any stable hash will do here)
+  function configRev(c) {
+    var t = JSON.stringify(HLR.exportConfig(c)), a = 0x811c9dc5, b = 0x01000193;
+    for (var i = 0; i < t.length; i++) { a = Math.imul(a ^ t.charCodeAt(i), 16777619) >>> 0; b = Math.imul(b ^ t.charCodeAt(i), 2246822519) >>> 0; }
+    return ('0000000' + a.toString(16)).slice(-8) + ('0000000' + b.toString(16)).slice(-8);
+  }
+
   function caps(B) {
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
              eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 4, halow_bases: 4, halow_scan_async: true,
              mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name), gps: true, display: B.name !== 'xiao',
-             usb_modes: B.morse ? ['off', 'lan'] : ['off', 'lan', 'wan'] };   // configUsbModeAllowed
+             usb_modes: B.morse ? ['off', 'lan'] : ['off', 'lan', 'wan'],   // configUsbModeAllowed
+             mgmt: { api: 1, sign: true, enc: true, confirm: true, check: true, rev: true, mask: true, fw_verify: true, tunnel: false } };
   }
 
   // ------------------------------------------------------------------ GPS (gps.cpp fill)
@@ -1136,7 +1144,17 @@
     sys.image_tag = 'HLRBOARD=' + B.name + ';HLRHALOW=' + B.backend + ';';
     sys.mac = B.mac.sta;   // the factory STA MAC, also the USB serial number (12 hex digits)
     sys.default_pass = c.sys.admin_pass === 'admin';   // still the factory admin password
+    sys.halow_default_creds = HLR.halowDefaultCreds(c);   // the HaLow password is masked in the config (1.9)
     sys.caps = caps(B);
+    // signed management (1.9, mgmt.cpp / cfgsafe.cpp): the demo unit is not paired, nothing waits for a confirm
+    var ppLeft = Math.max(0, 1800 - M.up),
+        ppBlocked = c.sys.mgmt_parent_pair === false ? 'disabled' : !ppLeft ? 'expired' : sys.default_pass ? 'default_pass' :
+                    sys.halow_default_creds ? 'default_halow' : '';
+    sys.mgmt = { paired: false, kid: null, auth_fail: 0, last_ok_s: null, fm: B.mac.sta.replace(/:/g, ''),
+                 parent_pair: { enabled: c.sys.mgmt_parent_pair !== false, open: !ppBlocked, remaining_s: ppLeft, blocked: ppBlocked } };
+    sys.config_pending = null;
+    sys.restart_pending = false;
+    sys.rev = configRev(c);
 
     var out = { sys: sys, mem: memObj(M, heap) };
 

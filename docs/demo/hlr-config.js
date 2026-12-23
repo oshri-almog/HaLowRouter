@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: configuration model.
  *
- * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.8.1) to browser JavaScript, so the
+ * This is a port of firmware/HaLowRouter/config.cpp (firmware 1.9.0) to browser JavaScript, so the
  * static demo accepts and rejects settings exactly like a real unit: factory defaults
  * (configDefaults), GET /api/config (configToJson), POST /api/config (configParse + validate, with
  * the same error messages) and the boot-time repair that sets sys.config_warning (configLoad /
@@ -14,7 +14,7 @@
  *   defaults(board, backend)     factory-default config, as GET /api/config?export=1 after a reset
  *   sampleConfig(board, world)   the demo's starting config (tools/mock_server.py sample world;
  *                                world "phone": the RC32 with a phone as its router, as --usb-wan)
- *   publicConfig(cfg)            GET /api/config            (admin password blanked)
+ *   publicConfig(cfg)            GET /api/config            (secrets "" with their *_set flags)
  *   exportConfig(cfg)            GET /api/config?export=1   (everything)
  *   applyConfig(cfg, body, board, backend)  POST /api/config -> {ok:true, cfg} | {ok:false, status:400, error}
  *   configWarning(cfg, board, backend)      sys.config_warning a unit would show booting this config ('' if valid)
@@ -616,7 +616,7 @@
     var c = {
       sys: { hostname: ('rc32-' + suffix).toLowerCase(), admin_user: 'admin', admin_pass: 'admin',
              ntp: 'pool.ntp.org', tz: 'UTC0', remote_admin: false, dns_proxy: true, dns1: '0.0.0.0', dns2: '0.0.0.0',
-             wan_watchdog_min: 0, mdns: true, share_clients: true, auto_update: false, update_hour: 4 },
+             wan_watchdog_min: 0, mdns: true, share_clients: true, auto_update: false, update_hour: 4, mgmt_parent_pair: true },
       wan: wanDefaults(),
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20, speed: 0 },
@@ -752,6 +752,15 @@
 
   function toJson(cin, includeSecrets) {
     var c = canon(cin, looksXiao(cin) ? 'xiao' : 'rc32');
+    // masked unless includeSecrets: "" plus <key>_set; the open-network flags in both forms (configToJson)
+    function secrets(o, list) {
+      list.forEach(function (kv) {
+        var k = kv[0], v = o[k] || '';
+        if (!includeSecrets) { o[k] = ''; o[k + '_set'] = v !== ''; }
+        if (kv[1]) o[kv[1]] = v === '';
+      });
+      return o;
+    }
     var s = c.sys, e = c.eth, f = c.wifi, h = c.halow, u = c.usb, lo = c.lora;
     var peers = [], bases = [], names = [];
     for (var i = 0; i < 4; i++) peers.push(h.mesh_peers && typeof h.mesh_peers[i] === 'string' ? h.mesh_peers[i] : '');
@@ -763,26 +772,26 @@
       sys: { hostname: s.hostname, admin_user: s.admin_user, admin_pass: includeSecrets ? s.admin_pass : '', ntp: s.ntp,
              tz: s.tz, remote_admin: !!s.remote_admin, dns_proxy: !!s.dns_proxy, dns1: ipNorm(s.dns1), dns2: ipNorm(s.dns2),
              wan_watchdog_min: s.wan_watchdog_min, mdns: !!s.mdns, share_clients: !!s.share_clients,
-             auto_update: !!s.auto_update, update_hour: s.update_hour },
+             auto_update: !!s.auto_update, update_hour: s.update_hour, mgmt_parent_pair: s.mgmt_parent_pair !== false },
       wan: wanToJson(c),
       eth: { mode: e.mode, chip: e.chip, lan: lanToJson(e.lan),
              pins: { cs: e.pins.cs, sck: e.pins.sck, mosi: e.pins.mosi, miso: e.pins.miso, rst: e.pins.rst, 'int': e.pins['int'] },
              spi_mhz: e.spi_mhz, speed: e.speed === 10 ? '10' : e.speed === 100 ? '100' : 'auto' },
-      wifi: { mode: f.mode, ap_ssid: f.ap_ssid, ap_pass: f.ap_pass, ap_channel: f.ap_channel, ap_hidden: !!f.ap_hidden,
+      wifi: secrets({ mode: f.mode, ap_ssid: f.ap_ssid, ap_pass: f.ap_pass, ap_channel: f.ap_channel, ap_hidden: !!f.ap_hidden,
               ap_max_clients: f.ap_max_clients, lan: lanToJson(f.lan), sta_ssid: f.sta_ssid, sta_pass: f.sta_pass,
-              tx_power_qdbm: f.tx_power_qdbm },
-      halow: { mode: h.mode, region: h.region, ssid: h.ssid, pass: h.pass, channel: h.channel, bw: h.bw,
+              tx_power_qdbm: f.tx_power_qdbm }, [['ap_pass', 'ap_open'], ['sta_pass', null]]),
+      halow: secrets({ mode: h.mode, region: h.region, ssid: h.ssid, pass: h.pass, channel: h.channel, bw: h.bw,
                max_stas: h.max_stas, tx_power_dbm: h.tx_power_dbm, beacon_tu: h.beacon_tu, dtim: h.dtim,
                ap_isolate: !!h.ap_isolate, lan: lanToJson(h.lan), mesh_peers: peers, bases: bases, base_names: names, bases_only: !!h.bases_only,
                failback: !!h.failback, fail_s: h.fail_s, mesh_gw_id: h.mesh_gw_id, mesh_prio: h.mesh_prio,
-               mesh_select: String(h.mesh_select), mesh_failback_s: h.mesh_failback_s },
+               mesh_select: String(h.mesh_select), mesh_failback_s: h.mesh_failback_s }, [['pass', 'open']]),
       usb: { mode: u.mode, offer_gateway: !!u.offer_gateway, lan: lanToJson(u.lan), wan_admin: !!u.wan_admin },
       lora: { enabled: !!lo.enabled, mode: lo.mode, freq_khz: lo.freq_khz, tx_dbm: lo.tx_dbm, sf: lo.sf, bw_khz: lo.bw_khz, cr: lo.cr,
               sync_word: lo.sync_word, spi_mhz: lo.spi_mhz, irq_dio: lo.irq_dio,
               pins: { nss: lo.pins.nss, rst: lo.pins.rst, busy: lo.pins.busy, irq: lo.pins.irq, sck: lo.pins.sck, mosi: lo.pins.mosi,
                       miso: lo.pins.miso, rxen: lo.pins.rxen },
-              link: { modem: lo.link.modem, flrc_kbps: lo.link.flrc_kbps, key: lo.link.key, beacon_s: lo.link.beacon_s,
-                      remote_cmds: !!lo.link.remote_cmds },
+              link: secrets({ modem: lo.link.modem, flrc_kbps: lo.link.flrc_kbps, key: lo.link.key, beacon_s: lo.link.beacon_s,
+                      remote_cmds: !!lo.link.remote_cmds }, [['key', null]]),
               meshcore: { freq_khz: lo.meshcore.freq_khz, bw_khz: lo.meshcore.bw_khz, sf: lo.meshcore.sf, cr: lo.meshcore.cr,
                           bridge: !!lo.meshcore.bridge, advert_h: lo.meshcore.advert_h, name: lo.meshcore.name } },
       gps: { enabled: !!c.gps.enabled, pins: { rx: c.gps.pins.rx, tx: c.gps.pins.tx, en: c.gps.pins.en }, en_high: !!c.gps.en_high,
@@ -1134,6 +1143,43 @@
       if (lenKey) blen[lenKey] = slen(x, size);
     }
     function getBool(o, k, dst, key) { var x = item(o, k, true); if (x && x.t === 'b') dst[key] = x.v; }
+    // secrets (secretIn / netPassIn / plainSecretIn): a string or absent; posted, "" keeps the value
+    function secretIn(o, k, path) {
+      var x = item(o, k, true);
+      if (!x) return { ok: true, v: null };
+      if (x.t !== 's') { err = path + ' must be a string (an encrypted value needs a signed request)'; return { ok: false }; }
+      return { ok: true, v: cstr(x.v) };
+    }
+    function triBool(o, k) { var x = item(o, k, true); return x && x.t === 'b' ? (x.v ? 1 : 0) : -1; }
+    function setSecret(dst, key, v, size, lenKey) { dst[key] = scpy(v, size); if (lenKey) blen[lenKey] = slen(v, size); }
+    function netPassIn(o, k, openKey, path, openPath, dst, key, size, lenKey) {
+      var r = secretIn(o, k, path);
+      if (!r.ok) return false;
+      var open = triBool(o, openKey);
+      if (!posted) {
+        if (r.v !== null) setSecret(dst, key, r.v, size, lenKey);
+        if (open === 1) setSecret(dst, key, '', size, lenKey);
+        return true;
+      }
+      if (r.v) {
+        if (open === 1) { err = openPath + ' is true but ' + path + ' is set: send one of them'; return false; }
+        setSecret(dst, key, r.v, size, lenKey);
+      } else if (open === 1) {
+        setSecret(dst, key, '', size, lenKey);
+      } else if (open === 0 && !dst[key]) {
+        err = path + ' is required: the network is open now (send a password, or ' + openPath + ' true)';
+        return false;
+      }
+      return true;
+    }
+    function plainSecretIn(o, k, setKey, path, dst, key, size) {
+      var r = secretIn(o, k, path);
+      if (!r.ok) return false;
+      if (!posted) { if (r.v !== null) setSecret(dst, key, r.v, size); }
+      else if (r.v) setSecret(dst, key, r.v, size);
+      else if (triBool(o, setKey) === 0) setSecret(dst, key, '', size);
+      return true;
+    }
     function getNum(o, k, dst, key, lo, hi) {
       var x = item(o, k, true);
       if (!x) return true;
@@ -1164,14 +1210,12 @@
     }
 
     if ((o = item(root, 'sys'))) {
-      var oldPass = c.sys.admin_pass;
       getStr(o, 'hostname', c.sys, 'hostname', 32);
       getStr(o, 'admin_user', c.sys, 'admin_user', 32);
-      getStr(o, 'admin_pass', c.sys, 'admin_pass', 64, 'admin_pass');
-      if (!c.sys.admin_pass) {   // empty = unchanged
-        c.sys.admin_pass = scpy(oldPass, 64);
-        blen.admin_pass = slen(oldPass, 64);
-      }
+      var ap = secretIn(o, 'admin_pass', 'sys.admin_pass');
+      ok = ap.ok;
+      if (ap.v) setSecret(c.sys, 'admin_pass', ap.v, 64, 'admin_pass');   // empty = unchanged (stored or posted)
+      getBool(o, 'mgmt_parent_pair', c.sys, 'mgmt_parent_pair');
       getStr(o, 'ntp', c.sys, 'ntp', 64);
       getStr(o, 'tz', c.sys, 'tz', 48);
       getBool(o, 'remote_admin', c.sys, 'remote_admin');
@@ -1179,7 +1223,7 @@
       getBool(o, 'mdns', c.sys, 'mdns');
       getBool(o, 'share_clients', c.sys, 'share_clients');
       getBool(o, 'auto_update', c.sys, 'auto_update');
-      ok = getIp(o, 'dns1', c.sys, 'dns1') && getIp(o, 'dns2', c.sys, 'dns2') &&
+      ok = ok && getIp(o, 'dns1', c.sys, 'dns1') && getIp(o, 'dns2', c.sys, 'dns2') &&
            getNum(o, 'wan_watchdog_min', c.sys, 'wan_watchdog_min', 0, 1440) &&
            getNum(o, 'update_hour', c.sys, 'update_hour', 0, 23);
     }
@@ -1277,10 +1321,10 @@
         else { err = "wifi.mode: unknown value '" + s + "'"; ok = false; }
       }
       getStr(o, 'ap_ssid', c.wifi, 'ap_ssid', 33);
-      getStr(o, 'ap_pass', c.wifi, 'ap_pass', 65, 'ap_pass');
+      ok = ok && netPassIn(o, 'ap_pass', 'ap_open', 'wifi.ap_pass', 'wifi.ap_open', c.wifi, 'ap_pass', 65, 'ap_pass');
       getBool(o, 'ap_hidden', c.wifi, 'ap_hidden');
       getStr(o, 'sta_ssid', c.wifi, 'sta_ssid', 33);
-      getStr(o, 'sta_pass', c.wifi, 'sta_pass', 65);
+      ok = ok && plainSecretIn(o, 'sta_pass', 'sta_pass_set', 'wifi.sta_pass', c.wifi, 'sta_pass', 65);
       ok = ok && getNum(o, 'ap_channel', c.wifi, 'ap_channel', 1, WIFI_MAX_CHANNEL) &&
            getNum(o, 'ap_max_clients', c.wifi, 'ap_max_clients', 1, 10) &&
            getNum(o, 'tx_power_qdbm', c.wifi, 'tx_power_qdbm', 0, 84) &&
@@ -1294,7 +1338,7 @@
       getStr(o, 'region', c.halow, 'region', 8);
       c.halow.region = asciiUpper(c.halow.region);
       getStr(o, 'ssid', c.halow, 'ssid', 33);
-      getStr(o, 'pass', c.halow, 'pass', 65, 'halow_pass');
+      ok = ok && netPassIn(o, 'pass', 'open', 'halow.pass', 'halow.open', c.halow, 'pass', 65, 'halow_pass');
       getBool(o, 'ap_isolate', c.halow, 'ap_isolate');
       ok = ok && getNum(o, 'channel', c.halow, 'channel', 0, 255) && getNum(o, 'bw', c.halow, 'bw', 0, 8) &&
            getNum(o, 'max_stas', c.halow, 'max_stas', 1, 8) && getNum(o, 'tx_power_dbm', c.halow, 'tx_power_dbm', 0, 36) &&
@@ -1373,7 +1417,7 @@
       if (ok && ll && !isObj(ll)) { err = 'lora.link must be an object'; ok = false; }
       if (ok && ll) {
         ok = getNum(ll, 'flrc_kbps', L.link, 'flrc_kbps', 260, 2600) && getNum(ll, 'beacon_s', L.link, 'beacon_s', 5, 600);
-        getStr(ll, 'key', L.link, 'key', 33);
+        ok = ok && plainSecretIn(ll, 'key', 'key_set', 'lora.link.key', L.link, 'key', 33);
         if (ok && item(ll, 'modem')) {
           var mv = jstr(ll, 'modem');
           if (mv === 'auto' || mv === 'flrc' || mv === 'lora') L.link.modem = mv;

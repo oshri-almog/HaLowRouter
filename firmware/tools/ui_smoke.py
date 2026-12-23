@@ -19,6 +19,11 @@ Starts tools/mock_server.py on a free port in each world and drives the UI in Mi
      (dBm, ms, a weak or dead link marked, the legend line, the Internet box as tall as a unit's),
      the table has the Signal (both sides) and Ping columns, and a focused, hovered box is the same element
      after a refresh that changed the values (patched in place, not rebuilt).
+  6. --mgmt (signed management, 1.9): the "Keep these settings?" banner counts down and Keep posts
+     /api/config/confirm?rev=<the pending rev> (the banner goes); the System page's Management card says
+     paired with the key id; on the HaLow page the masked password says "unchanged (set)", the open-network
+     box disables it, and Save posts halow.open true with an empty password (the mock's GET then reports
+     an open network); posting the masked document back unchanged keeps the password (LAN export).
 
 One PASS/FAIL line per check; exits 0 only if every check passed.
 
@@ -192,13 +197,56 @@ def bignet_world(br):
         srv.terminate()
 
 
+def mgmt_world(br):
+    srv, url = mock(["--mgmt"])
+    try:
+        pg = open_ui(br, url, mesh=False)
+        pg.wait_for_selector("#pendCard:not(.hide)", timeout=6000)
+        t1 = pg.inner_text("#pendTxt")
+        pg.wait_for_timeout(1300)
+        t2 = pg.inner_text("#pendTxt")
+        check("mgmt: the Keep these settings? banner counts down", "7c41e09ab2d35f18" in t1 and t1 != t2, f"{t1!r} / {t2!r}")
+        with pg.expect_response(lambda r: "/api/config/confirm?rev=7c41e09ab2d35f18" in r.url and r.request.method == "POST") as ri:
+            pg.click("#pendCard .btn.pri")
+        check("mgmt: Keep posts /api/config/confirm?rev=<pending rev> -> 200", ri.value.status == 200, str(ri.value.status))
+        pg.wait_for_selector("#pendCard.hide", state="attached", timeout=6000)
+        check("mgmt: the banner goes once kept", True)
+        pg.evaluate("go('system')")
+        pg.wait_for_selector("#p-system:not(.hide)")
+        pg.wait_for_function("document.querySelector('#mgmtKv').innerText.includes('ba7d4e6aec199216')", timeout=6000)
+        check("mgmt: the Management card says paired with the key id", "yes" in pg.inner_text("#mgmtKv") and pg.is_visible("#mgmtUnpairB"),
+              pg.inner_text("#mgmtKv"))
+        pg.evaluate("go('halow')")
+        pg.wait_for_selector("#p-halow:not(.hide)")
+        ph = pg.eval_on_selector('[data-pw="halow"]', "e => [e.placeholder, e.value, e.disabled]")
+        check("mgmt: the masked HaLow password says unchanged (set)", ph == ["unchanged (set)", "", False], str(ph))
+        pg.check('[data-k="halow.open"]')
+        dis = pg.eval_on_selector('[data-pw="halow"]', "e => [e.disabled, e.placeholder]")
+        check("mgmt: the open-network box disables the password", dis == [True, "open network"], str(dis))
+        with pg.expect_request(lambda r: r.url.endswith("/api/config") and r.method == "POST") as rq:
+            pg.click("#saveBar .btn.pri")
+        body = rq.value.post_data_json or {}
+        h = body.get("halow", {})
+        check("mgmt: Save posts halow.open true with an empty password", h.get("open") is True and h.get("pass") == "", str({k: h.get(k) for k in ("open", "pass")}))
+        c = pg.evaluate("fetch('/api/config').then(r => r.json())")
+        check("mgmt: the network is open afterwards (GET: open, pass_set false)", c["halow"]["open"] is True and c["halow"]["pass_set"] is False,
+              str({k: c["halow"].get(k) for k in ("open", "pass_set")}))
+        ap0 = pg.evaluate("fetch('/api/config?export=1').then(r => r.json())")["wifi"]["ap_pass"]
+        st = pg.evaluate("fetch('/api/config').then(r => r.json()).then(c => fetch('/api/config', {method: 'POST', "
+                         "headers: {'Content-Type': 'application/json', 'X-Requested-With': 'fetch'}, body: JSON.stringify(c)}).then(r => r.status))")
+        ap1 = pg.evaluate("fetch('/api/config?export=1').then(r => r.json())")["wifi"]["ap_pass"]
+        check("mgmt: posting the masked document back keeps the Wi-Fi AP password", st == 200 and ap0 and ap0 == ap1, f"{st} {bool(ap0)} {ap0 == ap1}")
+    finally:
+        srv.terminate()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--channel", default="msedge", help="installed browser to drive: msedge or chrome")
     a = ap.parse_args()
     with sync_playwright() as p:
         br = p.chromium.launch(channel=a.channel)
-        for world in (gw_world, point_world, usb_wan_world, xiao_world, bignet_world):
+        for world in (gw_world, point_world, usb_wan_world, xiao_world, bignet_world, mgmt_world):
             try:
                 world(br)
             except Exception as e:   # a timeout or a missing element fails the world, not the run

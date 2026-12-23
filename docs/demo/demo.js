@@ -370,6 +370,8 @@
           return r(json({ ok: true }));
         }
         case '/api/log/clear': st.log = []; persist(); return r(ok());
+        case '/api/mgmt/arm': return r(json({ ok: true, open: false, remaining_s: 1800, blocked: 'the demo has no management server' }));
+        case '/api/mgmt/unpair': return r(ok('unpaired'));
         case '/api/reboot':
           if (PROV) return r(err('not available before flashing', 409));
           log('web: reboot requested'); reboot('software', '', 'reboot'); return r(ok('rebooting', true));

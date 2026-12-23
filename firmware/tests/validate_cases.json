@@ -162,5 +162,15 @@
   ["display page with 17 items", {"display": {"pages": [{"items": ["wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan", "wan"]}]}}, "up to 16 items"],
   ["display title too long", {"display": {"pages": [{"title": "a very long page title", "items": ["wan"]}]}}, "up to 15 characters"],
   ["display custom pages", {"display": {"pages": [{"title": "Big", "size": 3, "labels": false, "items": ["clock", "battery"]}, {"title": "Net", "size": 2, "items": ["cpu", "rate_wan", "nodes", "traffic"]}]}}, null, {"via": "check"}],
-  ["display refresh 1 s", {"display": {"refresh_s": 1}}, "between 2 and 60"]
+  ["display refresh 1 s", {"display": {"refresh_s": 1}}, "between 2 and 60"],
+  ["HaLow open with a password (1.9)", {"halow": {"open": true, "pass": "longenough1"}}, "halow.open is true but halow.pass is set"],
+  ["Wi-Fi AP open with a password (1.9)", {"wifi": {"ap_open": true, "ap_pass": "longenough1"}}, "wifi.ap_open is true but wifi.ap_pass is set"],
+  ["HaLow password as an object without a signature (1.9)", {"halow": {"pass": {"enc": "AAAA"}}}, "halow.pass must be a string"],
+  ["admin password as a number (1.9)", {"sys": {"admin_pass": 1234}}, "sys.admin_pass must be a string"],
+  ["Wi-Fi client password as an object (1.9)", {"wifi": {"sta_pass": {"enc": "AAAA"}}}, "wifi.sta_pass must be a string"],
+  ["LoRa link key as an object (1.9)", {"lora": {"link": {"key": {"enc": "AAAA"}}}}, "lora.link.key must be a string"],
+  ["HaLow password empty keeps the saved one (1.9)", {"halow": {"pass": ""}}, null, {"via": "check"}],
+  ["Wi-Fi AP opened explicitly (1.9)", {"wifi": {"ap_open": true}}, null, {"via": "check"}],
+  ["HaLow open on every build (1.9)", {"halow": {"open": true, "pass": "x"}}, "halow.open is true but halow.pass is set", {"board": "*", "backend": "*"}],
+  ["parent pairing off (1.9)", {"sys": {"mgmt_parent_pair": false}}, null, {"via": "check", "board": "*", "backend": "*"}]
 ]
