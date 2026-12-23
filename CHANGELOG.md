@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.9.0 (unreleased)
+## v1.9.0 (2026-12-23)
 
 ### Added
 - **Signed management** ([docs/MGMT.md](docs/MGMT.md), api 1). A unit paired with the SegAP management server
