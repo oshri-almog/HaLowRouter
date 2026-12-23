@@ -3,6 +3,7 @@
 #include <lwip/tcpip.h>
 #include <lwip/priv/tcpip_priv.h>
 #include <lwip/tcp.h>
+#include <lwip/priv/tcp_priv.h>   // tcp_alloc
 #include <lwip/netif.h>
 #include <lwip/pbuf.h>
 #include <lwip/timeouts.h>
@@ -51,6 +52,7 @@ struct TConn {
 };
 static TConn s_conn[TUNNEL_MAX_ALL];
 static struct tcp_pcb *s_listen = nullptr;
+static bool s_wantListen = false;          // paired: the listener stays up without a lease
 static volatile uint16_t s_port = 0;
 static volatile uint32_t s_refused = 0, s_opened = 0;
 static volatile uint64_t s_bytesIn = 0, s_bytesOut = 0;   // opener -> destination / destination -> opener
@@ -271,9 +273,14 @@ static bool lineDone(TConn &t) {
     if (&x != &t && busy(x) && x.state != T_LINE && x.peer == t.peer) mine++;
   if (mine >= TUNNEL_MAX_CONNS) return refuseConn(t, "busy", "this lease has 4 connections open");
   if (!memguardTunnelRoom()) return refuseConn(t, "memory", "low on memory");
-  struct tcp_pcb *in = tcp_new_ip_type(IPADDR_TYPE_V4);
+  // At the lowest priority: with lwIP's pcbs all in use, tcp_new() would abort the oldest
+  // lower-priority pcb to make room, and that can be t.out itself, inside its own callback. At
+  // TCP_PRIO_MIN nothing active is taken: the allocation fails instead. The web server's
+  // connections (normal priority) still come first.
+  struct tcp_pcb *in = tcp_alloc(TCP_PRIO_MIN);
   if (!in) return refuseConn(t, "memory", "no connection free");
-  tcp_setprio(in, TCP_PRIO_MIN);   // the web server's connections come first when lwIP runs short
+  IP_SET_TYPE_VAL(in->local_ip, IPADDR_TYPE_V4);
+  IP_SET_TYPE_VAL(in->remote_ip, IPADDR_TYPE_V4);
   tcp_arg(in, &t);
   tcp_err(in, onInErr);
   ip_addr_t dst;
@@ -375,7 +382,7 @@ static void sweep(void *) {
     else if (t.state == T_CONNECTING && now - t.t0 > CONNECT_MS) refuseConn(t, "connect", "the destination did not accept within 5 s");
     any = any || busy(t);
   }
-  if (!any && s_listen) {
+  if (!any && s_listen && !s_wantListen) {
     tcp_accept(s_listen, nullptr);
     if (tcp_close(s_listen) != ERR_OK) tcp_abort(s_listen);
     s_listen = nullptr;
@@ -413,7 +420,7 @@ static bool listenT() {
 
 struct ApiCall {
   struct tcpip_api_call_data call;   // first: tcpip_api_call hands this back
-  uint8_t op;                        // 0 open, 1 close, 2 close all
+  uint8_t op;                        // 0 open, 1 close, 2 close all, 3 listen on / off (n)
   uint32_t opener;
   uint16_t ttlS;
   const uint8_t *token;
@@ -425,7 +432,14 @@ struct ApiCall {
 static err_t apiT(struct tcpip_api_call_data *d) {
   ApiCall *a = (ApiCall *)d;
   uint32_t now = sys_now();
-  if (a->op == 2) {
+  if (a->op == 3) {
+    s_wantListen = a->n;
+    a->result = !a->n || listenT() ? TO_OK : TO_LISTEN;
+    a->port = s_port;
+    if (a->n) return ERR_OK;
+    // off: every lease and connection now; the listener closes at the next sweep
+  }
+  if (a->op == 2 || a->op == 3) {
     a->n = 0;
     for (Lease &l : s_lease) {
       if (live(l, now)) a->n++;
@@ -443,8 +457,9 @@ static err_t apiT(struct tcpip_api_call_data *d) {
     killPeer(a->opener);
     return ERR_OK;
   }
-  // open: the opener's own lease is replaced (its connections closed), else a free or expired slot
-  if (L >= 0) killPeer(a->opener);
+  // open: the opener's own lease is replaced (its connections closed, also those of a lease that
+  // ran out), else a free or expired slot
+  killPeer(a->opener);
   for (int i = 0; L < 0 && i < TUNNEL_MAX_LEASES; i++)
     if (!live(s_lease[i], now)) L = i;
   if (L < 0) { a->result = TO_BUSY; return ERR_OK; }
@@ -518,6 +533,16 @@ int tunnelCloseAll() {
   tcpip_api_call(apiT, &a.call);
   if (a.n) logf("mgmt: %d tunnel lease%s closed", a.n, a.n == 1 ? "" : "s");
   return a.n;
+}
+
+void tunnelListen(bool on) {
+  ApiCall a = {};
+  a.op = 3;
+  a.n = on;
+  tcpip_api_call(apiT, &a.call);
+  if (on && a.result == TO_OK) logf("mgmt: tunnel listener on port %u", (unsigned)a.port);
+  else if (on) logf("mgmt: no port free for the tunnel listener in %u-%u", (unsigned)PORT_FIRST, (unsigned)PORT_LAST);
+  else if (a.n) logf("mgmt: %d tunnel lease%s closed", a.n, a.n == 1 ? "" : "s");
 }
 
 void tunnelLoop() {

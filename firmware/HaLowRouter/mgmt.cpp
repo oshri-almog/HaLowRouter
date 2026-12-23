@@ -450,6 +450,7 @@ bool mgmtPair(const String &serverPubHex, String &json, String &err) {
     keySet(key);
     for (Nonce &n : s_nonce) n.used = false;   // nonces issued before belong to the old pairing
     if (rekey) tunnelCloseAll();               // and so do the tunnel leases
+    tunnelListen(true);
     logf("mgmt: %s, key id %s", rekey ? "re-keyed" : "paired", s_kid);
     char b[256];
     snprintf(b, sizeof(b), "{\"ok\":true,\"pub\":\"%s\",\"kid\":\"%s\",\"fm\":\"%s\",\"proof\":\"%s\"}", upub, s_kid, s_fm, proof);
@@ -462,7 +463,7 @@ bool mgmtPair(const String &serverPubHex, String &json, String &err) {
 bool mgmtUnpair() {
   bool was = s_paired;
   keySet(nullptr);
-  tunnelCloseAll();
+  tunnelListen(false);
   bool ok = mstoreErase(MS_KEY);
   for (Nonce &n : s_nonce) n.used = false;
   if (was) logf("mgmt: unpaired, key erased");

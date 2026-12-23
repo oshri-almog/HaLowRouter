@@ -1,6 +1,6 @@
 #include "halow_if.h"
 #include <WiFi.h>
-#include <WebServer.h>
+#include <HlrWebServer.h>   // the core's WebServer with a safe form parser (libraries/HLR_WebServer)
 #include <esp_ota_ops.h>
 #include <ping/ping_sock.h>
 #include <freertos/semphr.h>
@@ -24,9 +24,19 @@
 #include "mgmt.h"
 #include "cfgsafe.h"
 #include "tunnel.h"
+#include "loopwd.h"
 #include "mbedtls/sha256.h"
 
 static WebServer server(80);
+
+// A query argument by index (at the start of an upload's file part args() holds the query alone,
+// while arg(name) would also find a form field sent before the file part)
+static bool queryArg(const char *name, String &v) {
+  for (int i = 0; i < server.args(); i++)
+    if (server.argName(i) == name) { v = server.arg(i); return true; }
+  v = "";
+  return false;
+}
 static uint32_t s_rebootAt = 0;
 static uint8_t s_rebootCause;   // RestartCause handed to netRestart
 static uint32_t s_flashModeAt = 0;   // reboot with USB networking paused (after the reply)
@@ -285,7 +295,8 @@ static bool signedVerdict(bool upload, SigFail &f) {
     for (int j = 0; j < i && !bad; j++)
       if (keys[j] == keys[i]) bad = "a duplicate argument";
   }
-  String sha = server.arg("sha256"), size = server.arg("size");
+  String sha, size;
+  if (upload) { queryArg("sha256", sha); queryArg("size", size); }
   if (!bad && upload && (!isLowerHex64(sha) || !size.length() || size.length() > 10 || size[0] < '1' || size[0] > '9' ||
                          strspn(size.c_str(), "0123456789") != size.length()))
     bad = "a signed upload needs size (bytes) and sha256 (64 lower-case hex digits)";
@@ -744,7 +755,6 @@ static void otaFail(const String &msg) {
   otaReset();
 }
 
-static bool otaBoardOk(int found, const ImgTag &t, const uint8_t *hdr);
 static bool otaWriteFlash(const uint8_t *data, size_t len);
 
 // A signed upload (docs/MGMT.md §12): POST /api/ota?size=&sha256=[&confirm_s=], the image as the file
@@ -753,6 +763,7 @@ static bool otaWriteFlash(const uint8_t *data, size_t len);
 // `sha256`; answered, signed, at the end of the request.
 static struct {
   bool on;          // this request is a signed upload (its file part started)
+  bool ended;       // its file part ended: another file part in the same request is ignored
   bool admitted;    // its signature checked out: every answer is signed
   SigFail fail;     // refused before that: answered with sendMgmtFail
   int code;         // admitted, then refused or failed: this status and body (0: not yet)
@@ -797,7 +808,7 @@ static void otaSignedDone() {
 // The file part of a signed upload starts: its checks, in the order of a signed request (MGMT.md §3)
 static void otaSignedStart(HTTPUpload &up) {
   s_su.on = true;
-  s_su.admitted = s_su.hashing = false;
+  s_su.admitted = s_su.hashing = s_su.ended = false;
   s_su.code = 0;
   s_su.body = "";
   if (!signedVerdict(true, s_su.fail)) {
@@ -819,33 +830,38 @@ static void otaSignedStart(HTTPUpload &up) {
     return;
   }
   s_otaConfirmS = 0;
-  String err;
-  long cs = 0;
-  if (server.hasArg("confirm_s") && !argInt("confirm_s", CFGSAFE_CONFIRM_MIN_S, CFGSAFE_CONFIRM_MAX_S, cs, err)) {
-    suRefuse(400, "{\"ok\":false,\"error\":\"" + jsonEsc(err) + "\"}");
-    return;
+  String cs, v;   // the signed query only (queryArg), never a form field
+  if (queryArg("confirm_s", cs)) {
+    char *end = nullptr;
+    long n = strtol(cs.c_str(), &end, 10);
+    if (!cs.length() || *end || n < CFGSAFE_CONFIRM_MIN_S || n > CFGSAFE_CONFIRM_MAX_S) {
+      suRefuse(400, "{\"ok\":false,\"error\":\"confirm_s must be a whole number between " + String(CFGSAFE_CONFIRM_MIN_S) + " and " +
+                        String(CFGSAFE_CONFIRM_MAX_S) + "\"}");
+      return;
+    }
+    s_otaConfirmS = (uint16_t)n;
   }
-  s_otaConfirmS = (uint16_t)cs;
   s_otaPart = esp_ota_get_next_update_partition(nullptr);
-  s_su.size = (size_t)strtoul(server.arg("size").c_str(), nullptr, 10);
+  queryArg("size", v);
+  s_su.size = (size_t)strtoul(v.c_str(), nullptr, 10);
   if (!s_otaPart) { suRefuse(500, "{\"ok\":false,\"error\":\"no OTA partition\"}"); return; }
   if (s_su.size > s_otaPart->size) { suRefuse(400, "{\"ok\":false,\"error\":\"image larger than the OTA partition\"}"); return; }
-  strncpy(s_su.sha, server.arg("sha256").c_str(), sizeof(s_su.sha) - 1);
+  queryArg("sha256", v);
+  strncpy(s_su.sha, v.c_str(), sizeof(s_su.sha) - 1);
   s_su.sha[64] = 0;
   mbedtls_sha256_init(&s_su.h);
   mbedtls_sha256_starts(&s_su.h, 0);
   s_su.hashing = true;
   server.client().setTimeout(30000);   // as a LAN upload: 30 s gaps (relays, radio links)
   s_otaCap = s_su.size;
+  // into PSRAM only: flash is not touched before the length and hash are known (no streaming
+  // fallback as for a LAN upload, which would overwrite the previous image first)
   s_otaBuf = psramFound() ? (uint8_t *)ps_malloc(s_otaCap) : nullptr;
-  if (s_otaBuf) {
-    logf("ota: signed upload from %s: receiving %u bytes into PSRAM", IPAddress(peerIp()).toString().c_str(), (unsigned)s_su.size);
-  } else {
-    logf("ota: signed upload from %s: receiving %u bytes, streaming to %s", IPAddress(peerIp()).toString().c_str(),
-         (unsigned)s_su.size, s_otaPart->label);
-    esp_err_t e = esp_ota_begin(s_otaPart, s_su.size, &s_ota);
-    if (e != ESP_OK) { s_ota = 0; suRefuse(500, String("{\"ok\":false,\"error\":\"update failed: begin: ") + esp_err_to_name(e) + "\"}"); return; }
+  if (!s_otaBuf) {
+    suRefuse(503, "{\"ok\":false,\"error\":\"no room to receive the image (PSRAM)\"}");
+    return;
   }
+  logf("ota: signed upload from %s: receiving %u bytes into PSRAM", IPAddress(peerIp()).toString().c_str(), (unsigned)s_su.size);
   s_otaAuthorized = true;
 }
 
@@ -853,14 +869,7 @@ static void otaSignedStart(HTTPUpload &up) {
 static void otaSignedWrite(HTTPUpload &up) {
   if (s_su.hashing) mbedtls_sha256_update(&s_su.h, up.buf, up.currentSize);
   size_t room = s_otaLen < s_su.size ? s_su.size - s_otaLen : 0, n = up.currentSize < room ? up.currentSize : room;
-  if (n && s_otaBuf) {
-    memcpy(s_otaBuf + s_otaLen, up.buf, n);
-  } else if (n && s_ota) {
-    for (size_t i = 0; i < n && s_otaLen + i < sizeof(s_otaHdr); i++) s_otaHdr[s_otaLen + i] = up.buf[i];
-    s_otaTag.feed(up.buf, n);
-    esp_err_t e = esp_ota_write(s_ota, up.buf, n);
-    if (e != ESP_OK) { s_otaErr = String("write: ") + esp_err_to_name(e); suRefuse(500, "{\"ok\":false,\"error\":\"update failed: " + s_otaErr + "\"}"); return; }
-  }
+  if (n && s_otaBuf) memcpy(s_otaBuf + s_otaLen, up.buf, n);
   s_otaLen += up.currentSize;
 }
 
@@ -868,6 +877,7 @@ static void otaSignedWrite(HTTPUpload &up) {
 static void otaSignedEnd() {
   uint8_t d[32];
   char got[65];
+  s_su.ended = true;
   mbedtls_sha256_finish(&s_su.h, d);
   suEnd();
   static const char *const H = "0123456789abcdef";
@@ -879,24 +889,12 @@ static void otaSignedEnd() {
     suRefuse(400, "{\"ok\":false,\"error\":\"image hash mismatch\"}");
     return;
   }
-  if (s_otaBuf) {
-    if (s_otaLen && s_otaBuf[0] != 0xE9) { otaFail("not an ESP32 firmware image (bad magic byte)"); return; }
-    logf("ota: %u bytes received, hash checked, writing flash", (unsigned)s_otaLen);
-    bool ok = otaWriteFlash(s_otaBuf, s_otaLen);
-    free(s_otaBuf);
-    s_otaBuf = nullptr;
-    (void)ok;
-  } else if (s_ota) {
-    ImgTag tag;
-    if (!otaBoardOk(s_otaTag.result(tag), tag, s_otaLen >= 4 ? s_otaHdr : nullptr)) return;
-    esp_err_t e = esp_ota_end(s_ota);
-    s_ota = 0;
-    if (e != ESP_OK) { otaFail(String("image check: ") + esp_err_to_name(e)); return; }
-    e = esp_ota_set_boot_partition(s_otaPart);
-    if (e != ESP_OK) { otaFail(String("set boot partition: ") + esp_err_to_name(e)); return; }
-    logf("ota: %u bytes written to %s", (unsigned)s_otaLen, s_otaPart->label);
-    s_otaDone = true;
-  }
+  if (!s_otaBuf) return;
+  if (s_otaLen && s_otaBuf[0] != 0xE9) { otaFail("not an ESP32 firmware image (bad magic byte)"); return; }
+  logf("ota: %u bytes received, hash checked, writing flash", (unsigned)s_otaLen);
+  otaWriteFlash(s_otaBuf, s_otaLen);   // board tag, the image check, then the boot partition
+  free(s_otaBuf);
+  s_otaBuf = nullptr;
 }
 
 static void handleOtaDone() {
@@ -972,6 +970,9 @@ bool otaFlashImage(const uint8_t *data, size_t len, String &err) {
 
 static void handleOtaUpload() {
   HTTPUpload &up = server.upload();
+  loopWdFeed();   // a multi-MB upload keeps the loop in this request for minutes
+  // one file part per signed upload: another one is skipped (an abort still counts: see below)
+  if (s_su.on && up.status != UPLOAD_FILE_ABORTED && (up.status == UPLOAD_FILE_START || s_su.ended)) return;
   if (up.status == UPLOAD_FILE_START) {
     s_otaFailed = false;
     s_otaDone = false;
@@ -1073,6 +1074,7 @@ static void handleOtaUpload() {
 }
 
 void webBegin() {
+  hlrWebServerProgress = loopWdFeed;   // a request body that keeps arriving is progress (libraries/HLR_WebServer)
   const char *hdrs[] = {"X-Requested-With", "X-HLR-Auth", "Content-Type"};
   server.collectHeaders(hdrs, 3);
 

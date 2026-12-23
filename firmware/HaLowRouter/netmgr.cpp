@@ -28,6 +28,7 @@
 
 #include "netmgr.h"
 #include "mgmt.h"
+#include "loopwd.h"
 #include "cfgsafe.h"
 #include "logbuf.h"
 #include "portfwd.h"
@@ -1280,9 +1281,12 @@ RTC_NOINIT_ATTR static uint32_t s_rstMagic;
 RTC_NOINIT_ATTR static uint32_t s_rstCause;
 RTC_NOINIT_ATTR static uint32_t s_rstUptime;
 static const char *const kRestartCause[RST_COUNT] = {"", "halow_wd", "wan_wd", "config", "reboot", "factory", "ota", "dfu",
-                                                          "mesh_repeer", "halow_down", "config_revert", "fw_rollback"};
+                                                          "mesh_repeer", "halow_down", "config_revert", "fw_rollback",
+                                                          "loop_stuck"};
+RTC_NOINIT_ATTR static uint32_t s_rstWhere;   // loop_stuck: the loop module (loopwd.h)
 static uint8_t s_lastRstCause = RST_NONE;   // the record this boot started from (RST_NONE = none)
 static uint32_t s_lastRstUptime = 0;
+static uint8_t s_lastRstWhere = 0;
 
 // Valid only right after our own restart: RTC RAM is random after power-on, and a
 // record left by a restart that never happened (a panic during the delay) is stale.
@@ -1290,6 +1294,7 @@ static void restartRecordTake() {
   if (esp_reset_reason() == ESP_RST_SW && s_rstMagic == RST_MAGIC && s_rstCause > RST_NONE && s_rstCause < RST_COUNT) {
     s_lastRstCause = (uint8_t)s_rstCause;
     s_lastRstUptime = s_rstUptime;
+    s_lastRstWhere = s_rstCause == RST_LOOP_STUCK && s_rstWhere < LP_COUNT ? (uint8_t)s_rstWhere : 0;
   }
   s_rstMagic = 0;
 }
@@ -1300,6 +1305,12 @@ void netRestartRecord(uint8_t cause) {
   s_rstMagic = RST_MAGIC;
   s_rstCause = cause;
   s_rstUptime = millis() / 1000;
+  s_rstWhere = 0;
+}
+
+void netRestartRecordWhere(uint8_t cause, uint8_t where) {
+  netRestartRecord(cause);
+  s_rstWhere = where;
 }
 
 uint8_t netLastRestartCause() { return s_lastRstCause; }
@@ -2281,6 +2292,7 @@ void *netStatusTree() {
     cJSON_AddStringToObject(lr, "cause", s_lastRstCause ? kRestartCause[s_lastRstCause] : resetReasonStr());
     if (s_lastRstCause) cJSON_AddNumberToObject(lr, "uptime_s", s_lastRstUptime);
     else cJSON_AddNullToObject(lr, "uptime_s");
+    if (s_lastRstWhere) cJSON_AddStringToObject(lr, "where", loopWdPhaseName(s_lastRstWhere));   // loop_stuck (1.10)
   }
   if (configWarning.length()) cJSON_AddStringToObject(sys, "config_warning", configWarning.c_str());
   {

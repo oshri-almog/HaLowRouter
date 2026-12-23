@@ -10,7 +10,9 @@
 // answers `HLRT1 OK\r\n` and splices both ways (tcprelay.h: tcp_recved backpressure, 30 s idle
 // timeout), or `HLRT1 ERR <code> <text>\r\n` and closes. Destinations: port 80 of a unit in the
 // clients tree (clientsUnitAddrs) or of the HaLow uplink's gateway. At most 4 connections per lease
-// and 8 in all. The listener exists only while a lease or a connection does.
+// and 8 in all. The listener stays up while the unit is paired (so a connection with a stale lease,
+// also after a restart, is answered `ERR token` rather than refused), and otherwise only while a lease
+// or a connection exists.
 //
 // The lease table, the listener and the connections live in the lwIP tcpip thread; the loop task
 // reaches them through tcpip_api_call (tunnelOpen / tunnelClose) and reads plain counters.
@@ -30,8 +32,11 @@ enum TunnelOpenResult : uint8_t { TO_OK, TO_MEMORY, TO_BUSY, TO_LISTEN };
 TunnelOpenResult tunnelOpen(uint32_t opener, uint16_t ttlS, uint8_t token[16], uint16_t &port);
 // Loop task. The opener's lease and its connections; false when it had no lease.
 bool tunnelClose(uint32_t opener);
-// Loop task. Every lease and connection (the local admin, factory reset); the number of leases.
+// Loop task. Every lease and connection (the local admin, a re-key); the number of leases.
 int tunnelCloseAll();
+// Loop task, also setup() after portFwdBegin() (the port forwards take their ports first): the
+// listener kept up (paired) or not (unpaired: every lease and connection ends too)
+void tunnelListen(bool on);
 // Loop task: keeps the allowed destinations fresh while a lease exists.
 void tunnelLoop();
 // sys.mgmt.tunnel = {leases, conns, refused, bytes_in, bytes_out, opened, port, list:[{from, expires_s,
