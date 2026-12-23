@@ -79,14 +79,12 @@ static void sendErr(const String &msg, int code = 400) {
   sendJson("{\"ok\":false,\"error\":\"" + jsonEsc(msg) + "\"}", code);
 }
 
-// A refused signed request (docs/MGMT.md §3): not signed (it was not validly signed); every 401
-// carries a fresh nonce
+// A refused signed request (docs/MGMT.md §3): the 400 canonical refusals and every 401. Not signed
+// (it was not validly signed); every one carries a fresh nonce
 static void sendMgmtFail(int status, MgmtVerdict v, const String &msg) {
-  if (status == 401) {
-    char next[25];
-    mgmtIssueNonce(next, peerIp());
-    server.sendHeader("X-HLR-Next", next);
-  }
+  char next[25];
+  mgmtIssueNonce(next, peerIp());
+  server.sendHeader("X-HLR-Next", next);
   server.sendHeader("Cache-Control", "no-store");
   server.send(status, "application/json",
               "{\"ok\":false,\"error\":\"" + jsonEsc(msg) + "\",\"code\":\"" + mgmtVerdictCode(v) + "\"}");
@@ -574,9 +572,15 @@ static void handleMgmtInfo() {
 
 // Pairing and unpairing admit, besides a signed request: a local (LAN / USB-host) Basic caller, and
 // for pairing a Basic caller on the uplink side while the parent-pairing window is open
+// The parent-pairing window is for the HaLow uplink side only: the request must reach the unit at its
+// HaLow uplink address (a station's or mesh point's), not over another uplink.
 static bool checkMgmtBasic(bool pairing) {
   if (!hostAllowed()) { server.send(403, "text/plain", "Unknown Host header (open the router by its IP address or hostname)"); return false; }
   if (!localCaller() && !pairing) { sendErr("needs a LAN connection or a signed request", 403); return false; }
+  if (!localCaller() && !netIsHalowUplinkAddress(server.client().localIP())) {
+    sendErr("pairing from the uplink side works only over the HaLow uplink (or from a LAN, or signed)", 403);
+    return false;
+  }
   if (!basicAuth()) return false;
   if (!localCaller()) {
     const char *why;

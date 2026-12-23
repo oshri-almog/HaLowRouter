@@ -372,6 +372,11 @@ bool netIsWanAddress(IPAddress addr) {
   return false;
 }
 
+bool netIsHalowUplinkAddress(IPAddress addr) {
+  uint32_t a = (uint32_t)addr;
+  return a && configIsUplink(cfg, WAN_HALOW) && netifIp(netUplinkNetif(WAN_HALOW)) == a;
+}
+
 // "wan" mode with usb.wan_admin: a connection from the USB host itself to our USB uplink address.
 // Both are checked: lwIP accepts packets for any of our addresses on any interface, so the
 // local address alone would let any host that can route to it in, and the peer alone could be

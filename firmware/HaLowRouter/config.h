@@ -261,13 +261,13 @@ bool configSave();                       // write the running cfg to NVS
 void configErase();                      // factory reset
 // includeSecrets false (GET /api/config, the console's `config`): every secret is "" and
 // halow.pass_set, wifi.ap_pass_set, wifi.sta_pass_set and lora.link.key_set say whether one is set;
-// halow.open and wifi.ap_open are in both forms. true: the stored form (NVS, exports).
+// halow.open, wifi.ap_open and wifi.sta_open are in both forms. true: the stored form (NVS, exports).
 String configToJson(bool includeSecrets);
 String configToJson(const RouterConfig &c, bool includeSecrets);
 // Parse JSON on top of `base`, validate, and on success store it in `out`. posted: a user's
 // change on top of the running config (web POST, serial `config set`), not a stored config. In a
-// posted document a secret given as "" is unchanged; open networks are halow.open / wifi.ap_open,
-// and wifi.sta_pass_set / lora.link.key_set false clear those two.
+// posted document a secret given as "" is unchanged; open networks are halow.open / wifi.ap_open /
+// wifi.sta_open true, and lora.link.key_clear true clears the LoRa link key.
 bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, String &err, bool posted = false);
 // Parse + validate on top of the saved config (the running one unless a restart is pending) and
 // save to flash WITHOUT touching the running cfg (applied at the next boot). Exception: when the

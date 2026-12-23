@@ -693,6 +693,7 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   cJSON_AddStringToObject(wifi, "sta_ssid", c.wifi.staSsid);
   cJSON_AddStringToObject(wifi, "sta_pass", includeSecrets ? c.wifi.staPass : "");
   if (!includeSecrets) cJSON_AddBoolToObject(wifi, "sta_pass_set", c.wifi.staPass[0] != 0);
+  cJSON_AddBoolToObject(wifi, "sta_open", !c.wifi.staPass[0]);
   cJSON_AddNumberToObject(wifi, "tx_power_qdbm", c.wifi.txPowerQdBm);
 
   cJSON *hl = cJSON_AddObjectToObject(root, "halow");
@@ -1351,7 +1352,7 @@ static int triBool(cJSON *o, const char *k) {   // -1 absent / not a bool, 0 fal
   return cJSON_IsBool(v) ? (cJSON_IsTrue(v) ? 1 : 0) : -1;
 }
 // A network password with an explicit open flag (halow.pass + halow.open, wifi.ap_pass +
-// wifi.ap_open). Posted: a non-empty password sets it, "" keeps it, the flag true opens the network
+// wifi.ap_open, wifi.sta_pass + wifi.sta_open: the uplink network). Posted: a non-empty password sets it, "" keeps it, the flag true opens the network
 // (and may not come with a password), false needs a password. Stored: "" is an open network, as
 // in every earlier version (the flag only confirms it).
 static bool netPassIn(cJSON *o, const char *k, const char *openKey, const char *path, const char *openPath, char *dst,
@@ -1375,17 +1376,21 @@ static bool netPassIn(cJSON *o, const char *k, const char *openKey, const char *
   }
   return true;
 }
-// A secret without an open flag (wifi.sta_pass, lora.link.key): posted, "" keeps it and
-// <key>_set false clears it; stored, the value as it is.
-static bool plainSecretIn(cJSON *o, const char *k, const char *setKey, const char *path, char *dst, size_t n, bool posted,
-                          String &err) {
+// lora.link.key: posted, "" keeps it and lora.link.key_clear true clears it (back to "derived from
+// the HaLow network"; a key beside it is refused); stored, the value as it is.
+static bool clearSecretIn(cJSON *o, const char *k, const char *clearKey, const char *path, const char *clearPath, char *dst,
+                          size_t n, bool posted, String &err) {
   const char *v;
   if (!secretIn(o, k, path, v, err)) return false;
   if (!posted) {
     if (v) scpy(dst, n, v);
-  } else if (v && *v) {
+    return true;
+  }
+  bool clear = triBool(o, clearKey) == 1;
+  if (v && *v) {
+    if (clear) { err = String(clearPath) + " is true but " + path + " is set: send one of them"; return false; }
     scpy(dst, n, v);
-  } else if (triBool(o, setKey) == 0) {
+  } else if (clear) {
     dst[0] = 0;
   }
   return true;
@@ -1452,7 +1457,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     ok = ok && netPassIn(o, "ap_pass", "ap_open", "wifi.ap_pass", "wifi.ap_open", c->wifi.apPass, sizeof(c->wifi.apPass), posted, err);
     getBool(o, "ap_hidden", c->wifi.apHidden);
     getStr(o, "sta_ssid", c->wifi.staSsid, sizeof(c->wifi.staSsid));
-    ok = ok && plainSecretIn(o, "sta_pass", "sta_pass_set", "wifi.sta_pass", c->wifi.staPass, sizeof(c->wifi.staPass), posted, err);
+    ok = ok && netPassIn(o, "sta_pass", "sta_open", "wifi.sta_pass", "wifi.sta_open", c->wifi.staPass, sizeof(c->wifi.staPass), posted, err);
     ok = ok && getNum(o, "ap_channel", c->wifi.apChannel, 1, WIFI_MAX_CHANNEL, err) &&
          getNum(o, "ap_max_clients", c->wifi.apMaxClients, 1, 10, err) &&
          getNum(o, "tx_power_qdbm", c->wifi.txPowerQdBm, 0, 84, err) &&
@@ -1540,7 +1545,8 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     if (ok && l && !cJSON_IsObject(l)) { err = "lora.link must be an object"; ok = false; }
     if (ok && l) {
       ok = getNum(l, "flrc_kbps", c->lora.flrcKbps, 260, 2600, err) && getNum(l, "beacon_s", c->lora.beaconS, 5, 600, err);
-      ok = ok && plainSecretIn(l, "key", "key_set", "lora.link.key", c->lora.linkKey, sizeof(c->lora.linkKey), posted, err);
+      ok = ok && clearSecretIn(l, "key", "key_clear", "lora.link.key", "lora.link.key_clear", c->lora.linkKey, sizeof(c->lora.linkKey),
+                               posted, err);
       if (ok && cJSON_GetObjectItem(l, "modem")) {
         const char *mv = jstr(l, "modem");
         if (mv && !strcmp(mv, "auto")) c->lora.linkModem = LINK_MODEM_AUTO;

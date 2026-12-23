@@ -23,6 +23,7 @@ IPAddress netUpstreamDnsT(uint8_t idx);  // tcpip: of g_ulActive, the active upl
 // Address classification (used by the DNS proxy and the admin access check)
 bool netIsLanAddress(IPAddress addr);
 bool netIsWanAddress(IPAddress addr);
+bool netIsHalowUplinkAddress(IPAddress addr);   // the HaLow uplink's own address (station / mesh point)
 bool netIsLanClient(IPAddress peer);   // peer is a host in one of our LAN subnets
 // usb.mode "wan" with usb.wan_admin: local is our USB uplink address and peer its gateway (the
 // USB host itself), so admin is allowed without sys.remote_admin (webui.cpp)
