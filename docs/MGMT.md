@@ -222,3 +222,57 @@ sorted byte-wise with `%20` for spaces, a bodyless POST as `Content-Type: applic
 `Content-Length: 0`, and `Accept-Encoding: identity`. They advertise the
 capability `node.sign`. They never add Basic auth to a request that carries `X-HLR-Auth`, and they refuse
 `/api/factory`, `/api/usb/flashmode` and `/api/mgmt/unpair` unless the server marks the call `dangerous`.
+
+## 12. Phase 2 (firmware 1.10): tunnels, signed uploads (`caps.mgmt.tunnel`, `caps.mgmt.ota`)
+
+The routed path of §1-§11 doesn't reach every unit: "RC32 is the router" mode (NAT on its HaLow LAN), an RC32 with
+uplinks besides USB, a USB RC32 that is a mesh gateway, a USB RC32 that is itself a station managing the unit above
+it (the car), units behind a station's NAT. There the **via unit**, the board on an agent's USB, opens the TCP
+connection to the **destination** from its own stack and splices the bytes. The request inside is the destination's
+own signed request, end to end: the agent and the via unit only carry it. The relays' side is in the SegAP repository's
+`server/PROTOCOL.md`, "Tunnels".
+
+**Lease.** Signed `POST /api/mgmt/tunnel` on the via unit (only a signed caller opens one) with `{"ttl_s":60..600}`
+(default 300) answers `{"ok":true,"port":8080,"token":"<32 hex>","ttl_s":300,"max_conns":4,"expires_s":300}`.
+- One lease per opener address (the request's source address as the unit sees it); a new one replaces the old one and
+  closes its connections. At most 2 leases at once.
+- The token is 16 random bytes, compared in constant time, never logged.
+- `POST /api/mgmt/tunnel/close` (signed) ends the caller's lease and its connections.
+- Refused with 503 `{"ok":false,"error":"…","code":"memory"}` below the memory guard's thresholds.
+
+**Connection.** The opener connects to `<via unit>:<port>` from the lease's address and sends one line (at most 128
+bytes, within 5 s):
+
+```
+HLRT1 <token> <dest-ip> <dest-port>\r\n
+```
+
+The via unit answers one line, then splices raw bytes both ways until either side closes:
+
+```
+HLRT1 OK\r\n
+HLRT1 ERR <code> <text>\r\n          (then closes)
+```
+
+Codes: `token` (no lease for this opener, expired, wrong token), `dest` (not allowed), `busy` (`max_conns` reached, or
+8 tunnelled connections in all), `memory`, `connect` (the destination didn't accept within 5 s).
+
+**Allowed destinations:** port 80 only, and an address that is a unit in the via unit's clients tree (`/api/clients`
+units) or its own uplink gateway (to manage the unit above it). Not the internet, not other hosts.
+
+**Resources:** the port-forward relay's raw lwIP splice with `tcp_recved` backpressure; 30 s idle timeout. Counters in
+`/api/status` `sys.mgmt.tunnel` = `{leases, conns, refused, bytes_in, bytes_out}`.
+
+**`sys.boot`** in `/api/status` (all units, 1.10): the boot id of `GET /api/mgmt`, so a signed status read tells a
+restart where the open `GET /api/mgmt` doesn't go (through a tunnel, agents send only signed requests).
+
+**Signed upload** (`caps.mgmt.ota`): `POST /api/ota?size=<bytes>&sha256=<64 hex>[&confirm_s=<60..900>]` with the image
+as the file part of `multipart/form-data`. The canonical request (§3) covers the method, the path and the arguments
+(`confirm_s`, `sha256`, `size`, sorted as sent) as usual, but fields 5-7 are fixed: content type `multipart/form-data`
+(the header's value before any `;`, so the boundary isn't signed), length `0`, body hash = the `sha256` argument. The
+unit hashes the image as it arrives and switches the boot partition only if the length is `size` and the SHA-256 is
+`sha256` (else 400 `{"ok":false,"error":"image hash mismatch"}`, nothing switched). The image then boots on trial as in
+§9 (with `confirm_s`: kept only after `POST /api/fwup/confirm`). The reply to a signed upload is signed (§5).
+
+**`sys.remote_admin_from`** (optional): a list of CIDRs (at most 8) that remote admin is limited to; empty = everywhere
+(the 1.8 behaviour when `remote_admin` is on).
