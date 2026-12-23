@@ -707,5 +707,8 @@ toward their LAN host. `sys.mgmt.tunnel.refused_by` counts refusals per code.
   driver buffers and is cut by the idle timeout after 31.5 s, as on the bench. Parser tests: 11 of 11, as for 1.10.0.
 - **hil.py** tier `tunnel` now also sends a 2 MB body through the tunnel to the destination's `/api/ota` (signed with
   the via unit's key, so answered 401 only after the whole body) and checks `refused_by`.
+- **Builds** (45a8966): every variant passed its post-link checks; each image carries `HaLowRouter/1.10.1` and its one
+  board tag. App images (SHA-256): RC32 `6a283dc3…9a86` (2844976 B), XIAO `40cad4ca…55d0d1` (2716848 B), XIAO Elecrow
+  `1a4df41b…d61711` (2716912 B), RC32-Morse `99f9d6a4…360ce8` (2782032 B).
 - **Not tested on hardware** yet: the rerun of the tunnel upload on the bench.
 
