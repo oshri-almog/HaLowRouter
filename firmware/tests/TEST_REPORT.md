@@ -662,6 +662,13 @@ admin password; images are kept unflashed until the coordinator clears it.
   arguments (pre-existing, in the core's WebServer); signed-upload arguments read by name, so a form field could stand
   in for the signed `confirm_s` (now from the query only); a signed upload without a PSRAM buffer streamed to flash
   before its hash was known (now refused 503); a new lease after an expired one kept the old connections.
+- **Web server parser, host test** (`tests/host/run_host_tests.py --original`, the parser built on the PC with a
+  scripted client and a fake clock): the vendored parser passes 11 of 11 (a complete form; first boundary then closed:
+  gives up in 10 ms; then silent: 400 after the 20 s stall limit; silence in a part header; a close in a text field;
+  lines that never start a part; a trickle ended by the 15-minute deadline; a file part that stops, and the next
+  request reads its own body; a 300 KB JSON body refused before it is read; one cut short). The core's original
+  `Parsing.cpp` fails 9 of the same 11: six requests are still in the parser after an hour of fake time, and the
+  aborted form's `plain` field (`{"stale":1}`) is what the next request reads as its body.
 - **hil.py** has three new `mgmt` tiers for the bench: `tunnel`, `sota` (signed uploads) and `parser` (a multipart
   body that stops after its first boundary, closed or silent; stalls in a part header and in a field; an aborted form's
   `plain` field; a 300 KB JSON body; the console and HTTP answering throughout, no restart).

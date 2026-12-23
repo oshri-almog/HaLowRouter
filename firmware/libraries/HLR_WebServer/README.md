@@ -30,3 +30,14 @@ arguments.
 
 Removed: the examples, `keywords.txt`. Nothing else differs from the core's copy (`diff -r --strip-trailing-cr` against
 it shows only the `HLR` changes and the header name).
+
+## Test
+
+`python firmware/tests/host/run_host_tests.py --original` builds the parser on the PC with a scripted client and a fake
+clock (`firmware/tests/host/`) and runs 11 cases: a complete form; the first boundary then closed, then silent; silence
+in a part header; a close in a text field; lines that never start a part; a trickle that only the 15-minute deadline
+ends; a file part that stops (and the next request's own body); a JSON body over 256 KB and one cut short. With
+`--original` it also runs them against the core's own `Parsing.cpp`: 9 of them fail there (6 are still in the parser
+after an hour of fake time, and the aborted form's field reaches the next request). On a unit: `hil.py mgmt` tier
+`parser`.
+

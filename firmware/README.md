@@ -530,6 +530,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `tools/build_demo.py` | builds the GitHub Pages UI demo (`docs/demo/index.html`) from `web/index.html`; the simulated router is in `docs/demo/*.js`. Run it after every UI change |
 | `tools/screenshots.py` | regenerates `docs/screenshots/` from the mock server (needs `pip install playwright` and Edge or Chrome) |
 | `tools/ui_smoke.py` | Playwright smoke test of the mesh gateway UI against the mock server's `--mesh` worlds (same requirements as screenshots.py) |
+| `tests/host/` | host tests (no board): the web server's request parser with a scripted client (`python tests/host/run_host_tests.py`) |
 | `tools/console.py` | sends one serial-console command and prints the reply |
 
 ## Online firmware update
