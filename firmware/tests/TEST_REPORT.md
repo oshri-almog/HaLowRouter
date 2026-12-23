@@ -754,8 +754,8 @@ through the router's agent (segapd 0.7.0-1).
 - **1.10.1 on all four** from the server's images: ddc4 over USB, the AP through the tunnel, 44f8 and dd60 over two
   HaLow hops (43.6 s and 78 s). dd60 needed a restart first: on 1.10.0, after an hour up, its `int_min` was 4-10 KB and
   three uploads timed out.
-- **Not run on hardware:** `sys.remote_admin_from` on a unit (the change sent to dd60 went unconfirmed while its link
-  was failing), the loop watchdog (never triggered), the Elecrow and RC32-Morse images.
+- **Not run on hardware:** the loop watchdog (never triggered), the Elecrow and RC32-Morse images
+  (`sys.remote_admin_from`: see below).
 
 **Third bench report: a restart nobody recorded.** rc32-ddc4 (1.10.1 of 3476a5a, the station on the router's USB that
 forwards all the router's traffic into HaLow) restarted by itself at 19:25:33, about 90 s after a routed 2.8 MB upload
@@ -784,4 +784,7 @@ management server now checks the unit in that case) and the image was kept. A re
 `{"cause":"reboot","uptime_s":231}` and the next boot's log starts with the previous boot's last lines ("the last
 lines before this restart (reset reason 3)"). The first boot after the update from the earlier 1.10.1 build reported
 `software` (that build's record is not read back by this one): once, on the upgrade.
+- **`sys.remote_admin_from`** (after the release, on rc32-dd60, set from the management server; the probe a wrong login
+  from the router, which reaches the station through the via unit's NAT as 192.168.160.102): remote admin off: 403;
+  on, only from `192.168.160.102/32`: 401 (admitted, the login refused); only from `10.99.0.0/16`: 403; off again: 403.
 
