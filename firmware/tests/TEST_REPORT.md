@@ -646,8 +646,11 @@ four bench boards was in an error state the whole session (no board on USB), the
 13:30 to 16:50 UTC, and after it came back its AP (rc32-d8ec) was paired with the live management server under a new
 admin password; images are kept unflashed until the coordinator clears it.
 
-- **Builds** (`build.ps1`): every variant compiled and passed the post-link checks along the way; the final images are
-  listed in the coordinator report with their SHA-256.
+- **Builds** (`build.ps1`, the firmware tree of 5e448da): every variant compiled and passed the post-link checks; each
+  image carries `HaLowRouter/1.10.0` and its one board tag. App images (SHA-256): RC32 `d5d9d0c5…628f` (2844672 B),
+  XIAO `9479149a…b4f4` (2716560 B), XIAO Elecrow `bb486be2…3642` (2716608 B), RC32-Morse `b72f2942…e70b`
+  (2781792 B); merged RC32 `bbeec410…6539`, XIAO `b92444b7…a98f`, XIAO Elecrow `9f4c9b1a…18d2`, RC32-Morse
+  `98288a0c…6e94`.
 - **Shared vectors:** `mgmt_ref.py selftest` passes with the new `uploads` section (two signed uploads of a 4096-byte
   test image); `mgmt selftest` on the unit checks the `ota-confirm` vector too (not run on a unit yet).
 - **Validation parity:** `check_validate_parity.js` 185 of 185 with the 8 new `sys.remote_admin_from` cases (the
