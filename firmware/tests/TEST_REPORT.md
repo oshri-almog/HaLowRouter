@@ -772,5 +772,7 @@ about 96 KB: more than the unit has. Driver allocations then fail, and the HaLow
 **Fix (1.10.1, second round):** USB frames are received into PSRAM; the HaLow driver's assert handler is wrapped
 (`--wrap=mmosal_impl_assert`) to record `halow_assert` with the driver's file id and line; every other `esp_restart()`
 without a record is recorded as `software` with the task that called it (a shutdown handler); the last 1.5 KB of the
-log is kept in RTC memory and printed at the start of the next boot. Not yet run on hardware.
+log is kept in RTC memory and printed at the start of the next boot. Builds (e5c02c9), app images (SHA-256): RC32
+`db597fb8…bfa7` (2847248 B), XIAO `9ba87ca8…a91d` (2719072 B), XIAO Elecrow `89940bff…70b1` (2719104 B), RC32-Morse
+`0469f35d…08f4` (2784192 B); every post-link check passed, the assert wrap included. Not yet run on hardware.
 
