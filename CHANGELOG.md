@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.10.0 (unreleased)
+
+Phase 2 of signed management ([docs/MGMT.md §12](docs/MGMT.md)).
+
+### Added
+- **Management tunnels** (`sys.caps.mgmt.tunnel`). The unit on an agent's USB (a SegAP phone or router) opens TCP
+  connections to other units for the management server, for units the agent cannot reach by address (a NAT'd HaLow
+  LAN, an RC32 with other uplinks or that is a mesh gateway, an RC32 that is itself a station managing the unit
+  above it). A signed `POST /api/mgmt/tunnel` gives the caller's address a lease (port, token, 60-600 s); the agent
+  connects to that port, sends `HLRT1 <token> <dest-ip> 80`, and after `HLRT1 OK` the unit splices the bytes with
+  the port forwards' relay (backpressure, 30 s idle timeout), or answers `HLRT1 ERR token|dest|busy|memory|connect`.
+  Destinations: port 80 of the units in its clients tree and of its HaLow uplink's gateway only. One lease per
+  address, 2 at once, 4 connections per lease, 8 in all; refused below the HaLow RAM guard's floor.
+  `POST /api/mgmt/tunnel/close` (signed: the caller's lease; LAN admin: every lease). Counters in
+  `sys.mgmt.tunnel`; the Management card lists the leases and has **Close tunnels**; console `mgmt tunnel [close]`.
+- **Signed firmware upload** (`sys.caps.mgmt.ota`): `POST /api/ota?size=&sha256=[&confirm_s=]` signed by the
+  management server, the image as multipart file; the unit hashes the image as it arrives and switches images only
+  if its length and SHA-256 are the signed ones (else 400 `image hash mismatch`, nothing written). The reply is
+  signed; the image then boots on trial as in 1.9. The shared vectors gain an `uploads` section.
+- **`sys.boot`** in `/api/status`: the boot id of `GET /api/mgmt`, so a signed status read notices a restart.
+- **`sys.remote_admin_from`**: up to 8 CIDRs that remote admin is limited to (empty: everywhere, as before).
+  System → Remote administration → *Only from*.
+
+### Fixed
+- **A multipart request that stopped half-way froze the web server and the console** (pre-existing, from the core's
+  WebServer): a client that sent a `multipart/form-data` request's headers and first boundary, then closed or went
+  silent, kept the web server's parser waiting for good, also before any login; and a form that did not complete
+  left its fields for the next request to find. The web server is now a vendored copy
+  (`firmware/libraries/HLR_WebServer`) whose parser checks the connection, a 20 s stall limit and a deadline for the
+  whole body, answers 400 and keeps nothing; bodies that are not forms are limited to 256 KB.
+- **A unit whose loop task got stuck stayed half alive.** It still routed and answered ping, but its web API and
+  console were dead until a power cycle (seen on an RC32 HaLow station with no AP to join, about 3 minutes after a
+  boot). A loop watchdog now restarts it after 180 s, with `sys.last_restart` cause `loop_stuck` and `where`, the
+  module it was stuck in.
+
+### Changed
+- The port forwards' TCP relay moved to `tcprelay.cpp` (unchanged, shared with the tunnels).
+
 ## v1.9.0 (2026-12-23)
 
 ### Added

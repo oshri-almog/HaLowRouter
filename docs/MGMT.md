@@ -1,4 +1,4 @@
-# Signed management (firmware 1.9, api 1)
+# Signed management (firmware 1.9 and 1.10, api 1)
 
 This is the contract between a HaLowRouter unit, the SegAP management server and the agents that relay its calls
 (the SegAP app on a phone, segapd on an OpenWrt router). The reference implementation is
@@ -208,7 +208,8 @@ others get 403. The console's `config` is masked too; `config export` prints the
          "config_pending": null, "restart_pending": false, "rev": "…", "halow_default_creds": false }
 ```
 
-A board counts as 1.9 when `/api/status` has a `sys.caps.mgmt` object. `parent_pair.blocked` is `""` while the
+A board counts as 1.9 when `/api/status` has a `sys.caps.mgmt` object; 1.10 sets `tunnel` true and adds `"ota":true`
+(§12). `parent_pair.blocked` is `""` while the
 window is open, else `paired`, `disabled`, `expired`, `default_pass` or `default_halow`.
 
 The clients sharing record (`/api/clients`) gains optional `fm` (factory MAC), `mg` (0 not capable, 1 capable,
@@ -276,3 +277,69 @@ unit hashes the image as it arrives and switches the boot partition only if the 
 
 **`sys.remote_admin_from`** (optional): a list of CIDRs (at most 8) that remote admin is limited to; empty = everywhere
 (the 1.8 behaviour when `remote_admin` is on).
+
+### 12.1 Firmware 1.10: details
+
+What the contract above leaves open, as firmware 1.10 does it. None of it changes the wire format.
+
+- **Lease answers.** `ttl_s` must be a whole number 60-600 (else 400, signed); a bodyless signed POST
+  (`Content-Type: application/json`, `Content-Length: 0`) gets 300 s. An unsigned request (LAN Basic too) is 403.
+  Refusals: 503 `{"ok":false,"error":"…","code":"memory"}` (free internal RAM under the HaLow RAM guard's bulk
+  floor, 48 KB by default, or under 1 MB of PSRAM free), 503 `code` `busy` (two other openers hold a live lease),
+  503 `code` `listen` (no port free). `expires_s` equals `ttl_s` in the answer; the status counts it down.
+- **Port.** The listener is up while the unit is paired (from its boot, after the port forwards took their ports),
+  on the first free port of 8080-8089 (a TCP port forward may hold 8080), so a connection with a stale lease, also
+  after the via unit restarted, is answered `HLRT1 ERR token` (get a new lease) rather than refused. Use the `port`
+  of the latest lease answer.
+- **Leases.** A lease that runs out refuses new connections (`token`) but ends no connection already open. A new
+  lease from the same address, `POST /api/mgmt/tunnel/close`, `/api/mgmt/unpair`, a re-key or a LAN re-pairing
+  end the lease and its connections at once. `close` answers `{"ok":true,"closed":1}` (or `0`: no live lease for
+  that address); from a LAN admin with Basic it ends every lease (`closed`: how many). The console's
+  `mgmt tunnel close` does the same.
+- **Handshake.** The line may end in `\n` alone; the whole line counts toward the 128 bytes. A peer address without
+  a live lease is answered `HLRT1 ERR token …` right after the connect, before its line. Codes and texts:
+  `token` (`no tunnel lease for this address`, `… (expired?)`, `wrong token`, `malformed request line …`,
+  `request line longer than 128 bytes`, `no request line within 5 s`), `dest` (`malformed destination …`, `not a
+  unit this unit tunnels to …`: anything but port 80 of an allowed address), `busy` (`this lease has 4 connections
+  open`, `8 tunnelled connections are open`), `memory` (`low on memory`, `no connection free`), `connect`
+  (`the destination did not accept within 5 s`, `the destination refused the connection`, `the destination
+  cannot be reached`, `cannot connect (no route?)`). The connect timeout is 4.5 s, so that `ERR connect` still
+  reaches an agent that waits 5 s for the answer line. After an `ERR` line the via unit sends FIN and reads and
+  drops whatever still arrives for 5 s (so the line is not lost to a reset). Bytes the opener sends after its line
+  and before `HLRT1 OK` are kept and go to the destination first.
+- **Allowed destinations** are refreshed every 2 s while a lease exists: every unit's address in the via unit's
+  merged clients view (its WAN address, its address as a client of its parent, and the parent address of each unit
+  whose parent is in the view, i.e. that unit's uplink gateway), plus the gateway of the via unit's own HaLow
+  uplink; never one of the via unit's own addresses. A unit that is not in the view yet (client sharing off, or
+  just joined) is refused with `dest` until it is.
+- **Splice.** The port forwards' relay: data is acknowledged to its sender only once the other side's send buffer
+  took it; a half-close is passed on; 30 s without data either way closes both sides (a signed upload's flash write
+  on the destination, before its answer, must fit in that). The destination sees the via unit's address as the
+  source, so the request inside must be signed (§3). lwIP has 16 TCP connections in all and a tunnelled one takes
+  two: near that limit a new one is refused `memory`, and the via unit's own web server takes precedence (tunnel
+  connections have the lowest lwIP priority, so a new web connection may end the oldest idle one).
+- **Status.** `sys.mgmt.tunnel` = `{"leases","conns","refused","bytes_in","bytes_out","opened","port","list"}`:
+  `leases` and `conns` are open now (`conns` counts connections in their handshake too), `refused` counts `ERR`
+  answers since the boot, `bytes_in` opener → destination, `bytes_out` back, `opened` connections spliced since
+  the boot, `port` the listener's (0: none), `list` one `{"from","expires_s","conns"}` per live lease.
+- **Signed upload.** Checked when the file part starts: the canonical rules of §3 over the query arguments (a
+  missing or upper-case `sha256`, or a `size` that is not a positive decimal number, is 400 `canonical` with a
+  fresh, unsigned `X-HLR-Next`), the content type before `;` must be `multipart/form-data` (any case), then
+  paired, kid, nonce and signature (401). A signed POST without a file part is 400 `canonical`. After the
+  signature every answer is signed: 200 `{"ok":true,"msg":"firmware updated","reboot":true}` (the restart follows
+  1.5 s later), 400 `image hash mismatch` (the length is not `size` or the hash not `sha256`; nothing was written
+  to flash: the image is received into PSRAM, and a unit that cannot set `size` bytes of it aside answers 503
+  `no room to receive the image (PSRAM)` before it reads the image), 400 for `confirm_s` outside 60-900 and for a
+  `size` above the OTA partition, 400 without
+  `X-Requested-With`, 403 for the Host check, 409 `fw_pending_verify` / `pending_confirm` / an online update
+  running, 500 `update failed: …` (not an ESP32 image, another board's image, the image check). The nonce is
+  consumed when the file part starts, so a slow upload is fine. The answer comes only after the whole body: a
+  refused upload still sends all of it. `size`, `sha256` and `confirm_s` are read from the query only (a form field
+  of the same name is ignored). The body must be complete within 15 minutes, with no gap over 30 s inside the image
+  and 20 s elsewhere; otherwise the unit answers 400 (if the client is still there) and nothing is written.
+- **Vectors.** `tests/mgmt_vectors.json` has an `uploads` section (two signed uploads of a 4096-byte test image,
+  with and without `confirm_s`); `mgmt selftest` checks one of them on the unit.
+- **`sys.remote_admin_from`.** A JSON list of strings `"a.b.c.d/n"` (n 0-32) or `"a.b.c.d"` (= `/32`); the host
+  bits are dropped when it is saved (`"192.168.81.7/24"` reads back as `"192.168.81.0/24"`). More than 8 entries,
+  a non-list or an entry that is not such a string is refused by the validator. A list in a POST replaces the
+  saved one. LAN hosts, the USB host and signed requests are never limited by it.

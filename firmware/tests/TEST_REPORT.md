@@ -637,3 +637,35 @@ USB and over HaLow, signed changes with confirm and revert): see the server's DE
   GitHub"); the NVS room refusal (NVS was never full); `lat` / `lon` / `fix_s` (no GPS fix indoors); pairing through a
   phone (SegAP) and the management server; the USB-WAN pairing path (no RC32 in usb.mode wan on this bench); the
   Elecrow and RC32-Morse builds on hardware (built only); an AP with 6 stations.
+
+## v1.10.0 (unreleased): work in progress, 2026-12-23
+
+Phase 2 of signed management (docs/MGMT.md §12): tunnels, signed uploads, `sys.boot`, `sys.remote_admin_from`; the
+loop watchdog; the vendored web server with a safe form parser. **Not run on hardware yet**: the PC's USB hub with the
+four bench boards was in an error state the whole session (no board on USB), the test HaLow network was down from about
+13:30 to 16:50 UTC, and after it came back its AP (rc32-d8ec) was paired with the live management server under a new
+admin password; images are kept unflashed until the coordinator clears it.
+
+- **Builds** (`build.ps1`): every variant compiled and passed the post-link checks along the way; the final images are
+  listed in the coordinator report with their SHA-256.
+- **Shared vectors:** `mgmt_ref.py selftest` passes with the new `uploads` section (two signed uploads of a 4096-byte
+  test image); `mgmt selftest` on the unit checks the `ota-confirm` vector too (not run on a unit yet).
+- **Validation parity:** `check_validate_parity.js` 185 of 185 with the 8 new `sys.remote_admin_from` cases (the
+  firmware side, `config check` on a unit, not run yet).
+- **UI smoke** (`ui_smoke.py`, mock): 37 of 38; the new checks pass (the Management card lists the tunnel lease with its
+  counters, Close tunnels posts `/api/mgmt/tunnel/close`, *Only from* posts `sys.remote_admin_from` as a list and shows
+  it again after a reload); the one failure (bignet: the Internet box height) also fails on v1.8.1 and 1.9.
+- **HLRT1 client:** `mgmt_ref.tunnel_connect` / `http_over` against a local stand-in via unit (OK and `ERR token`).
+- **Code review** (a second reader over the whole change) found, and this branch fixed: a pcb allocation in the
+  tunnel handshake that lwIP could satisfy by aborting the very connection being handled (now `tcp_alloc` at the
+  lowest priority: it fails instead); form fields of a failed multipart parse that later requests read as their own
+  arguments (pre-existing, in the core's WebServer); signed-upload arguments read by name, so a form field could stand
+  in for the signed `confirm_s` (now from the query only); a signed upload without a PSRAM buffer streamed to flash
+  before its hash was known (now refused 503); a new lease after an expired one kept the old connections.
+- **hil.py** has three new `mgmt` tiers for the bench: `tunnel`, `sota` (signed uploads) and `parser` (a multipart
+  body that stops after its first boundary, closed or silent; stalls in a part header and in a field; an aborted form's
+  `plain` field; a 300 KB JSON body; the console and HTTP answering throughout, no restart).
+- **Not tested:** everything on hardware: the tunnel through a via unit, the signed upload and its hash refusals, the
+  flash-write time of a signed image against the 30 s tunnel idle timeout, `sys.boot`, `remote_admin_from` on a unit,
+  the loop watchdog, the parser fixes, and the Elecrow and RC32-Morse images.
+
