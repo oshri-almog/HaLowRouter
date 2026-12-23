@@ -8043,13 +8043,13 @@ def mg_tunnel(U):
     check("tunnel: internal heap steady over 10 more tunnelled connections (within 8 KB)", lambda: (heap1 > heap0 - 8192, (heap0, heap1)))
     r, sig = U.spost("/api/mgmt/tunnel/close")
     check("tunnel: signed close ends the caller's lease ({closed: 1})", lambda: (r.status_code == 200 and sig and r.json().get("closed") == 1, r.text[:80]))
-    check("tunnel: after the close: ERR token", lambda: (_tun_refusal(U, L, dest or deny)[0] in ("token", "via"), None))
+    check("tunnel: after the close: ERR token (the listener stays up while paired)", lambda: (_tun_refusal(U, L, dest or deny)[0] == "token", None))
     r, sig = U.spost("/api/mgmt/tunnel/close")
     check("tunnel: closing again: {closed: 0}", lambda: (r.status_code == 200 and r.json().get("closed") == 0, r.text[:80]))
     time.sleep(2)
     z = U.sstatus()["sys"]["mgmt"]["tunnel"]
-    check("tunnel: no lease left, listener closed (port 0), refusals counted", lambda: (
-        z["leases"] == 0 and z["port"] == 0 and z["refused"] > t0.get("refused", 0), z))
+    check("tunnel: no lease left, the listener still up (paired), refusals counted", lambda: (
+        z["leases"] == 0 and z["port"] == L["port"] and z["refused"] > t0.get("refused", 0), z))
     # the local admin closes every lease
     r, sig, L3 = _tun_lease(U, ttl=60)
     r2 = U.lpost("/api/mgmt/tunnel/close")
@@ -8060,7 +8060,7 @@ def mg_tunnel(U):
         rr = _tun_refusal(U, L4, dest or deny)
         z = U.sstatus()["sys"]["mgmt"]["tunnel"]
         check("tunnel: a lease that ran out (ttl 60 s): ERR token, gone from the status", lambda: (
-            rr[0] in ("token", "via") and z["leases"] == 0, (rr, z)))
+            rr[0] == "token" and z["leases"] == 0, (rr, z)))
     _ = opener
 
 
@@ -8136,6 +8136,93 @@ def mg_sota(U):
     check("sota: a signed POST /api/fwup/confirm keeps it", lambda: (r.status_code == 200 and sig and not f["pending_verify"], (r.text[:100], f.get("verify_note"))))
 
 
+def _raw_http(base, raw, read=True, hold=0.0, timeout=60):
+    """Send raw bytes to the unit's web port; optionally keep the connection silent for `hold` s, then read the
+    answer (b"" when it closed without one). Returns (answer bytes, seconds until the answer or close)."""
+    import socket
+    from urllib.parse import urlparse
+    u = urlparse(base)
+    s = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+    t0 = time.time()
+    try:
+        s.sendall(raw)
+        if hold:
+            time.sleep(hold)
+        if not read:
+            return b"", time.time() - t0
+        s.settimeout(timeout)
+        data = b""
+        while True:
+            try:
+                c = s.recv(4096)
+            except OSError:
+                break
+            if not c:
+                break
+            data += c
+        return data, time.time() - t0
+    finally:
+        s.close()
+
+
+def mg_parser(U):
+    """The web server's form parser (libraries/HLR_WebServer, 1.10): a multipart body that stops after its first
+    boundary (the client closes, or stays silent) must not hold the web server or the console, and a form that did
+    not complete must leave nothing for the next request."""
+    from urllib.parse import urlparse
+    host = urlparse(U.lan).hostname
+    auth = "Basic " + base64.b64encode(f"admin:{U.pw}".encode()).decode()
+
+    def head(path, n, ctype="multipart/form-data; boundary=XyZ"):
+        return (f"POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nX-Requested-With: hil\r\n"
+                f"Content-Type: {ctype}\r\nContent-Length: {n}\r\n\r\n").encode()
+
+    def alive(within=30):
+        t = time.time()
+        r = requests.get(U.lan + "/api/status", auth=("admin", U.pw), headers=XRW, timeout=within)
+        return r.status_code == 200, round(time.time() - t, 1)
+
+    up0 = U.lstatus()["sys"]["uptime"]
+    # 1. the headers and the first boundary line, then the client closes
+    for path in ("/api/ota", "/api/config"):
+        _raw_http(U.lan, head(path, 100000) + b"--XyZ\r\n", read=False)
+        ok, dt = alive()
+        check(f"parser: {path}: headers + first boundary, then closed: the web server answers again ({dt} s)", lambda: (ok and dt < 25, dt))
+    # 2. ... then silent: answered 400 after the stall limit (20 s), the next request served right after
+    data, dt = _raw_http(U.lan, head("/api/ota", 100000) + b"--XyZ\r\n", hold=0, timeout=60)
+    check("parser: headers + first boundary, then silent: 400 after about 20 s", lambda: (
+        data.startswith(b"HTTP/1.1 400") and 18 <= dt <= 30, (data[:40], round(dt, 1))))
+    ok, dt = alive()
+    check("parser: ... and the next request is served at once", lambda: (ok and dt < 5, dt))
+    # 3. silent inside a part header and inside a text field
+    for what, body in (("a part header", b"--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n"),
+                       ("a text field", b"--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue")):
+        data, dt = _raw_http(U.lan, head("/api/ota", 100000) + body, timeout=60)
+        check(f"parser: silent in {what}: 400, not a hang ({round(dt, 1)} s)", lambda: (data.startswith(b"HTTP/1.1 400") and dt <= 30, data[:40]))
+    # 4. the console still answers (when we have it)
+    if U.com:
+        out = U.console.serial_reply("status", wait=4)
+        check("parser: the console answers after the stalled forms", lambda: ('"sys"' in out, out[:80]))
+    # 5. a form that did not complete leaves nothing behind: its text field "plain" must not stand in for the
+    #    next request's body (before 1.10 arg("plain") found it)
+    stale = b'{"sys":{"wan_watchdog_min":99999}}'
+    body = (b"--XyZ\r\nContent-Disposition: form-data; name=\"plain\"\r\n\r\n" + stale + b"\r\n--XyZ\r\n"
+            b'Content-Disposition: form-data; name="firmware"; filename="x.bin"\r\nContent-Type: application/octet-stream\r\n\r\n'
+            + b"\x00" * 2000)
+    _raw_http(U.lan, head("/api/ota", 100000) + body, read=False)
+    time.sleep(2)
+    r = U.lpost("/api/config/check", b"{}", headers={"Content-Type": "application/json"})
+    j = r.json() if r.status_code == 200 else {}
+    check("parser: an aborted form's fields do not reach the next request (config check of {} is ok)", lambda: (
+        j.get("ok") is True, (r.status_code, r.text[:160])))
+    # 6. a body over the limit is refused, the server goes on
+    data, dt = _raw_http(U.lan, head("/api/config", 300 * 1024, "application/json") + b"{", timeout=30)
+    check("parser: a JSON body over 256 KB is refused (400)", lambda: (data.startswith(b"HTTP/1.1 400"), data[:40]))
+    ok, dt = alive()
+    st = U.lstatus()
+    check("parser: no restart through all of it", lambda: (ok and st["sys"]["uptime"] >= up0, (up0, st["sys"]["uptime"])))
+
+
 def g_mgmt():
     """Signed management (firmware 1.9, docs/MGMT.md). Run by name: python tests/hil.py mgmt"""
     tiers = [t.strip() for t in os.environ.get("HIL_MGMT_TIERS", "basic,attacks,secrets,config,confirm").split(",") if t.strip()]
@@ -8155,7 +8242,8 @@ def g_mgmt():
     if st is None:
         U.pw = MGMT_PASS
     fns = {"basic": mg_basic, "attacks": mg_attacks, "secrets": mg_secrets, "config": mg_config, "confirm": mg_confirm,
-           "slow": mg_slow, "window": mg_window, "factory": mg_factory, "ota": mg_ota, "tunnel": mg_tunnel, "sota": mg_sota}
+           "slow": mg_slow, "window": mg_window, "factory": mg_factory, "ota": mg_ota, "tunnel": mg_tunnel, "sota": mg_sota,
+           "parser": mg_parser}
     try:
         for t in tiers:
             print(f"--- mgmt tier {t}", flush=True)
