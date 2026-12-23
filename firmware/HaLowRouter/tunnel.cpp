@@ -8,6 +8,7 @@
 #include <lwip/pbuf.h>
 #include <lwip/timeouts.h>
 #include "cJSON.h"
+#include <esp_heap_caps.h>
 
 #include "tunnel.h"
 #include "tcprelay.h"
@@ -36,7 +37,9 @@ struct Lease {
   uint32_t expMs;        // sys_now() at which it ends
   uint16_t ttlS;
 };
-static Lease s_lease[TUNNEL_MAX_LEASES];
+// The tables live in PSRAM, made by the first listen or lease (tablesT): internal RAM is what an AP's
+// HaLow and Wi-Fi data paths run short of, and most units never open a tunnel.
+static Lease *s_lease = nullptr;   // [TUNNEL_MAX_LEASES]
 
 enum : uint8_t { T_FREE, T_LINE, T_CONNECTING, T_SPLICE };
 struct TConn {
@@ -50,7 +53,7 @@ struct TConn {
   char line[TUN_LINE_MAX + 1];
   RelayConn r;            // T_SPLICE (free again once r.used is false)
 };
-static TConn s_conn[TUNNEL_MAX_ALL];
+static TConn *s_conn = nullptr;    // [TUNNEL_MAX_ALL]
 static struct tcp_pcb *s_listen = nullptr;
 static bool s_wantListen = false;          // paired: the listener stays up without a lease
 static volatile uint16_t s_port = 0;
@@ -60,9 +63,30 @@ static volatile uint32_t s_refusedBy[5];                                        
 static volatile uint64_t s_bytesIn = 0, s_bytesOut = 0;   // opener -> destination / destination -> opener
 
 // allowed destinations: written by the loop task, read by the tcpip thread
-static uint32_t s_allow[ALLOW_MAX];
+static uint32_t *s_allow = nullptr;   // [ALLOW_MAX]
 static int s_allowN = 0;
 static portMUX_TYPE s_allowMux = portMUX_INITIALIZER_UNLOCKED;
+
+// A table as a range (empty before tablesT made it)
+template <typename T> struct Span {
+  T *p;
+  int n;
+  T *begin() const { return p; }
+  T *end() const { return p ? p + n : p; }
+};
+static Span<TConn> conns() { return {s_conn, TUNNEL_MAX_ALL}; }
+static Span<Lease> leases() { return {s_lease, TUNNEL_MAX_LEASES}; }
+
+static void sweepOn();   // the 500 ms sweep, while a lease or a connection exists
+
+// tcpip thread (listenT, the lease calls): the tables, once
+static bool tablesT() {
+  if (s_conn && s_lease && s_allow) return true;
+  if (!s_allow) s_allow = (uint32_t *)heap_caps_calloc(ALLOW_MAX, sizeof(uint32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!s_lease) s_lease = (Lease *)heap_caps_calloc(TUNNEL_MAX_LEASES, sizeof(Lease), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!s_conn) s_conn = (TConn *)heap_caps_calloc(TUNNEL_MAX_ALL, sizeof(TConn), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return s_conn && s_lease && s_allow;
+}
 
 static bool busy(const TConn &t) { return t.state != T_FREE && !(t.state == T_SPLICE && !t.r.used); }
 static bool live(const Lease &l, uint32_t now) { return l.used && (int32_t)(l.expMs - now) > 0; }
@@ -74,7 +98,7 @@ static void onBytes(RelayConn *, bool outToIn, uint16_t n) {
 static const RelayOps kOps = {IDLE_MS, onBytes, nullptr, RELAY_QUEUE_IN};
 
 static int leaseOf(uint32_t peer, uint32_t now) {
-  for (int i = 0; i < TUNNEL_MAX_LEASES; i++)
+  for (int i = 0; s_lease && i < TUNNEL_MAX_LEASES; i++)
     if (live(s_lease[i], now) && s_lease[i].opener == peer) return i;
   return -1;
 }
@@ -82,7 +106,7 @@ static int leaseOf(uint32_t peer, uint32_t now) {
 static bool destAllowed(uint32_t ip) {
   bool ok = false;
   portENTER_CRITICAL(&s_allowMux);
-  for (int i = 0; i < s_allowN && !ok; i++) ok = s_allow[i] == ip;
+  for (int i = 0; s_allow && i < s_allowN && !ok; i++) ok = s_allow[i] == ip;
   portEXIT_CRITICAL(&s_allowMux);
   return ok;
 }
@@ -170,7 +194,7 @@ static void killConn(TConn &t) {
 
 static int killPeer(uint32_t peer) {
   int n = 0;
-  for (TConn &t : s_conn)
+  for (TConn &t : conns())
     if (busy(t) && t.peer == peer) { killConn(t); n++; }
   return n;
 }
@@ -273,7 +297,7 @@ static bool lineDone(TConn &t) {
   if (!mgmtCtEq(tok, s_lease[L].token, 16)) return refuseConn(t, "token", "wrong token");
   if (port != 80 || !destAllowed(ip)) return refuseConn(t, "dest", "not a unit this unit tunnels to (port 80 of a unit in its clients tree or of its uplink gateway)");
   int mine = 0;
-  for (const TConn &x : s_conn)
+  for (const TConn &x : conns())
     if (&x != &t && busy(x) && x.state != T_LINE && x.peer == t.peer) mine++;
   if (mine >= TUNNEL_MAX_CONNS) return refuseConn(t, "busy", "this lease has 4 connections open");
   if (!memguardTunnelRoom()) return refuseConn(t, "memory", "low on memory");
@@ -359,7 +383,7 @@ static err_t onAccept(void *, struct tcp_pcb *pcb, err_t err) {
   uint32_t peer = ip4_addr_get_u32(ip_2_ip4(&pcb->remote_ip));
   if (leaseOf(peer, sys_now()) < 0) return refusePcb(pcb, "token", "no tunnel lease for this address") ? ERR_ABRT : ERR_OK;
   TConn *t = nullptr;
-  for (TConn &x : s_conn) if (!busy(x)) { t = &x; break; }
+  for (TConn &x : conns()) if (!busy(x)) { t = &x; break; }
   if (!t) return refusePcb(pcb, "busy", "8 tunnelled connections are open") ? ERR_ABRT : ERR_OK;
   memset(t, 0, sizeof(*t));
   t->state = T_LINE;
@@ -369,19 +393,31 @@ static err_t onAccept(void *, struct tcp_pcb *pcb, err_t err) {
   tcp_arg(pcb, t);
   tcp_recv(pcb, onLineRecv);
   tcp_err(pcb, onOutErr);
+  sweepOn();   // the 5 s line timeout
   return ERR_OK;
 }
 
 // ---- listener, expiry, timeouts ----------------------------------------------------------------
 
+static bool s_sweeping = false;
+
+static void sweep(void *);
+// tcpip thread: the 500 ms sweep runs while a lease or a connection exists (not for a bare listener)
+static void sweepOn() {
+  if (s_sweeping) return;
+  s_sweeping = true;
+  sys_timeout(SWEEP_MS, sweep, nullptr);
+}
+
 static void sweep(void *) {
+  s_sweeping = false;
   uint32_t now = sys_now();
   bool any = false;
-  for (Lease &l : s_lease) {
+  for (Lease &l : leases()) {
     if (l.used && !live(l, now)) l.used = false;   // expired: its open connections stay until they end
     any = any || l.used;
   }
-  for (TConn &t : s_conn) {
+  for (TConn &t : conns()) {
     if (t.state == T_LINE && now - t.t0 > LINE_MS) refuseConn(t, "token", "no request line within 5 s");
     else if (t.state == T_CONNECTING && now - t.t0 > CONNECT_MS) refuseConn(t, "connect", "the destination did not accept within 5 s");
     any = any || busy(t);
@@ -393,11 +429,12 @@ static void sweep(void *) {
     s_port = 0;
     return;
   }
-  sys_timeout(SWEEP_MS, sweep, nullptr);
+  if (any) sweepOn();   // idle while only listening: an accept or a lease starts it again
 }
 
 static bool listenT() {
   if (s_listen) return true;
+  if (!tablesT()) return false;
   for (uint16_t port = PORT_FIRST; port <= PORT_LAST; port++) {
     struct tcp_pcb *p = tcp_new_ip_type(IPADDR_TYPE_V4);
     if (!p) return false;
@@ -414,7 +451,7 @@ static bool listenT() {
     tcp_accept(l, onAccept);
     s_listen = l;
     s_port = port;
-    sys_timeout(SWEEP_MS, sweep, nullptr);
+    sweepOn();   // runs once; it stays on only while there is something to watch
     return true;
   }
   return false;
@@ -445,11 +482,17 @@ static err_t apiT(struct tcpip_api_call_data *d) {
   }
   if (a->op == 2 || a->op == 3) {
     a->n = 0;
-    for (Lease &l : s_lease) {
+    for (Lease &l : leases()) {
       if (live(l, now)) a->n++;
       l.used = false;
     }
-    for (TConn &t : s_conn) if (busy(t)) killConn(t);
+    for (TConn &t : conns()) if (busy(t)) killConn(t);
+    if (a->op == 3 && s_listen) sweepOn();   // unpaired: the next sweep closes the listener
+    return ERR_OK;
+  }
+  if (!tablesT()) {
+    a->result = TO_MEMORY;
+    a->n = 0;
     return ERR_OK;
   }
   int L = -1;
@@ -480,6 +523,7 @@ static err_t apiT(struct tcpip_api_call_data *d) {
   }
   a->port = s_port;
   a->result = TO_OK;
+  sweepOn();   // the lease's expiry
   return ERR_OK;
 }
 
@@ -497,6 +541,7 @@ static void refreshAllowed() {
   int k = 0;   // never one of our own addresses
   for (int i = 0; i < n; i++)
     if (!netIsLanAddress(IPAddress(buf[i])) && !netIsWanAddress(IPAddress(buf[i]))) buf[k++] = buf[i];
+  if (!s_allow) return;   // no table yet (made with the first listen or lease)
   portENTER_CRITICAL(&s_allowMux);
   memcpy(s_allow, buf, sizeof(uint32_t) * k);
   s_allowN = k;
@@ -554,7 +599,7 @@ void tunnelLoop() {
   if (millis() - last < 2000) return;
   last = millis();
   uint32_t now = sys_now();
-  for (const Lease &l : s_lease)
+  for (const Lease &l : leases())
     if (live(l, now)) { refreshAllowed(); return; }
 }
 
@@ -567,22 +612,22 @@ static uint64_t readU64(volatile uint64_t &v) {   // written by the tcpip thread
 void tunnelStatusJson(void *mgmtObj) {
   cJSON *o = cJSON_AddObjectToObject((cJSON *)mgmtObj, "tunnel");
   uint32_t now = sys_now();
-  int leases = 0, conns = 0;
-  for (const TConn &t : s_conn) conns += busy(t);
+  int nLeases = 0, nConns = 0;
+  for (const TConn &t : conns()) nConns += busy(t);
   cJSON *list = cJSON_CreateArray();
-  for (const Lease &l : s_lease) {
+  for (const Lease &l : leases()) {
     if (!live(l, now)) continue;
-    leases++;
+    nLeases++;
     int mine = 0;
-    for (const TConn &t : s_conn) mine += busy(t) && t.peer == l.opener;
+    for (const TConn &t : conns()) mine += busy(t) && t.peer == l.opener;
     cJSON *e = cJSON_CreateObject();
     cJSON_AddStringToObject(e, "from", IPAddress(l.opener).toString().c_str());
     cJSON_AddNumberToObject(e, "expires_s", (l.expMs - now + 999) / 1000);
     cJSON_AddNumberToObject(e, "conns", mine);
     cJSON_AddItemToArray(list, e);
   }
-  cJSON_AddNumberToObject(o, "leases", leases);
-  cJSON_AddNumberToObject(o, "conns", conns);
+  cJSON_AddNumberToObject(o, "leases", nLeases);
+  cJSON_AddNumberToObject(o, "conns", nConns);
   cJSON_AddNumberToObject(o, "refused", s_refused);
   cJSON *rb = cJSON_AddObjectToObject(o, "refused_by");   // 1.10.1: the same per HLRT1 ERR code
   for (int i = 0; i < 5; i++) cJSON_AddNumberToObject(rb, kCodes[i], s_refusedBy[i]);

@@ -2,8 +2,8 @@
 // Arduino's loop task, which no hardware watchdog watches (the task watchdog checks only the idle
 // task). A call that never returns there leaves a unit that still routes and answers ping, but
 // whose web API and console are dead until someone power-cycles it (seen on an RC32 HaLow station
-// with no AP to join, 2026-12-23). So loop() marks each module it calls (loopWdPhase); a small task
-// restarts the unit when the loop has not moved for LOOPWD_S, recording the restart cause
+// with no AP to join, 2026-12-23). So loop() marks each module it calls (loopWdPhase); an esp_timer
+// callback restarts the unit when the loop has not moved for LOOPWD_S, recording the restart cause
 // `loop_stuck` and the module it was in (sys.last_restart.where). Long work inside one call (a
 // firmware upload received by the web server) feeds it with loopWdFeed().
 #pragma once

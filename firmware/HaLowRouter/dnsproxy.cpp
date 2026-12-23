@@ -5,6 +5,7 @@
 #include <lwip/pbuf.h>
 
 #include "dnsproxy.h"
+#include <esp_heap_caps.h>
 #include "netmgr.h"
 #include "config.h"
 #include "logbuf.h"
@@ -31,8 +32,9 @@ struct Pending {
 
 static struct udp_pcb *s_srv = nullptr;   // :53 for clients
 static struct udp_pcb *s_up = nullptr;    // ephemeral port toward upstream
-static Pending s_slots[SLOTS];
-static uint8_t s_buf[MAX_MSG];
+// in PSRAM (3 KB), made by dnsProxyBegin before the listener starts (1.10.1: internal RAM is an AP's scarcest)
+static Pending *s_slots = nullptr;   // [SLOTS]
+static uint8_t *s_buf = nullptr;     // [MAX_MSG]
 
 static bool nameMatches(const char *q) {
   const char *h = cfg.sys.hostname;
@@ -98,7 +100,7 @@ static void onClientQuery(void *, struct udp_pcb *, struct pbuf *p, const ip_add
     pbuf_free(p);
     return;
   }
-  size_t len = pbuf_copy_partial(p, s_buf, sizeof(s_buf), 0);
+  size_t len = pbuf_copy_partial(p, s_buf, MAX_MSG, 0);
   pbuf_free(p);
   if (s_buf[2] & 0x80) return;  // not a query
 
@@ -178,7 +180,7 @@ static void onClientQuery(void *, struct udp_pcb *, struct pbuf *p, const ip_add
 
 static void onUpstreamReply(void *, struct udp_pcb *, struct pbuf *p, const ip_addr_t *from, u16_t port) {
   if (port != 53 || p->tot_len < 12 || p->tot_len > MAX_MSG) { pbuf_free(p); return; }
-  size_t len = pbuf_copy_partial(p, s_buf, sizeof(s_buf), 0);
+  size_t len = pbuf_copy_partial(p, s_buf, MAX_MSG, 0);
   pbuf_free(p);
   uint16_t id = (s_buf[0] << 8) | s_buf[1];
   for (int i = 0; i < SLOTS; i++) {
@@ -227,6 +229,13 @@ void dnsProxyFlush() {
 
 void dnsProxyBegin() {
   if (!cfg.sys.dnsProxy) return;
-  memset(s_slots, 0, sizeof(s_slots));
+  s_slots = (Pending *)heap_caps_calloc(SLOTS, sizeof(Pending), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s_buf = (uint8_t *)heap_caps_malloc(MAX_MSG, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!s_slots) s_slots = (Pending *)calloc(SLOTS, sizeof(Pending));   // no PSRAM
+  if (!s_buf) s_buf = (uint8_t *)malloc(MAX_MSG);
+  if (!s_slots || !s_buf) {
+    logf("dns: out of memory, DNS proxy off");
+    return;
+  }
   tcpip_callback(startCb, nullptr);
 }

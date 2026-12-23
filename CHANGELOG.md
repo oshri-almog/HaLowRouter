@@ -15,6 +15,15 @@
   (`tests/host`) runs the relay on a fake lwIP: 2.8 MB from a fast side to a slow, lossy-when-overfilled link get
   through in order; 1.10.0's relay in the same model is cut by the idle timeout.
 
+- **An AP sat under the HaLow RAM guard's floor and dropped HaLow traffic** (1.10.0, bench: an RC32 HaLow AP with
+  three stations and the Wi-Fi AP and client on, `mem.int_free` 47 KB under the 48 KB bulk floor, the stations' status
+  reads timing out now and then). 1.10.0 had taken about 5.6 KB more internal RAM than 1.9 (the loop watchdog's task
+  and stack, the tunnel tables), on units that were already close. 1.10.1 gives back about 19 KB: the loop watchdog
+  runs from the esp_timer task, the tunnel tables are made in PSRAM on the first listen or lease, and the port-forward
+  tables (only with rules), the DNS proxy's buffers, the client registry and the `<name>.lan` tables moved to PSRAM
+  too (static internal RAM 116.3 KB to 100.7 KB on the RC32 build). The tunnel's 500 ms sweep runs only while a lease
+  or a connection exists.
+
 ### Added
 - `sys.mgmt.tunnel.refused_by`: the refusals counted per `HLRT1 ERR` code (`token`, `dest`, `busy`, `memory`,
   `connect`).

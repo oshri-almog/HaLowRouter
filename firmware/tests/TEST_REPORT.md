@@ -707,8 +707,22 @@ toward their LAN host. `sys.mgmt.tunnel.refused_by` counts refusals per code.
   driver buffers and is cut by the idle timeout after 31.5 s, as on the bench. Parser tests: 11 of 11, as for 1.10.0.
 - **hil.py** tier `tunnel` now also sends a 2 MB body through the tunnel to the destination's `/api/ota` (signed with
   the via unit's key, so answered 401 only after the whole body) and checks `refused_by`.
-- **Builds** (45a8966): every variant passed its post-link checks; each image carries `HaLowRouter/1.10.1` and its one
-  board tag. App images (SHA-256): RC32 `6a283dc3…9a86` (2844976 B), XIAO `40cad4ca…55d0d1` (2716848 B), XIAO Elecrow
-  `1a4df41b…d61711` (2716912 B), RC32-Morse `99f9d6a4…360ce8` (2782032 B).
-- **Not tested on hardware** yet: the rerun of the tunnel upload on the bench.
+**Second bench report: an AP under the guard.** rc32-d8ec (1.10.0, RC32 HaLow AP with three stations, Wi-Fi AP and
+client on, paired, tunnel listener up): `mem.int_free` 47,255 B (under the 48 KB bulk floor: `halow_tx_dropped_lowmem`
+1822), the stations' signed status reads behind it timing out now and then. On 1.9.0 the same AP measured 59 KB free
+with two stations (above). 1.10.0's own share: the loop watchdog's task (3 KB stack and its control block, about
+3.4 KB) and the tunnel tables in static RAM (connections 1,696 B, allowed list 192 B, leases 64 B, the signed upload's
+state 236 B): about 5.6 KB. The rest of the gap is the third station and the Wi-Fi client. `int_min` 10 KB and the
+driver's RX allocation failures fit a TLS session (mbedTLS allocates in internal RAM here), i.e. the GitHub download
+of the 1.10.0 rollout, not the steady state.
+
+**Fix (1.10.1):** the loop watchdog checks from an esp_timer callback (no task); the tunnel tables are made in PSRAM by
+the first listen or lease, and its 500 ms sweep runs only while a lease or a connection exists; the client registry
+(3 KB) and the `<name>.lan` tables (6 KB), the DNS proxy's buffers (3 KB) and the port-forward tables (1.7 KB, only
+with rules) moved to PSRAM. RC32 build: `.dram0.bss` 96,984 B to 81,168 B (static internal RAM 116.3 KB to 100.7 KB),
+plus the watchdog task's ~3.4 KB at run time: about 19 KB more free internal RAM than 1.10.0, about 13 KB more than
+1.9.0. The guard's floors are unchanged (see the coordinator report).
+
+- **Builds** and hashes: in the coordinator report (fw1101).
+- **Not tested on hardware** yet: the rerun of the tunnel upload on the bench, and the AP's free internal RAM on 1.10.1.
 

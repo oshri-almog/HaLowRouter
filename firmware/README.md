@@ -1217,9 +1217,15 @@ is allowed.
   task that no hardware watchdog watches, so a call there that never returns left a unit that still
   routed and answered ping but whose web API and console were dead until a power cycle (seen once on an
   RC32 HaLow station with no AP to join, about 3 minutes after a boot, when the no-link re-association
-  above is due). Now the loop marks each module it runs; when it has not moved for 180 s the unit
-  restarts with `sys.last_restart` cause `loop_stuck` and `where` the module it was stuck in (`net`,
-  `web`, `console`, ...). A firmware upload in progress counts as moving.
+  above is due). Now the loop marks each module it runs; when it has not moved for 180 s (checked from an
+  esp_timer callback, no task of its own) the unit restarts with `sys.last_restart` cause `loop_stuck` and
+  `where` the module it was stuck in (`net`, `web`, `console`, ...). A firmware upload in progress counts
+  as moving.
+- **Internal RAM** is what the HaLow RAM guard (below) watches, and an AP with stations, its Wi-Fi AP and a
+  Wi-Fi uplink has the least of it. From 1.10.1 the larger tables of the firmware's own that need no
+  internal RAM live in PSRAM: the client registry and `<name>.lan` tables, the DNS proxy's buffers, the
+  port-forward and tunnel tables (made only when used). Static internal RAM on the RC32 build is 100.7 KB
+  (1.10.0: 116.3 KB).
 - **HaLow DTIM** is limited to 1: DTIM 3 caused 85-100% loss for traffic forwarded to stations in
   testing (Morse AP power-save buffering).
 - **Applying a config** writes it to flash and reboots. With the API's `?apply=0` it is only saved, and

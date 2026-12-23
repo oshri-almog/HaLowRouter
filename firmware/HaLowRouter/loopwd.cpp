@@ -1,9 +1,7 @@
 // Loop watchdog, see loopwd.h.
 #include "loopwd.h"
 #include <Arduino.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include "logbuf.h"
+#include <esp_timer.h>
 #include "netmgr.h"
 
 static volatile uint32_t s_beatMs = 0;
@@ -22,22 +20,21 @@ void loopWdPhase(LoopPhase p) {
 
 void loopWdFeed() { s_beatMs = millis(); }
 
-static void watchTask(void *) {
-  for (;;) {
-    vTaskDelay(pdMS_TO_TICKS(5000));
-    uint32_t idle = millis() - s_beatMs;
-    if (idle < (uint32_t)LOOPWD_S * 1000) continue;
-    uint8_t p = s_phase;
-    logf("loop: stuck in %s for %u s; restarting", loopWdPhaseName(p), (unsigned)(idle / 1000));
-    netRestartRecordWhere(RST_LOOP_STUCK, p);
-    vTaskDelay(pdMS_TO_TICKS(200));   // the log line out to the console, if it can still go
-    esp_restart();
-  }
+// Every 5 s from the esp_timer task (no task and stack of its own: internal RAM is scarce on an AP).
+// Nothing here may block: the restart record, then the restart (the cause and module are reported
+// after it; a log line could wait on the USB console).
+static void watchCb(void *) {
+  uint32_t idle = millis() - s_beatMs;
+  if (idle < (uint32_t)LOOPWD_S * 1000) return;
+  netRestartRecordWhere(RST_LOOP_STUCK, s_phase);
+  esp_restart();
 }
 
 void loopWdBegin() {
   s_beatMs = millis();
-  // above the loop task (1), below lwIP and the drivers; on the loop's core, so a busy other core
-  // cannot starve it
-  xTaskCreatePinnedToCore(watchTask, "loopwd", 3072, nullptr, 3, nullptr, ARDUINO_RUNNING_CORE);
+  static esp_timer_handle_t t = nullptr;
+  esp_timer_create_args_t a = {};
+  a.callback = watchCb;
+  a.name = "loopwd";
+  if (esp_timer_create(&a, &t) == ESP_OK) esp_timer_start_periodic(t, 5000000ULL);
 }

@@ -13,6 +13,7 @@
 #include "netmgr.h"
 #include "uplinks.h"
 #include "tcprelay.h"
+#include <esp_heap_caps.h>
 
 // Everything below runs in the lwIP tcpip thread (lwIP callbacks, startCb,
 // the sweep timer). The only cross-thread access is portFwdStatusJson(),
@@ -43,7 +44,9 @@ static FwdStats s_stats[MAX_PORT_FORWARDS];
 // connection to the LAN host.
 // ---------------------------------------------------------------------------
 
-static RelayConn s_conns[MAX_TCP_CONNS];
+// The connection and session tables live in PSRAM, made by portFwdBegin only when there are rules
+// (1.10.1: internal RAM is an AP's scarcest; most units have no forwards)
+static RelayConn *s_conns = nullptr;   // [MAX_TCP_CONNS]
 static struct tcp_pcb *s_tcpListen[MAX_PORT_FORWARDS];
 static struct udp_pcb *s_udpListen[MAX_PORT_FORWARDS];
 
@@ -55,7 +58,7 @@ static err_t onAccept(void *arg, struct tcp_pcb *newpcb, err_t err) {
   int rule = (int)(intptr_t)arg;
   if (err != ERR_OK || !newpcb) return ERR_VAL;
   RelayConn *c = nullptr;
-  for (auto &x : s_conns) if (!x.used) { c = &x; break; }
+  for (int i = 0; i < MAX_TCP_CONNS; i++) if (!s_conns[i].used) { c = &s_conns[i]; break; }
   struct tcp_pcb *in = c ? tcp_new_ip_type(IPADDR_TYPE_V4) : nullptr;
   if (!in) {
     s_stats[rule].errs++;
@@ -96,7 +99,7 @@ struct UdpSess {
   uint32_t last;
   uint32_t local;   // our address they are sent to (network order)
 };
-static UdpSess s_udp[MAX_UDP_SESSIONS];
+static UdpSess *s_udp = nullptr;       // [MAX_UDP_SESSIONS]
 
 static void udpEnd(UdpSess &s) {
   if (s.in) udp_remove(s.in);
@@ -136,7 +139,8 @@ static void udpFromOutside(void *arg, struct udp_pcb *, struct pbuf *p, const ip
   struct netif *inp = ip_current_input_netif();   // set: lwIP calls this inside IP input
   uint8_t inIdx = netif_get_index(inp);
   UdpSess *s = nullptr, *freeS = nullptr, *oldest = nullptr;
-  for (auto &x : s_udp) {
+  for (int xi = 0; xi < MAX_UDP_SESSIONS; xi++) {
+    UdpSess &x = s_udp[xi];
     if (x.used && now - x.last > UDP_IDLE_MS) udpEnd(x);
     if (x.used && x.rule == rule && x.clientPort == port && x.inIdx == inIdx && ip_addr_cmp(&x.client, addr)) s = &x;
     if (!x.used && !freeS) freeS = &x;
@@ -178,8 +182,10 @@ static void udpFromOutside(void *arg, struct udp_pcb *, struct pbuf *p, const ip
 // Expire idle UDP sessions even when no new traffic arrives
 static void sweepCb(void *) {
   uint32_t now = sys_now();
-  for (auto &x : s_udp)
+  for (int xi = 0; xi < MAX_UDP_SESSIONS; xi++) {
+    UdpSess &x = s_udp[xi];
     if (x.used && now - x.last > UDP_IDLE_MS) udpEnd(x);
+  }
   sys_timeout(SWEEP_MS, sweepCb, nullptr);
 }
 
@@ -218,11 +224,19 @@ static void startCb(void *) {
 }
 
 void portFwdBegin() {
-  memset(s_conns, 0, sizeof(s_conns));
-  memset(s_udp, 0, sizeof(s_udp));
+  if (cfg.pfCount && !s_conns) {
+    s_conns = (RelayConn *)heap_caps_calloc(MAX_TCP_CONNS, sizeof(RelayConn), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_udp = (UdpSess *)heap_caps_calloc(MAX_UDP_SESSIONS, sizeof(UdpSess), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_conns) s_conns = (RelayConn *)calloc(MAX_TCP_CONNS, sizeof(RelayConn));   // no PSRAM
+    if (!s_udp) s_udp = (UdpSess *)calloc(MAX_UDP_SESSIONS, sizeof(UdpSess));
+  }
   memset(s_tcpListen, 0, sizeof(s_tcpListen));
   memset(s_udpListen, 0, sizeof(s_udpListen));
   memset(s_stats, 0, sizeof(s_stats));
+  if (cfg.pfCount && (!s_conns || !s_udp)) {
+    logf("fw: out of memory, port forwards off");
+    return;
+  }
   if (cfg.pfCount) tcpip_callback(startCb, nullptr);
 }
 
@@ -230,8 +244,8 @@ String portFwdStatusJson() {
   String out = "[";
   for (int i = 0; i < s_ruleCount; i++) {
     int active = 0;
-    for (auto &c : s_conns) if (c.used && c.tag == i) active++;
-    for (auto &u : s_udp) if (u.used && u.rule == i) active++;
+    for (int k = 0; s_conns && k < MAX_TCP_CONNS; k++) if (s_conns[k].used && s_conns[k].tag == i) active++;
+    for (int k = 0; s_udp && k < MAX_UDP_SESSIONS; k++) if (s_udp[k].used && s_udp[k].rule == i) active++;
     bool listening = s_rules[i].udp ? s_udpListen[i] != nullptr : s_tcpListen[i] != nullptr;
     const FwdStats &st = s_stats[i];
     if (i) out += ',';
