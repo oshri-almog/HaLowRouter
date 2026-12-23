@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.10.0 (unreleased)
+## v1.10.0 (2026-12-23)
 
 Phase 2 of signed management ([docs/MGMT.md §12](docs/MGMT.md)).
 
