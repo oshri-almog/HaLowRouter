@@ -244,7 +244,7 @@ Phase 2 of signed management ([docs/MGMT.md §12](docs/MGMT.md)).
   Morse build refuse the mode ("USB uplink needs the Heltec HaLow backend"). `/api/status` has
   `sys.caps.usb_modes` (the modes a build accepts), `sys.mac`, `sys.default_pass` and, in `wan` mode,
   the uplink's `usb.ip`, `mask`, `gw`, `dhcp` and `wan_admin`. Everything about the USB port, both
-  modes, the console and power: [docs/USB.md](docs/USB.md).
+  modes, the console and power: [docs/USB.md](https://github.com/oshri-almog/HaLowRouter/wiki/USB-network).
 - **Location (GPS)**: an optional GPS / GNSS receiver that sends NMEA over a serial line, such as
   the Heltec GPS hat on the RC32 header. On by default on the RC32 with the hat's pins (NMEA on GPIO 44,
   power switch GPIO 45); the bit rate is measured. With `gps.pins.rx` -1 the free header pins are
