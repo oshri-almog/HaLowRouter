@@ -360,7 +360,7 @@ over HaLow, for example as a base station in the field:
                                    usb = uplink 10.48.K.2, gateway the phone
 ```
 
-- **With [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb)** (Android, root): plug the
+- **With [SegAP](https://github.com/oshri-almog/SegAP/wiki/RC32-HaLow-boards-on-USB)** (Android, root): plug the
   RC32 in, add it on SegAP's **Networks** tab and choose *Phone is the router* in its editor. SegAP
   writes the USB mode and the address into the RC32 over its serial console, and the RC32 restarts.
 - **By hand:** **Network → USB network → Mode** *Uplink (WAN)*, then the *USB* uplink's address on

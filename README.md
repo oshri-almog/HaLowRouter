@@ -54,7 +54,7 @@ settings, save and watch it reboot, scan, ping, upload firmware. Nothing leaves 
 - **USB uplink (RC32, optional):** the other way round: a phone or PC on the USB-C port is the
   unit's router, and the unit shares its internet over HaLow. The USB host may manage the unit
   without remote admin. See [docs/USB.md](docs/USB.md).
-- **SegAP companion app:** [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb), an
+- **SegAP companion app:** [SegAP](https://github.com/oshri-almog/SegAP/wiki/RC32-HaLow-boards-on-USB), an
   Android hotspot app (root), drives RC32s over USB in both directions: the phone as the RC32's
   router, or the RC32 as an internet source and a way into its HaLow network. It manages the RC32
   and lists the devices of its HaLow network.

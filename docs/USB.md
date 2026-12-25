@@ -8,7 +8,7 @@ carries both: a **CDC-NCM** network interface and a **CDC-ACM** serial port. The
 |---|---|---|---|
 | `off` (default on the RC32) | *Disabled* | No USB network. The port is the chip's own USB-Serial/JTAG port (console and flashing), as on a stock board. | every board |
 | `lan` (default on the XIAO) | *LAN* | The unit. The USB host (a PC, Raspberry Pi or phone) gets an address from the unit's DHCP server and reaches the unit's networks and its uplink. | every board |
-| `wan` (new in 1.6.0) | *Uplink (WAN)* | The USB host. It gives the unit internet: a phone running [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb), or a PC that shares its connection. The unit shares it with its HaLow, Wi-Fi and Ethernet networks. | RC32, default (Heltec) build only |
+| `wan` (new in 1.6.0) | *Uplink (WAN)* | The USB host. It gives the unit internet: a phone running [SegAP](https://github.com/oshri-almog/SegAP/wiki/RC32-HaLow-boards-on-USB), or a PC that shares its connection. The unit shares it with its HaLow, Wi-Fi and Ethernet networks. | RC32, default (Heltec) build only |
 
 ```
  lan:  PC / phone ──USB── [RC32]  ))) HaLow (((  ...        the RC32 routes for the USB host
@@ -243,7 +243,7 @@ when it reads the config.
 
 ## With SegAP
 
-[SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb) is an Android hotspot app (root
+[SegAP](https://github.com/oshri-almog/SegAP/wiki/RC32-HaLow-boards-on-USB) is an Android hotspot app (root
 needed for this part) that drives RC32s over USB. Per RC32 it offers two directions:
 
 - **RC32 is the router**: the RC32's `lan` mode. The phone takes an address from the RC32's USB

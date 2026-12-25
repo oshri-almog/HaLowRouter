@@ -979,7 +979,7 @@ USB host an uplink instead: see [USB uplink](#usb-uplink-phone-as-the-router).
 ### USB uplink (phone as the router)
 
 `usb.mode = "wan"` (**Network → USB network**, *Uplink (WAN)*) turns the roles around: the USB host,
-for example an Android phone running [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb),
+for example an Android phone running [SegAP](https://github.com/oshri-almog/SegAP/wiki/RC32-HaLow-boards-on-USB),
 is the router, and the unit gets its internet through it. The user-level description (setup, console,
 power, test status) is in [docs/USB.md](../docs/USB.md); this section has the implementation details.
 The USB device is the same (NCM + console), but the USB interface is no longer a LAN: no DHCP server,

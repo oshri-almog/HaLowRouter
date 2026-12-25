@@ -234,7 +234,7 @@ Phase 2 of signed management ([docs/MGMT.md §12](docs/MGMT.md)).
 ### Added
 - **USB uplink (RC32, Heltec backend)**: `usb.mode = "wan"` (*Uplink (WAN)* on Network → USB network)
   makes the USB host the unit's router, for example an Android phone running
-  [SegAP](https://github.com/oshri-almog/SegAP#rc32-halow-over-usb). USB is a fourth uplink (`usb` in
+  [SegAP](https://github.com/oshri-almog/SegAP/wiki/RC32-HaLow-boards-on-USB). USB is a fourth uplink (`usb` in
   `wan.order`, last by default; `wan.ifs.usb` with a static address or a DHCP client) with health
   probes, failover, **Use now** and `uplink fault usb`. With `usb.wan_admin` (on by default) the USB
   host itself may open the web UI at the unit's USB address without remote admin: only connections
