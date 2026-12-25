@@ -92,7 +92,7 @@ MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
 USB_WAN = False   # --usb-wan
 ADMIN_PASS = ["admin"]   # the running admin password (GET /api/config hides it): the factory one until changed
-FW = "1.9.0"
+FW = "1.10.1"
 MGMT_WORLD = False   # --mgmt
 # signed management (mgmt.cpp): paired or not, and a change waiting for its confirm (cfgsafe.cpp)
 MGMT = {"paired": False, "kid": None, "auth_fail": 0, "armed": 0.0, "pending": None, "rev": "3f9a1c0d5b7e2a64"}

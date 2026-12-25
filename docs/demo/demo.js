@@ -27,7 +27,7 @@
   var PROV = QS.get('provision') === '1';
   var PROV_BOARD = QS.get('board') === 'xiao' ? 'xiao' : 'rc32';
   var KEY = PROV ? 'hlr-prov-v1-' + PROV_BOARD : 'hlr-demo-v1';
-  var FW = '1.8.1';             // the simulated firmware (hlr-config.js / hlr-status.js)
+  var FW = '1.10.1';            // the simulated firmware (hlr-config.js / hlr-status.js): the current release
   var DOWN_MS = 7000;           // simulated reboot: no answers for this long
   var BOOT_AT = Date.now();     // page load, for counters that move
   var HLR = window.HLR || {};
@@ -51,6 +51,8 @@
       if (s && s.v === 2 && s.cfg) {
         // kept by an older demo: fill in the sections added since (gps, battery...), as the firmware does
         try { s.cfg = HLR.exportConfig(HLR.loadSavedConfig(JSON.stringify(s.cfg), s.board).cfg); } catch (e) {}
+        // and a unit saved on an older release runs the current one (a demo "update" past it is kept)
+        if (!s.fw || verNum(s.fw) < verNum(FW)) s.fw = FW;
         return s;
       }
     } catch (e) {}

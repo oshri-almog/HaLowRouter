@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: SIMULATION of the firmware's status output.
  *
- * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.8.1 unit
+ * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.10.1 unit
  * would return, from the demo's configuration, so the real web UI (served from GitHub Pages
  * with demo.js intercepting /api/*) behaves like a live unit:
  *
@@ -73,7 +73,7 @@
   'use strict';
   var HLR = window.HLR = window.HLR || {};
 
-  var FW = '1.8.1';
+  var FW = '1.10.1';
   var ZERO = '0.0.0.0';
   var ZERO_MAC = '00:00:00:00:00:00';
 
