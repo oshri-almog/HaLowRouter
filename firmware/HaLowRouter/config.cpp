@@ -1722,9 +1722,11 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     // when the old WAN stays on as a second uplink: it keeps that block, and two uplinks with
     // the same static address would be refused). Never onto the USB uplink: its network is the
     // USB host's own (a phone's link subnet), never the one an Ethernet / Wi-Fi / HaLow WAN was
-    // on, so an old static block would only keep it off the air. A tool that makes USB the
+    // on, so an old static block would only keep it off the air. Nor from it, for the same reason:
+    // a HaLow station with a phone link's fixed address never got online (1.10.2). A tool that makes USB the
     // uplink (SegAP) sends wan.ifs.usb along; without it USB keeps its own block.
-    else if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1 && p != WAN_USB)
+    else if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1 && p != WAN_USB &&
+             configWanIf(base) != WAN_USB)
       ulFromWan(c->ul.ifs[wanIdx(p)], base.wan);
   } else if (ok && p != WAN_NONE && legacyGiven && posted) {
     // Both given: a whole document (GET /api/config, a backup, the `config` output) carries the
@@ -1744,7 +1746,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     const UlAddr &uw = base.ul.ifs[wanIdx(p)];
     if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1 && ulSame(l, lw) &&
         ulSame(u, uw)) {
-      if (p != WAN_USB) u = lw;   // the one WAN moved, neither copy changed (USB keeps its own, as above)
+      if (p != WAN_USB && configWanIf(base) != WAN_USB) u = lw;   // the one WAN moved, neither copy changed (USB's block stays USB's, as above)
     } else if (!ulSame(l, lw) && ulSame(u, uw)) {
       u = l;   // only the copy changed
     } else if (!ulSame(l, lw)) {   // both changed

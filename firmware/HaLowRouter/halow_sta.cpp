@@ -7,6 +7,7 @@
 #include <esp_heap_caps.h>
 #include "mmwlan.h"
 #include "mmipal.h"
+#include "mmhal_wlan.h"
 #include "logbuf.h"
 #include "memguard.h"
 #include "loopwd.h"
@@ -286,6 +287,15 @@ enum mmwlan_status halowStaTestStall() {
 #endif
   return st == MMWLAN_SHUTDOWN_BLOCKED ? MMWLAN_SUCCESS : st;
 }
+
+#if !HLR_HALOW_MORSE
+bool halowStaTestChip(bool restart) {
+  if (!s_running || s_held) return false;
+  mmhal_wlan_hard_reset();
+  if (restart) restartSta("test");
+  return true;
+}
+#endif
 
 bool halowStaAssocBssid(uint8_t out[6]) {
   portENTER_CRITICAL(&s_mux);

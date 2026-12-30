@@ -190,6 +190,13 @@ static void serialConsole() {
 #else
     } else if (cmd == "uplink" || cmd.startsWith("uplink ")) {   // several uplinks: status, use, test faults
       con.println(uplinksCommand(cmd.c_str() + 6));
+    } else if (cmd == "halowtest chip" || cmd == "halowtest chip restart") {   // tests a dead radio chip: the driver's health check; the limit of a station restart
+      if (cfg.halow.mode != HALOW_STA) con.println("ERR HaLow is not a client (STA)");
+      else {
+        con.println("OK resetting the radio chip without telling the driver");
+        con.flush();
+        if (!halowStaTestChip(cmd.endsWith(" restart"))) con.println("ERR the HaLow station is not running or held off");
+      }
     } else if (cmd == "halowtest stall") {   // tests the no-link ladder (netmgr.cpp halowDownCheck)
       enum mmwlan_status st = MMWLAN_SUCCESS;
       if (cfg.halow.mode != HALOW_STA) con.println("ERR HaLow is not a client (STA)");
