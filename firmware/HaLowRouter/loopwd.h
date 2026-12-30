@@ -16,5 +16,8 @@ enum LoopPhase : uint8_t { LP_NONE, LP_NET, LP_USBNET, LP_CLIENTS, LP_DHCPKEEP, 
 
 void loopWdBegin();                 // end of setup(): starts the watch
 void loopWdPhase(LoopPhase p);      // loop(): about to call module p (also feeds)
+// A call that should be over in seconds (a HaLow station restart with a dead radio chip never returns,
+// and the network stack stands still meanwhile): restart after s seconds instead; 0 = LOOPWD_S again.
+void loopWdLimit(uint32_t s);
 void loopWdFeed();                  // long work inside one module call: still alive
 const char *loopWdPhaseName(uint8_t p);

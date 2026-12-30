@@ -45,6 +45,7 @@
 #include "battery.h"
 #include "display.h"
 #include "netstats.h"
+#include "halow_log.h"
 #include "halow_sta.h"   // halowtest stall
 #include "mgmt.h"
 #include "cfgsafe.h"
@@ -293,6 +294,7 @@ void loop() {
   // each module is marked for the loop watchdog (loopwd.h): a call that never returns restarts the
   // unit after LOOPWD_S, with the module in sys.last_restart.where
   loopWdPhase(LP_NET);
+  halowLogLoop();
   netLoop();
   loopWdPhase(LP_USBNET);
   usbnetLoop();

@@ -9,9 +9,14 @@
 #include "mmipal.h"
 #include "logbuf.h"
 #include "memguard.h"
+#include "loopwd.h"
 
 #ifndef HLR_STA_QUIESCE_MS
 #define HLR_STA_QUIESCE_MS 200   // queued HaLow TX data drains before a station restart (Heltec)
+#endif
+
+#ifndef HLR_STA_RESTART_MAX_S
+#define HLR_STA_RESTART_MAX_S 20   // a station restart that takes longer never ends (Heltec)
 #endif
 
 static const uint32_t RETRY_MS = 10000;
@@ -88,6 +93,9 @@ static enum mmwlan_status restartSta(const char *what) {
   // MMOSAL assert and a restart ~25 s later). So no new data frames from here to the enable,
   // and the ones already queued get HLR_STA_QUIESCE_MS to reach the chip first.
   memguardTxHold(true);
+  // With a radio chip that no longer answers the calls below never return (bench, 2026-12-30: an RC32
+  // station under load), the network stack stands still with them, and only a restart helps.
+  loopWdLimit(HLR_STA_RESTART_MAX_S);
 #endif
   (void)mmwlan_scan_abort();   // one scan owner: a user scan in progress ends as TERMINATED
 #if !HLR_HALOW_MORSE
@@ -99,6 +107,7 @@ static enum mmwlan_status restartSta(const char *what) {
     logf("halow: %s: mmwlan_sta_disable returned %d", what, (int)st);
   st = enableNow(what);
 #if !HLR_HALOW_MORSE
+  loopWdLimit(0);
   memguardTxHold(false);
 #endif
   return st;

@@ -1164,6 +1164,11 @@ static void halowBegin() {
 
   HaLow.init(h.region);
   memguardHalowUp();
+  // A station's radio chip that stopped answering: the driver finds out by its health check and starts
+  // the chip again, connection included. Its default of 60-120 s is later than this firmware's own link
+  // check (40 s), whose re-association hangs on a dead chip. An AP cannot recover that way (the driver
+  // asserts), so it keeps the default.
+  if (h.mode == HALOW_STA) mmwlan_set_health_check_interval(10000, 15000);
   if (h.txPowerDbm) {
     // can only lower the power below the regulatory maximum; useful for short links
     // and bench setups where full power saturates the other radio's receiver
