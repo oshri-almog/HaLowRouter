@@ -10,11 +10,12 @@
     was on the Morse builds (XIAO).
   - **With a dead chip the unit hung.** The link check noticed after 40 s and re-associated, and that driver call never returned: the
     loop and the whole network stack stood still with it, USB and the web page included, until the loop watchdog restarted the unit
-    after 180 s. Now the driver checks a station's chip every 10 to 15 s (its default is 60 to 120 s) and restarts the unit when it is
-    dead, and a station restart that has not returned after 20 s does the same: back on HaLow in 20 to 30 s, tried by resetting the
-    chip on purpose.
+    after 180 s. Now the driver checks a station's chip every 15 s (its default is 90 s) and starts a dead one again; when that fails,
+    the unit restarts, and it does so too when a driver call has not returned after 20 s: back on HaLow in 20 to 30 s, tried by
+    resetting the chip on purpose. The BASE selector's crash guard counts such a restart.
 - **A unit moved from the USB uplink to another one took the USB link's fixed address along**, and never got online on HaLow, Wi-Fi or
-  Ethernet. The USB uplink's address belongs to that link: the other uplink keeps its own block (DHCP unless set).
+  Ethernet, also when it had no uplink in between. The USB uplink's address belongs to that link: the other uplink keeps its own
+  block (DHCP unless set).
 
 ### Added
 - **The HaLow driver's error messages are in the log** (`halow driver: E ... Failed to write page`), also those of the last moments

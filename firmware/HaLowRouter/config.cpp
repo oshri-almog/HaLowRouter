@@ -313,6 +313,16 @@ static bool usbUplinkUnused(const RouterConfig &c) {
   return c.usb.mode != USB_WAN && c.ul.order[WAN_IF_COUNT - 1] == WAN_USB && ulSame(c.ul.ifs[wanIdx(WAN_USB)], a);
 }
 
+// The legacy wan block of [b] is the USB uplink's: USB is the primary, or it was the last one before the unit
+// had no uplink (the block stays then).
+static bool wanBlockIsUsb(const RouterConfig &b) {
+  WanIf p = configWanIf(b);
+  if (p != WAN_NONE) return p == WAN_USB;
+  UlAddr a;
+  ulFromWan(a, b.wan);
+  return !b.wan.dhcp && ulSame(a, b.ul.ifs[wanIdx(WAN_USB)]);
+}
+
 // ---- several BASEs (a HaLow client pinned to one of the BASEs it lists) ----------
 
 static bool macIsZero(const uint8_t m[6]) { return !(m[0] | m[1] | m[2] | m[3] | m[4] | m[5]); }
@@ -1717,7 +1727,12 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
   // Old tools send only the legacy keys, meaning the primary.
   WanIf p = configWanIf(*c);
   if (ok && p != WAN_NONE && !ifsGiven[wanIdx(p)]) {
-    if (legacyGiven) ulFromWan(c->ul.ifs[wanIdx(p)], c->wan);
+    UlAddr l, lw;
+    ulFromWan(l, c->wan);
+    ulFromWan(lw, base.wan);
+    if (legacyGiven) {   // unless they are only the USB link's block handed back: that one stays USB's, see below
+      if (p == WAN_USB || !wanBlockIsUsb(base) || !ulSame(l, lw)) ulFromWan(c->ul.ifs[wanIdx(p)], c->wan);
+    }
     // a single-WAN config moved to another interface: its one address block moves along (not
     // when the old WAN stays on as a second uplink: it keeps that block, and two uplinks with
     // the same static address would be refused). Never onto the USB uplink: its network is the
@@ -1726,7 +1741,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     // a HaLow station with a phone link's fixed address never got online (1.10.2). A tool that makes USB the
     // uplink (SegAP) sends wan.ifs.usb along; without it USB keeps its own block.
     else if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1 && p != WAN_USB &&
-             configWanIf(base) != WAN_USB)
+             !wanBlockIsUsb(base))
       ulFromWan(c->ul.ifs[wanIdx(p)], base.wan);
   } else if (ok && p != WAN_NONE && legacyGiven && posted) {
     // Both given: a whole document (GET /api/config, a backup, the `config` output) carries the
@@ -1746,7 +1761,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     const UlAddr &uw = base.ul.ifs[wanIdx(p)];
     if (p != configWanIf(base) && configUplinks(base) <= 1 && configUplinks(*c) == 1 && ulSame(l, lw) &&
         ulSame(u, uw)) {
-      if (p != WAN_USB && configWanIf(base) != WAN_USB) u = lw;   // the one WAN moved, neither copy changed (USB's block stays USB's, as above)
+      if (p != WAN_USB && !wanBlockIsUsb(base)) u = lw;   // the one WAN moved, neither copy changed (USB's block stays USB's, as above)
     } else if (!ulSame(l, lw) && ulSame(u, uw)) {
       u = l;   // only the copy changed
     } else if (!ulSame(l, lw)) {   // both changed

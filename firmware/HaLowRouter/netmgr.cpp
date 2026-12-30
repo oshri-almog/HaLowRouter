@@ -38,6 +38,7 @@
 #include "memguard.h"
 #include "ipfrag.h"
 #include "halow_sta.h"
+#include "halow_log.h"
 #include "dnsproxy.h"
 #include "uplink_wrap.h"
 #include "uplinks.h"
@@ -1350,6 +1351,7 @@ extern "C" void __wrap_mmosal_impl_assert(void) {
   netRestartRecord(RST_HALOW_ASSERT);
   s_rstD1 = f ? f->fileid : 0;
   s_rstD2 = f ? f->line : 0;
+  halowLogLastWords();   // what the driver said before, if the loop is stuck and did not write it to the log
   logLastWords("halow: MMOSAL assert in the HaLow driver, restarting");
   __real_mmosal_impl_assert();
 }

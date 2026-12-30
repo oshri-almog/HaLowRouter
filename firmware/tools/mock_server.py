@@ -1735,11 +1735,14 @@ def apply_config(body):
     legacy_given = any(k in given for k in UL_KEYS)
     ul, old = uplinks(new), uplinks(CFG)
     p = ul[0] if ul else None
+    # the running config's legacy block is the USB uplink's, also after the unit had no uplink for a while (1.10.2)
+    from_usb = old[0] == "usb" if old else (not CFG["wan"]["dhcp"] and all(CFG["wan"][k] == CFG["wan"]["ifs"]["usb"][k] for k in UL_KEYS))
     if p and p not in ifs_given:
-        if legacy_given:   # old tools: the legacy keys address the primary
-            w["ifs"][p] = {k: w[k] for k in UL_KEYS}
+        if legacy_given:   # old tools: the legacy keys address the primary (not the USB link's block handed back)
+            if p == "usb" or not from_usb or any(w[k] != CFG["wan"][k] for k in UL_KEYS):
+                w["ifs"][p] = {k: w[k] for k in UL_KEYS}
         # a single WAN moved to another interface; never onto USB (the phone's subnet is its own)
-        elif p != (old[0] if old else None) and len(old) <= 1 and len(ul) == 1 and p != "usb":
+        elif p != (old[0] if old else None) and len(old) <= 1 and len(ul) == 1 and p != "usb" and not from_usb:
             w["ifs"][p] = {k: CFG["wan"][k] for k in UL_KEYS}
     elif p and legacy_given:
         # both given (a whole document): the legacy keys copy ifs[primary]. Against the running config,
@@ -1751,7 +1754,7 @@ def apply_config(body):
         u, uw = w["ifs"][p], CFG["wan"]["ifs"][p]
         if (p != (old[0] if old else None) and len(old) <= 1 and len(ul) == 1 and leg == was
                 and all(u[k] == uw[k] for k in UL_KEYS)):
-            if p != "usb":
+            if p != "usb" and not from_usb:
                 w["ifs"][p] = dict(was)   # the one WAN moved, neither copy changed (USB keeps its own)
         elif leg != was and all(u[k] == uw[k] for k in UL_KEYS):
             w["ifs"][p] = leg   # only the copy changed
