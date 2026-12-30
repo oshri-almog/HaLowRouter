@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.10.2 (2026-12-30)
+
+### Fixed
+- **A HaLow station stood still for more than 4 minutes, again and again, while it carried traffic** (bench: an RC32 station giving
+  an ESP32-P4 board internet over USB; at 5 dBm and at full power, every 5 to 10 minutes). Its radio chip stopped taking data, the link
+  check noticed after 40 s and re-associated, and that driver call never returned: the loop and the whole network stack stood still
+  with it, USB and the web page included, until the loop watchdog restarted the unit after 180 s. Now the driver checks the chip every
+  10 to 15 s in station mode (its default is 60 to 120 s), and a station restart that has not returned after 20 s restarts the unit.
+  With the same traffic 1.10.1 hung after 8 minutes; 1.10.2 ran 42 minutes, about 530 kB/s in every download, without a hang and without a
+  chip restart. A chip reset on purpose: back on HaLow in 20 to 30 s. An access point keeps the driver's default, as the driver cannot
+  bring an AP back by itself.
+- **A unit moved from the USB uplink to another one took the USB link's fixed address along**, and never got online on HaLow, Wi-Fi or
+  Ethernet. The USB uplink's address belongs to that link: the other uplink keeps its own block (DHCP unless set).
+
+### Added
+- **The HaLow driver's error messages are in the log** (`halow driver: E ... Failed to write page`), also those of the last moments
+  before a restart. They went to a serial port nobody reads while USB networking is on. Repeated ones are counted.
+- `mem.halow_chip_restarts` in the status: how often the driver has started its chip again.
+- Console `halowtest chip` and `halowtest chip restart`: the radio chip is reset without telling the driver, for testing both ways back.
+
 ## v1.10.1 (2026-12-23)
 
 ### Fixed
