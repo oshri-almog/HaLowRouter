@@ -32,8 +32,8 @@ your browser; **Reset demo** starts over.
   each link.
 - **USB:** the USB-C port as a network adapter for a PC or phone, or (RC32) a phone or PC as the unit's router, as
   [SegAP](https://github.com/oshri-almog/SegAP/wiki/RC32-HaLow-boards-on-USB) does.
-- **Options:** Ethernet (the W5500 hat or a W5100 module), a LoRa backup radio, a GPS hat with battery status, a TFT
-  display.
+- **Options:** Ethernet (the W5500 hat or a W5100 module), a LoRa backup radio, a GPS hat with battery status (or the
+  position from the device on USB), a TFT display.
 - **Admin:** online firmware updates (automatic if you like), backup and restore, remote admin off by default, and
   signed management by the SegAP management server, with changes and firmware that roll back by themselves.
 - **Web flasher:** flash from the browser, keeping the board's settings or filling in your own first; it never erases

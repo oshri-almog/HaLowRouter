@@ -807,3 +807,29 @@ access point with a phone as its uplink. Traffic: a Wi-Fi client of the P4 board
 - **Not run on hardware:** the two XIAO images; they build and pass every post-link check.
 
 App images (7754801, SHA-256): RC32 `cc5d31cd…b2e4` (2849408 B), XIAO `6f1f6cd8…108b` (2720032 B), XIAO Elecrow `d970351d…c4a6` (2720064 B).
+
+## 1.11.0: UDP NAT, position from the host, networks kept apart, blocked devices (1 Jan 2027)
+
+Rig: four RC32 boards. One has its USB network ("lan") on an ESP32-P4 board and HaLow as its uplink; two are HaLow and Wi-Fi
+access points on the USB of a SegAP device (ESP32-P4); one is a HaLow access point with a phone as its uplink.
+
+| Test | Result |
+|---|---|
+| Install: signed upload from the management server, through each board's host | all four boards back after 15 to 30 s with 1.11.0, kept after the confirm |
+| UDP NAT: 27 STUN requests at once out of one socket, through RC32, HaLow, RC32 | 27 of 27 answered, twice; also with 20 ms between the requests (1.10.2: 1 of 27) |
+| Load over the same path | 2.8 + 1.0 Mbit/s for 4 minutes |
+| Position from the host | shown on three boards, and gone again after it was cleared |
+| Networks kept apart: Wi-Fi and HaLow of one board | a ping from one to a device in the other: no answer; the internet works in both |
+| Blocked Wi-Fi device | thrown out at once, without a restart, and refused again each time it tried to come back |
+
+- **The released RC32 image is the one that ran on the four boards.**
+- **GPS hat:** an RC32 with the Heltec GPS hat found its receiver on GPIO 44 at 9600 baud and read more than 6000 sentences
+  without a checksum error. It saw no satellites (the receiver reported the antenna as open), so a position was not tested.
+- **Host tests** (`tests/host/run_host_tests.py`): TCP relay 7 of 7, networks kept apart 40 of 40, UDP NAT 108 of 108, web server's
+  parser 11 of 11. `check_validate_parity.js` 196 of 196, `clients_table_test.js` 8 groups, `flasher_test.js` 92 of 92,
+  `mgmt_ref.py selftest` passes.
+- **UI smoke** (`ui_smoke.py`, mock): 42 of 43. The one failure (bignet: the height of the Internet box) is there since 1.8.1.
+- **Not run on hardware:** 1.11 on the XIAO and on the XIAO with the Elecrow module (the images build and pass every post-link
+  check); the drop of packets with a forged source address, on LANs with NAT (host tests only); port forwards; a WebRTC call; a run of 24 hours.
+
+App images (4305968, SHA-256): RC32 `72e8c0d0…ede6` (2860736 B), XIAO `cfde1515…af4e` (2731472 B), XIAO Elecrow `d4ae8d44…0ef0` (2731504 B).
