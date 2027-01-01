@@ -1,5 +1,6 @@
 // The NAT for UDP (HaLowRouter/udpnat.h). Addresses are from the documentation ranges (RFC 5737) and 10.0.0.0/8.
 #include "udpnat.h"
+#include "lanfilter.h"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -103,10 +104,14 @@ static bool stays(uint32_t from, uint16_t fp, uint16_t op, uint32_t now) {   // 
 static bool sound() {
   const UdpNat &n = *t;
   int maps = 0, peers = 0, mFree = 0, pFree = 0, inH = 0, outH = 0, pH = 0, byMap = 0;
-  for (int c = 0; c < 2; c++) {
+  int shareMaps = 0, sharePeers = 0;
+  for (int l = 0; l < 2 * UDPNAT_SHARES; l++) {
+    int s = l / 2, c = l % 2;
+    if (!c) { shareMaps = maps; sharePeers = byMap; }
     uint16_t prev = UDPNAT_NIL;
-    for (uint16_t i = n.mapNew[c]; i != UDPNAT_NIL; prev = i, i = n.map[i].older) {
+    for (uint16_t i = n.mapNew[s][c]; i != UDPNAT_NIL; prev = i, i = n.map[i].older) {
       if (++maps > UDPNAT_MAPS || n.map[i].newer != prev || n.map[i].dns != c) return false;
+      if (n.map[i].share != s || udpNatShare(n.map[i].inIp) != s) return false;
       if (prev != UDPNAT_NIL && (int32_t)(n.map[prev].last - n.map[i].last) < 0) return false;   // in order of use
       int k = 0;
       uint16_t pp = UDPNAT_NIL;
@@ -115,14 +120,17 @@ static bool sound() {
       if (k != n.map[i].peers || n.map[i].peerEnd != pp) return false;
       byMap += k;
     }
-    if (n.mapOld[c] != prev) return false;
+    if (n.mapOld[s][c] != prev) return false;
+    if (c && (n.mapsOf[s] != maps - shareMaps || n.peersOf[s] != byMap - sharePeers)) return false;
   }
-  uint16_t prev = UDPNAT_NIL;
-  for (uint16_t i = n.peerNew; i != UDPNAT_NIL; prev = i, i = n.peer[i].older) {
-    if (++peers > UDPNAT_PEERS || n.peer[i].newer != prev) return false;
-    if (prev != UDPNAT_NIL && (int32_t)(n.peer[prev].last - n.peer[i].last) < 0) return false;
+  for (int s = 0; s < UDPNAT_SHARES; s++) {
+    uint16_t prev = UDPNAT_NIL;
+    for (uint16_t i = n.peerNew[s]; i != UDPNAT_NIL; prev = i, i = n.peer[i].older) {
+      if (++peers > UDPNAT_PEERS || n.peer[i].newer != prev || n.map[n.peer[i].map].share != s) return false;
+      if (prev != UDPNAT_NIL && (int32_t)(n.peer[prev].last - n.peer[i].last) < 0) return false;
+    }
+    if (n.peerOld[s] != prev) return false;
   }
-  if (n.peerOld != prev) return false;
   for (uint16_t i = n.mapFree; i != UDPNAT_NIL; i = n.map[i].older) if (++mFree > UDPNAT_MAPS) return false;
   for (uint16_t i = n.peerFree; i != UDPNAT_NIL; i = n.peer[i].next) if (++pFree > UDPNAT_PEERS) return false;
   std::set<uint16_t> ports;
@@ -251,6 +259,63 @@ static void full() {
   want("peers full", t->peers == UDPNAT_PEERS && t->peerFree == UDPNAT_NIL && sound());
   want("the first ones are strangers again, the last ones not", stays(host(0), 1, 3000, 9000) && gets(host(99), 1, (uint16_t)(3000 + M), A, (uint16_t)(3000 + M), 9000));
   want("a mapping without peers works on", send(A, 3000, host(0), 1, 9001) == 3000 && gets(host(0), 1, 3000, A, 3000, 9002) && sound());
+}
+
+// A busy device does not push out the others' mappings and hosts
+static void shares() {
+  const uint32_t C = ip(10, 1, 0, 22);
+  // A has a tunnel with a packet every 25 s, B opens `rate` sockets a second, C one now and then
+  for (int rate : {21, 100, 500}) {
+    fresh();
+    uint32_t now = 1000;
+    uint16_t sp = 0;
+    int lost = 0, lostC = 0;
+    for (int k = 0; k < 20; k++) {
+      send(A, 41641, host(1), 41641, now);
+      send(C, (uint16_t)(6000 + k), host(3), 443, now);
+      for (int i = 1; i <= 25 * rate; i++) send(B, (uint16_t)(1024 + sp++ % 60000), host(2), 443, now + (uint32_t)(i * 1000 / rate));
+      now += 25000;
+      lost += !gets(host(1), 41641, 41641, A, 41641, now);
+      uint16_t c = udpNatFindIn(*t, C, (uint16_t)(6000 + k));
+      lostC += c == UDPNAT_NIL || !gets(host(3), 443, t->map[c].outPort, C, (uint16_t)(6000 + k), now);
+      udpNatSweep(*t, now);
+    }
+    want("a silent tunnel stays beside a device that opens many sockets", lost == 0 && lostC == 0 && t->evicted > 1000);
+    want("sound", sound());
+  }
+  // hosts: 17 sockets of B with 128 each
+  fresh();
+  send(A, 41641, host(1), 1, 1);
+  for (int s = 0; s < 17; s++)
+    for (int i = 0; i < 128; i++) send(B, (uint16_t)(7000 + s), ip(198, 51, 100, i), 1, (uint32_t)(2 + s * 128 + i));
+  want("nor its hosts", t->peers == UDPNAT_PEERS && gets(host(1), 1, 41641, A, 41641, 5000) && stays(ip(198, 51, 100, 0), 1, 7000, 5000) && sound());
+  want("a new device gets in beside it", send(C, 6000, host(2), 1, 5001) == 6000 && gets(host(2), 1, 6000, C, 6000, 5002) && t->peers == UDPNAT_PEERS && sound());
+  // one address alone (a router behind this one) may use the whole table
+  fresh();
+  for (int i = 0; i < UDPNAT_MAPS; i++) send(A, (uint16_t)(2000 + i), host(i % 200), 443, 10);
+  want("a device on its own gets all of it", t->maps == UDPNAT_MAPS && t->evicted == 0);
+  // a second one that wants as much gets half
+  for (int i = 0; i < 2 * UDPNAT_MAPS; i++) send(B, (uint16_t)(2000 + i), host(1), 443, 20u + i);
+  want("two that want all of it share", t->mapsOf[udpNatShare(A)] >= UDPNAT_MAPS / 2 - 1 && t->mapsOf[udpNatShare(B)] >= UDPNAT_MAPS / 2 - 1 && sound());
+  std::set<uint8_t> in24;
+  for (int i = 0; i < UDPNAT_SHARES; i++) in24.insert(udpNatShare(ip(10, 1, 0, 100 + i)));
+  want("neighbours have shares of their own", in24.size() == UDPNAT_SHARES);
+}
+
+// The two filters as udpnat.cpp uses them: a device in an isolated LAN names the address of a device in another LAN as
+// its source, to open that one's port to an outside host
+static void forged() {
+  fresh();
+  const uint32_t home = ip(10, 1, 0, 1), guests = ip(10, 1, 1, 1), M = ip(255, 255, 255, 0), G = ip(10, 1, 1, 50);
+  LanNet l[2] = {{true, false, home, M}, {true, true, guests, M}};
+  auto lan = [&](uint32_t src, uint16_t sp) {   // from the guests' LAN to host(9): the outer port, 0 = dropped
+    Pkt p = udp(src, sp, host(9), 4444);
+    if (lanFilterDrop(l, 2, 1, false, p.dst(), p.b.data(), p.b.size(), 0) || !lanSourceOk(p.src(), guests, M)) return (uint16_t)0;
+    return out(p, 1000) == UDPNAT_DONE ? p.sport() : (uint16_t)0;
+  };
+  want("a forged source makes no mapping", lan(A, 161) == 0 && t->maps == 0 && stays(host(9), 5555, 161, 1001));
+  want("nor the router's own address", lan(guests, 5356) == 0 && lan(home, 5356) == 0 && t->maps == 0);
+  want("the device's own one does", lan(G, 161) == 161 && gets(host(9), 5555, 161, G, 161, 1002));
 }
 
 static void uplinks() {
@@ -405,6 +470,8 @@ int main() {
   timeouts(0xFFFFFFFFu - 1000);                 // the clock wraps within the first second
   timeouts(0u - UDPNAT_IDLE_MS);                // and at the time-out
   full();
+  shares();
+  forged();
   uplinks();
   checksums();
   odd();

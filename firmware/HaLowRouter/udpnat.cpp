@@ -8,11 +8,14 @@
 //    the incoming one (a LAN) has NAT on. Packets between two LANs with NAT, and answers on their way into a LAN,
 //    never get here.
 // Both conditions stay as they were. TCP and ping go on to the library, UDP too while there is no room for the table.
+// New for all of them: what comes from a LAN with a source address that is not of this LAN is dropped (lanfilter.h
+// lanSourceOk), before either NAT makes a way back for it.
 //
 // ip4_input is called from the tcpip thread only (the library has no core locking: tcpip_input queues every frame for
 // it), and so is the sweep timer. So there are no locks; the status reads plain counters.
 #include "halow_if.h"   // must be the first include (lwIP struct layout)
 #include "udpnat.h"
+#include "lanfilter.h"
 #include "config.h"
 #include "logbuf.h"
 #include <esp_heap_caps.h>
@@ -31,6 +34,7 @@
 
 static UdpNat *volatile s_nat = nullptr;      // PSRAM, made with the first UDP packet that needs it, kept
 static volatile uint32_t s_nomem = 0;
+static volatile uint32_t s_badsrc = 0;
 
 static void sweepT(void *) {
   udpNatSweep(*s_nat, sys_now());
@@ -71,6 +75,10 @@ extern "C" err_t __real_ip_napt_forward(struct pbuf *p, struct ip_hdr *iphdr, st
 extern "C" void __real_ip_napt_recv(struct pbuf *p, struct ip_hdr *iphdr);
 
 extern "C" err_t __wrap_ip_napt_forward(struct pbuf *p, struct ip_hdr *iphdr, struct netif *inp, struct netif *outp) {
+  if (inp->napt && !lanSourceOk(iphdr->src.addr, ip4_addr_get_u32(netif_ip4_addr(inp)), ip4_addr_get_u32(netif_ip4_netmask(inp)))) {
+    s_badsrc = s_badsrc + 1;
+    return ERR_RTE;
+  }
   if (IPH_PROTO(iphdr) != IP_PROTO_UDP || !inp->napt || !natReady()) return __real_ip_napt_forward(p, iphdr, inp, outp);
   // iphdr is p->payload. Not ERR_OK: ip4_forward drops the packet.
   return udpNatOut(*s_nat, (uint8_t *)iphdr, p->len, ip4_addr_get_u32(netif_ip4_addr(outp)), sys_now(), ownPort, esp_random) ==
@@ -99,5 +107,6 @@ void udpnatJson(cJSON *o) {
   cJSON_AddNumberToObject(o, "expired", t ? t->expired : 0);
   cJSON_AddNumberToObject(o, "evicted", t ? t->evicted : 0);
   cJSON_AddNumberToObject(o, "drop_noport", t ? t->noport : 0);
+  cJSON_AddNumberToObject(o, "drop_source", s_badsrc);   // all protocols
   cJSON_AddNumberToObject(o, "no_mem", s_nomem);
 }

@@ -18,6 +18,15 @@ struct LanNet {
 // The router's own sockets use local ports from here (lwIP's UDP_LOCAL_PORT_RANGE_START)
 #define LANFILTER_EPHEMERAL 0xC000
 
+// Is src the address of a device of a LAN (the router's address and the mask there)? The NAT (udpnat.cpp) takes packets
+// with such a source only. With any other one, a device could open a port of a device in another LAN, or of the router,
+// to an outside host: the NAT makes the way back for the source address that the packet names. The router has no routes into
+// a LAN but its own subnet, so an answer to another source could not come back anyway (but for a device that is in two LANs
+// and sends with one's address over the other).
+static inline bool lanSourceOk(uint32_t src, uint32_t ip, uint32_t mask) {
+  return ((src ^ ip) & mask) == 0 && src != ip && (src & ~mask) != 0 && (src | mask) != 0xFFFFFFFFu;   // not the network, the broadcast
+}
+
 // A packet from an isolated LAN to the router itself: h = the IPv4 header and what follows, n bytes of it.
 // keepUdp: one more UDP port the router needs there (the mesh gateways' announcements), 0 = none
 static inline bool lanFilterOwnOk(const uint8_t *h, size_t n, uint16_t keepUdp) {

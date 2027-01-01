@@ -167,18 +167,25 @@ TCP, but not for UDP, where one socket talks to many hosts, and its UDP entries 
   sockets.
 - **Limits:** 512 mappings, 2048 outside hosts in all and 128 for one mapping (the least recently used one gives way). A
   mapping and each of its hosts time out after 5 minutes without a packet in either direction, a mapping that only asked
-  DNS servers after 30 s. With a full table, the mapping that would time out first goes. 62 KB of PSRAM, allocated when the
+  DNS servers after 30 s. With a full table, the inner device that holds the most gives way, with the mapping of its own that
+  would time out first (the same for the hosts), so one busy device does not push out the silent tunnel of another. Devices
+  are counted in 128 shares by address: neighbours in a subnet have different ones. 64 KB of PSRAM, allocated when the
   first UDP packet is translated; without room there, UDP goes through the library's NAT as before (`no_mem`).
 - **Failover:** the mappings stay, so a device keeps its outer port and its packets leave with the new uplink's address at
   once. The other side sees a new address, as with any change of the connection.
+- **Source addresses:** for every protocol, a packet from a LAN with NAT must have a source address of that LAN's subnet (not
+  the router's own one); any other is dropped (`lanSourceOk` in `lanfilter.h`). The NAT makes the way back for the address that
+  a packet names, so a forged one would open a port of a device in another LAN, also from a LAN that is kept apart. Within one
+  LAN, a device can still use the address of its neighbour.
 - **Fragments** arrive as whole datagrams (`ipfrag.cpp`, up to 16 KB). The pieces of a bigger one all get the uplink's
   address on the way out; on the way in they are dropped.
 - **Not done:** ICMP errors about a UDP packet (port unreachable, fragmentation needed) don't reach the inner device, and a
-  device can't reach another one of its LAN by the router's outer address. Both as before.
+  device can't reach another one of its LAN by the router's outer address. When a socket of the router's own takes a random
+  port that a mapping already has, and asks the same host, the answer goes to the inner device (rare). All as before.
 
 Status `udpnat`: `active` (the table exists), `mappings`, `peers` and their limits, `idle_s`, packets `out` and `in`, `created`,
 `port_changed` (the source port was taken), `refused` (packets for a mapping from a host it never wrote to), `expired`,
-`evicted` (the table was full), `drop_noport`, `no_mem`.
+`evicted` (the table was full), `drop_noport`, `drop_source` (all protocols: the source address is not of the LAN), `no_mem`.
 
 ## Client list and sharing protocol
 

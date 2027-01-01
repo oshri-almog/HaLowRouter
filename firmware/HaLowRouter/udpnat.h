@@ -15,8 +15,12 @@
 // another port is known by its address only, and could not be reached otherwise. Endpoint-independent filtering would
 // let every stranger on the uplink in, which the library never did; hole punching does not need it, as both sides send.
 //
-// Every step is a hash lookup or the end of a list, also when the tables are full. The lists are in order of use, so
-// the oldest entry is always the last one. Used by one task only (tcpip): no locks.
+// Full tables: the inner device that holds the most gives way, with its own oldest entry. So one device that opens
+// hundreds of sockets (a scanner, file sharing) does not push out the silent tunnel of another one. A device on its own,
+// or a whole network behind one address, may use all of it.
+//
+// Every step is a hash lookup or the end of a list; only a full table adds one look at the 128 counts of the devices. The
+// lists are in order of use, so the oldest entry is always the last one. Used by one task only (tcpip): no locks.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -25,6 +29,7 @@
 #define UDPNAT_MAPS 512            // mappings (inner address and port)
 #define UDPNAT_PEERS 2048          // outside addresses, all mappings together
 #define UDPNAT_MAP_PEERS 128       // outside addresses of one mapping: the least recently used one gives way
+#define UDPNAT_SHARES 128          // inner devices are counted by address in so many shares (a power of 2)
 #define UDPNAT_IDLE_MS 300000u     // without traffic (RFC 4787: 2 minutes at least, 5 recommended)
 #define UDPNAT_DNS_IDLE_MS 30000u  // a mapping that only ever asked port 53
 #define UDPNAT_PORT_FIRST 49152    // outer ports when the source port is taken: the library's range
@@ -41,10 +46,11 @@ struct UdpNatMap {
   uint32_t last;
   uint16_t inPort, outPort;
   uint16_t inNext, outNext;  // hash chains
-  uint16_t newer, older;     // the class's list; `older` also links the free ones
+  uint16_t newer, older;     // the list of its share and class; `older` also links the free ones
   uint16_t peer, peerEnd;    // its peers, last used first
   uint8_t peers;
   uint8_t dns;               // class: 1 = only port 53 so far
+  uint8_t share;             // of the inner address
 };
 
 struct UdpNatPeer {
@@ -52,7 +58,7 @@ struct UdpNatPeer {
   uint32_t last;
   uint16_t map;
   uint16_t next;             // hash chain; also links the free ones
-  uint16_t newer, older;     // all peers
+  uint16_t newer, older;     // the share's peers
   uint16_t mNewer, mOlder;   // the mapping's peers
 };
 
@@ -60,15 +66,16 @@ struct UdpNat {
   UdpNatMap map[UDPNAT_MAPS];
   UdpNatPeer peer[UDPNAT_PEERS];
   uint16_t inHash[UDPNAT_MAP_HASH], outHash[UDPNAT_MAP_HASH], peerHash[UDPNAT_PEER_HASH];
-  uint16_t mapNew[2], mapOld[2], mapFree;   // [0] = normal, [1] = DNS
-  uint16_t peerNew, peerOld, peerFree;
+  uint16_t mapNew[UDPNAT_SHARES][2], mapOld[UDPNAT_SHARES][2], mapFree;   // [0] = normal, [1] = DNS
+  uint16_t peerNew[UDPNAT_SHARES], peerOld[UDPNAT_SHARES], peerFree;
+  uint16_t mapsOf[UDPNAT_SHARES], peersOf[UDPNAT_SHARES];
   uint16_t maps, peers;
   uint32_t seed;             // so that nobody can aim at one hash chain
   // counters
   uint32_t out, in, created, moved, refused, expired, evicted, noport;
 };
 
-static_assert(UDPNAT_MAP_PEERS < 256 && UDPNAT_PEERS < UDPNAT_NIL && UDPNAT_MAPS < UDPNAT_NIL, "index types");
+static_assert(UDPNAT_MAP_PEERS < 256 && UDPNAT_SHARES <= 256 && UDPNAT_PEERS < UDPNAT_NIL && UDPNAT_MAPS < UDPNAT_NIL, "index types");
 
 // ---------------------------------------------------------------- bytes and checksums
 
@@ -112,6 +119,18 @@ static inline uint16_t *udpNatInHead(UdpNat &t, uint32_t ip, uint16_t port) { re
 static inline uint16_t *udpNatOutHead(UdpNat &t, uint16_t port) { return &t.outHash[udpNatMix(t, port, 0) & (UDPNAT_MAP_HASH - 1)]; }
 static inline uint16_t *udpNatPeerHead(UdpNat &t, uint16_t m, uint32_t ip) { return &t.peerHash[udpNatMix(t, ip, m) & (UDPNAT_PEER_HASH - 1)]; }
 
+// Neighbours in a subnet (a DHCP pool) get different shares
+static inline uint8_t udpNatShare(uint32_t ip) {
+  uint8_t b[4];
+  memcpy(b, &ip, 4);
+  return (uint8_t)((b[3] + b[2] * 37u) & (UDPNAT_SHARES - 1));
+}
+static inline int udpNatMost(const uint16_t *of) {
+  int s = 0;
+  for (int i = 1; i < UDPNAT_SHARES; i++) if (of[i] > of[s]) s = i;
+  return s;
+}
+
 static inline void udpNatInit(UdpNat &t, uint32_t seed) {
   memset(&t, 0, sizeof(t));
   memset(t.inHash, 0xFF, sizeof(t.inHash));
@@ -119,29 +138,31 @@ static inline void udpNatInit(UdpNat &t, uint32_t seed) {
   memset(t.peerHash, 0xFF, sizeof(t.peerHash));
   for (int i = 0; i < UDPNAT_MAPS; i++) t.map[i].older = (uint16_t)(i + 1 < UDPNAT_MAPS ? i + 1 : UDPNAT_NIL);
   for (int i = 0; i < UDPNAT_PEERS; i++) t.peer[i].next = (uint16_t)(i + 1 < UDPNAT_PEERS ? i + 1 : UDPNAT_NIL);
-  t.mapNew[0] = t.mapNew[1] = t.mapOld[0] = t.mapOld[1] = UDPNAT_NIL;
-  t.peerNew = t.peerOld = UDPNAT_NIL;
+  memset(t.mapNew, 0xFF, sizeof(t.mapNew));
+  memset(t.mapOld, 0xFF, sizeof(t.mapOld));
+  memset(t.peerNew, 0xFF, sizeof(t.peerNew));
+  memset(t.peerOld, 0xFF, sizeof(t.peerOld));
   t.seed = seed;
 }
 
 static inline void udpNatMapOut(UdpNat &t, uint16_t i) {   // out of its list
   UdpNatMap &m = t.map[i];
-  if (m.newer != UDPNAT_NIL) t.map[m.newer].older = m.older; else t.mapNew[m.dns] = m.older;
-  if (m.older != UDPNAT_NIL) t.map[m.older].newer = m.newer; else t.mapOld[m.dns] = m.newer;
+  if (m.newer != UDPNAT_NIL) t.map[m.newer].older = m.older; else t.mapNew[m.share][m.dns] = m.older;
+  if (m.older != UDPNAT_NIL) t.map[m.older].newer = m.newer; else t.mapOld[m.share][m.dns] = m.newer;
 }
 static inline void udpNatMapFront(UdpNat &t, uint16_t i) {   // into its list, as the newest
   UdpNatMap &m = t.map[i];
   m.newer = UDPNAT_NIL;
-  m.older = t.mapNew[m.dns];
-  if (m.older != UDPNAT_NIL) t.map[m.older].newer = i; else t.mapOld[m.dns] = i;
-  t.mapNew[m.dns] = i;
+  m.older = t.mapNew[m.share][m.dns];
+  if (m.older != UDPNAT_NIL) t.map[m.older].newer = i; else t.mapOld[m.share][m.dns] = i;
+  t.mapNew[m.share][m.dns] = i;
 }
 
 static inline void udpNatPeerListOut(UdpNat &t, uint16_t i) {
   UdpNatPeer &p = t.peer[i];
   UdpNatMap &m = t.map[p.map];
-  if (p.newer != UDPNAT_NIL) t.peer[p.newer].older = p.older; else t.peerNew = p.older;
-  if (p.older != UDPNAT_NIL) t.peer[p.older].newer = p.newer; else t.peerOld = p.newer;
+  if (p.newer != UDPNAT_NIL) t.peer[p.newer].older = p.older; else t.peerNew[m.share] = p.older;
+  if (p.older != UDPNAT_NIL) t.peer[p.older].newer = p.newer; else t.peerOld[m.share] = p.newer;
   if (p.mNewer != UDPNAT_NIL) t.peer[p.mNewer].mOlder = p.mOlder; else m.peer = p.mOlder;
   if (p.mOlder != UDPNAT_NIL) t.peer[p.mOlder].mNewer = p.mNewer; else m.peerEnd = p.mNewer;
 }
@@ -149,9 +170,9 @@ static inline void udpNatPeerListFront(UdpNat &t, uint16_t i) {
   UdpNatPeer &p = t.peer[i];
   UdpNatMap &m = t.map[p.map];
   p.newer = p.mNewer = UDPNAT_NIL;
-  p.older = t.peerNew;
-  if (p.older != UDPNAT_NIL) t.peer[p.older].newer = i; else t.peerOld = i;
-  t.peerNew = i;
+  p.older = t.peerNew[m.share];
+  if (p.older != UDPNAT_NIL) t.peer[p.older].newer = i; else t.peerOld[m.share] = i;
+  t.peerNew[m.share] = i;
   p.mOlder = m.peer;
   if (p.mOlder != UDPNAT_NIL) t.peer[p.mOlder].mNewer = i; else m.peerEnd = i;
   m.peer = i;
@@ -164,6 +185,7 @@ static inline void udpNatPeerFree(UdpNat &t, uint16_t i) {
   while (*l != i) l = &t.peer[*l].next;
   *l = p.next;
   t.map[p.map].peers--;
+  t.peersOf[t.map[p.map].share]--;
   p.next = t.peerFree;
   t.peerFree = i;
   t.peers--;
@@ -179,6 +201,7 @@ static inline void udpNatMapFree(UdpNat &t, uint16_t i) {
   l = udpNatOutHead(t, m.outPort);
   while (*l != i) l = &t.map[*l].outNext;
   *l = m.outNext;
+  t.mapsOf[m.share]--;
   m.older = t.mapFree;
   t.mapFree = i;
   t.maps--;
@@ -189,12 +212,12 @@ static inline uint32_t udpNatIdleMs(const UdpNatMap &m) { return m.dns ? UDPNAT_
 // Lets go what timed out. Every few seconds (an entry must not get older than the clock's 49 days). The lists are in
 // order of use, so this looks at the ends only.
 static inline void udpNatSweep(UdpNat &t, uint32_t now) {
-  for (int c = 0; c < 2; c++)
-    while (t.mapOld[c] != UDPNAT_NIL && now - t.map[t.mapOld[c]].last >= udpNatIdleMs(t.map[t.mapOld[c]])) {
-      udpNatMapFree(t, t.mapOld[c]);
-      t.expired++;
-    }
-  while (t.peerOld != UDPNAT_NIL && now - t.peer[t.peerOld].last >= UDPNAT_IDLE_MS) udpNatPeerFree(t, t.peerOld);
+  for (int s = 0; s < UDPNAT_SHARES; s++) {
+    for (int c = 0; c < 2; c++)
+      for (uint16_t i; (i = t.mapOld[s][c]) != UDPNAT_NIL && now - t.map[i].last >= udpNatIdleMs(t.map[i]); t.expired++)
+        udpNatMapFree(t, i);
+    for (uint16_t i; (i = t.peerOld[s]) != UDPNAT_NIL && now - t.peer[i].last >= UDPNAT_IDLE_MS;) udpNatPeerFree(t, i);
+  }
 }
 
 static inline uint16_t udpNatFindIn(UdpNat &t, uint32_t ip, uint16_t port) {
@@ -214,9 +237,10 @@ static inline uint16_t udpNatFindPeer(UdpNat &t, uint16_t m, uint32_t ip) {
 }
 
 static inline void udpNatUse(UdpNat &t, uint16_t m, uint16_t p, uint32_t now) {
-  if (t.mapNew[t.map[m].dns] != m) { udpNatMapOut(t, m); udpNatMapFront(t, m); }
+  uint8_t s = t.map[m].share;
+  if (t.mapNew[s][t.map[m].dns] != m) { udpNatMapOut(t, m); udpNatMapFront(t, m); }
   t.map[m].last = now;
-  if (t.peerNew != p) { udpNatPeerListOut(t, p); udpNatPeerListFront(t, p); }
+  if (t.peerNew[s] != p) { udpNatPeerListOut(t, p); udpNatPeerListFront(t, p); }
   t.peer[p].last = now;
 }
 
@@ -268,8 +292,9 @@ static inline UdpNatResult udpNatOut(UdpNat &t, uint8_t *h, size_t n, uint32_t o
   }
   if (i == UDPNAT_NIL) {
     if (t.mapFree == UDPNAT_NIL) {
-      // full: the one that would time out first gives way, so an old DNS question before a silent tunnel
-      uint16_t a = t.mapOld[0], b = t.mapOld[1];
+      // full: of the device with the most, the one that would time out first, so an old DNS question before a silent tunnel
+      int s = udpNatMost(t.mapsOf);
+      uint16_t a = t.mapOld[s][0], b = t.mapOld[s][1];
       if (a == UDPNAT_NIL ||
           (b != UDPNAT_NIL && (int32_t)(t.map[b].last + UDPNAT_DNS_IDLE_MS - (t.map[a].last + UDPNAT_IDLE_MS)) < 0)) a = b;
       udpNatMapFree(t, a);
@@ -286,11 +311,13 @@ static inline UdpNatResult udpNatOut(UdpNat &t, uint8_t *h, size_t n, uint32_t o
     m.peer = m.peerEnd = UDPNAT_NIL;
     m.peers = 0;
     m.dns = dns;
+    m.share = udpNatShare(src);
     uint16_t *l = udpNatInHead(t, src, sport);
     m.inNext = *l; *l = i;
     l = udpNatOutHead(t, port);
     m.outNext = *l; *l = i;
     udpNatMapFront(t, i);
+    t.mapsOf[m.share]++;
     t.maps++;
     t.created++;
     if (port != sport) t.moved++;
@@ -304,7 +331,7 @@ static inline UdpNatResult udpNatOut(UdpNat &t, uint8_t *h, size_t n, uint32_t o
   uint16_t p = udpNatFindPeer(t, i, dst);
   if (p == UDPNAT_NIL) {
     if (m.peers >= UDPNAT_MAP_PEERS) udpNatPeerFree(t, m.peerEnd);
-    else if (t.peerFree == UDPNAT_NIL) udpNatPeerFree(t, t.peerOld);
+    else if (t.peerFree == UDPNAT_NIL) udpNatPeerFree(t, t.peerOld[udpNatMost(t.peersOf)]);
     p = t.peerFree;
     UdpNatPeer &q = t.peer[p];
     t.peerFree = q.next;
@@ -314,6 +341,7 @@ static inline UdpNatResult udpNatOut(UdpNat &t, uint8_t *h, size_t n, uint32_t o
     q.next = *l; *l = p;
     udpNatPeerListFront(t, p);
     m.peers++;
+    t.peersOf[m.share]++;
     t.peers++;
   }
   udpNatUse(t, i, p, now);

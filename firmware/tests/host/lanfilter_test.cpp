@@ -65,6 +65,20 @@ int main() {
   want("a cut header", own(1, pkt(UDP, 53, 0, 0, 5, 22)), true);
   want("a cut TCP header", own(1, pkt(TCP, 80, SYN, 0, 5, 30)), true);
   want("web page from a LAN that is not isolated", own(2, pkt(TCP, 80, SYN)), false);
+
+  // what the NAT takes from a LAN: the sources of that LAN only
+  auto src = [&](uint32_t s, uint32_t r, uint32_t m) { return !lanSourceOk(s, r, m); };
+  const uint32_t R = ip(10, 192, 10, 1), M26 = ip(255, 255, 255, 192);
+  want("a device of the LAN", src(ip(10, 192, 10, 20), R, M26), false);
+  want("the first and the last address", src(ip(10, 192, 10, 2), R, M26) || src(ip(10, 192, 10, 62), R, M26), false);
+  want("the source of a device in another LAN", src(ip(10, 192, 9, 20), R, M26), true);
+  want("just outside the mask", src(ip(10, 192, 10, 64), R, M26), true);
+  want("an outside address", src(ip(203, 0, 113, 9), R, M26), true);
+  want("the router's own address", src(R, R, M26), true);
+  want("the network's address", src(ip(10, 192, 10, 0), R, M26), true);
+  want("the broadcast address", src(ip(10, 192, 10, 63), R, M26), true);
+  want("0.0.0.0", src(0, R, M26), true);
+  want("a big LAN", src(ip(172, 16, 255, 0), ip(172, 16, 0, 1), ip(255, 240, 0, 0)), false);
   printf("%s: %d/%d checks\n", bad ? "FAILED" : "ok", count - bad, count);
   return bad != 0;
 }
