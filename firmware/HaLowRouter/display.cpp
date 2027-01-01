@@ -567,11 +567,13 @@ ITEM(iGps) {
   else line(c, it.label, String("no fix (") + (int)num(g, "sats_view") + " in view)", C_WARN);
 }
 ITEM(iGpsPos) {
-  cJSON *g = S("gps");
+  cJSON *g = S("gps"), *h = cJSON_GetObjectItem(g, "host");   // without a fix: the host's position, marked "h"
+  bool host = !flag(g, "fix") && cJSON_IsObject(h);
+  if (host) g = h;
   if (!has(g, "lat")) { off(c, it.label, "no position"); return; }
   char b[32];
-  snprintf(b, sizeof(b), "%.5f,%.5f", num(g, "lat"), num(g, "lon"));
-  line(c, it.label, b, flag(g, "fix") ? C_FG : C_DIM);
+  snprintf(b, sizeof(b), "%.5f,%.5f%s", num(g, "lat"), num(g, "lon"), host ? " h" : "");
+  line(c, it.label, b, host || flag(g, "fix") ? C_FG : C_DIM);
 }
 ITEM(iGpsAlt) { cJSON *g = S("gps"); if (!has(g, "alt_m")) off(c, it.label, "-"); else line(c, it.label, String((int)num(g, "alt_m")) + " m"); }
 ITEM(iGpsSpeed) {

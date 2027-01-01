@@ -534,7 +534,7 @@ static void handleConfigPost() {
     return;
   }
   // Saved to flash only; the running config changes at the reboot below
-  // (apply=0: saved now, applied at the next reboot). A change of halow.ap_isolate alone
+  // (apply=0: saved now, applied at the next reboot). A change of halow.ap_isolate or wifi.blocked alone
   // applies at once, without the reboot (configSaveJson).
   bool live = false;
   String prev, prevRev = configSavedRev();
@@ -1086,6 +1086,13 @@ void webBegin() {
     if (!checkPost()) return;
     if (gpsProbe()) sendJson("{\"ok\":true}");
     else sendErr("GPS is off (gps.enabled)", 409);
+  });
+  server.on("/api/gps/position", HTTP_POST, [] {   // from the host: the SegAP device on our USB, a script on a LAN
+    if (!checkPost()) return;
+    if (!trustedCaller()) { sendErr("needs a LAN connection or a signed request", 403); return; }
+    String err;
+    if (gpsHostSet(server.arg("plain").c_str(), err)) sendJson("{\"ok\":true}");
+    else sendErr(err);
   });
   // TFT display: the item catalog for the page editor, and commands ({"cmd":"next" | "page 2" | "test" | "wake" | "sleep"})
   server.on("/api/display/items", HTTP_GET, [] { if (checkAuth()) sendJson(displayItemsJson()); });

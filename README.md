@@ -25,8 +25,9 @@ your browser; **Reset demo** starts over.
   phone or PC on USB; on the RC32, up to 4 uplinks at once with probes, failover and failback.
 - **Wi-Fi HaLow:** access point, client, 802.11s mesh gateway or mesh point, 9 regions, 1/2/4/8 MHz, WPA3-SAE; a
   remote can fail over between up to 4 base stations, and a mesh can have up to 4 gateways.
-- **Routed LANs:** every other interface is a LAN with its own subnet, DHCP and NAT; port forwarding, a DNS proxy with
-  local names, mDNS and NTP.
+- **Routed LANs:** every other interface is a LAN with its own subnet, DHCP and NAT; a LAN for guests or cameras can be
+  kept apart from the others, and the 2.4 GHz access point can block devices; port forwarding, a DNS proxy with local
+  names, mDNS and NTP.
 - **A network-wide client list and map:** every unit lists every device in the network, with the signal and ping of
   each link.
 - **USB:** the USB-C port as a network adapter for a PC or phone, or (RC32) a phone or PC as the unit's router, as

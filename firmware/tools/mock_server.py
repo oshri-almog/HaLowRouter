@@ -92,7 +92,7 @@ MESH = None   # --mesh: "gw" or "point"
 MESH_CONFLICT = False   # --mesh-conflict
 USB_WAN = False   # --usb-wan
 ADMIN_PASS = ["admin"]   # the running admin password (GET /api/config hides it): the factory one until changed
-FW = "1.10.2"
+FW = "1.11.0"
 MGMT_WORLD = False   # --mgmt
 # signed management (mgmt.cpp): paired or not, and a change waiting for its confirm (cfgsafe.cpp)
 MGMT = {"paired": False, "kid": None, "auth_fail": 0, "armed": 0.0, "pending": None, "rev": "3f9a1c0d5b7e2a64"}
@@ -106,11 +106,13 @@ CAPS = {
     "rc32": {"halow_modes": ["off", "ap", "sta", "mesh_gw", "mesh_point"], "regions": None, "wifi": True,
              "eth": True, "halow_scan": True, "max_uplinks": 4, "halow_bases": 4, "halow_scan_async": True,
              "mesh_gw_max": 4, "lora": True, "lora_chip": "LR2021", "gps": True, "usb_modes": ["off", "lan", "wan"],
+             "gps_set": True, "lan_isolate": True, "wifi_blocked": True,
              "mgmt": {"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
                       "fw_verify": True, "tunnel": True, "ota": True}},
     "xiao": {"halow_modes": ["off", "sta"], "regions": ["US", "CA", "AU"], "wifi": False, "eth": False,
              "halow_scan": True, "max_uplinks": 1, "halow_bases": 4, "halow_scan_async": True, "mesh_gw_max": 0,
              "lora": True, "lora_chip": "SX1262", "gps": True, "usb_modes": ["off", "lan"],
+             "gps_set": True, "lan_isolate": True, "wifi_blocked": False,
              "mgmt": {"api": 1, "sign": True, "enc": True, "confirm": True, "check": True, "rev": True, "mask": True,
                       "fw_verify": True, "tunnel": True, "ota": True}},
 }
@@ -127,7 +129,7 @@ def caps():
 
 def lan(net, nat=True):
     return {"ip": f"192.168.{net}.1", "mask": "255.255.255.0", "dhcp": True, "dhcp_start": f"192.168.{net}.100",
-            "dhcp_end": f"192.168.{net}.199", "lease_min": 120, "nat": nat}
+            "dhcp_end": f"192.168.{net}.199", "lease_min": 120, "nat": nat, "isolate": False}
 
 
 # the sample units' factory MACs (ESP_MAC_WIFI_STA, as docs/demo/hlr-status.js)
@@ -167,7 +169,7 @@ CFG = {
             "pins": {"cs": 42, "sck": 41, "mosi": 40, "miso": 38, "rst": 39, "int": 4}, "spi_mhz": 20},
     "wifi": {"mode": "ap", "ap_ssid": "HaLowRouter-DDC4", "ap_pass": "halowsetup", "ap_channel": 6,
              "ap_hidden": False, "ap_max_clients": 8, "lan": lan(4), "sta_ssid": "", "sta_pass": "",
-             "tx_power_qdbm": 0},
+             "tx_power_qdbm": 0, "blocked": []},
     "halow": {"mode": "ap", "region": "US", "ssid": "HaLowRouter", "pass": "halowrouter", "channel": 28, "bw": 8,
               "max_stas": 8, "tx_power_dbm": 0, "beacon_tu": 0, "dtim": 0, "ap_isolate": False, "lan": lan(150),
               "mesh_peers": ["", "", "", ""],
@@ -273,12 +275,42 @@ def status():
     mesh_status(s)
     lora_status(s)
     gps_status(s)
+    for x in s["lans"]:
+        x["isolate"] = CFG[x["iface"]]["lan"].get("isolate", False)
     b = CFG.get("battery", {})
     on = b.get("pin", -1) >= 0
     s["battery"] = {"enabled": on, "pin": b.get("pin", -1), "divider": b.get("divider", 2), "ctrl_pin": b.get("ctrl_pin", -1),
                     "state": "ok" if on else "off",
                     "voltage": 3.95 if on else None, "percent": 74 if on else None}
     return s
+
+
+GPS_HOST = {}   # the position from the host, in RAM only
+GPS_HOST_KEYS = {"lat": (-90, 90, None), "lon": (-180, 180, None), "alt_m": (-1000, 100000, None), "acc_m": (0, 1000000, None),
+                 "age_s": (0, 31536000, 0), "ttl_s": (1, 86400, 120)}
+
+
+def gps_host_set(o):
+    """POST /api/gps/position (gps.cpp hostSet): "" or the error."""
+    if not isinstance(o, dict):
+        return 'send {"lat":..,"lon":..} or {"clear":true}'
+    if o.get("clear") is True:
+        GPS_HOST.clear()
+        return ""
+    pos = {"at": time.time(), "src": o.get("src", "host")}
+    for k, (lo, hi, dflt) in GPS_HOST_KEYS.items():
+        v = o.get(k)
+        if v is None and k not in ("lat", "lon"):
+            pos[k] = dflt
+        elif isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+            return f"{k} must be a number between {lo} and {hi}"
+        else:
+            pos[k] = int(v) if k.endswith("_s") else v
+    if not isinstance(pos["src"], str):
+        return "src must be a text"
+    pos["src"] = pos["src"][:15]
+    GPS_HOST["pos"] = pos
+    return ""
 
 
 def gps_status(s):
@@ -298,6 +330,10 @@ def gps_status(s):
         st.update({"sats_used": 0, "sats_view": 0})
     st.update({"set_clock": bool(g.get("set_clock", True)), "clock_set": False, "sentences": s["sys"]["uptime"] * 6 if on else 0,
                "checksum_errors": 0})
+    h = GPS_HOST.get("pos")   # POST /api/gps/position
+    age = int(time.time() - h["at"]) if h else 0
+    st["host"] = {**{k: h[k] for k in ("lat", "lon", "alt_m", "acc_m")}, "age_s": h["age_s"] + age, "src": h["src"]} \
+        if h and age < h["ttl_s"] else None
     s["gps"] = st
 
 
@@ -1675,6 +1711,33 @@ def fwup_install(ver):
     return 200, fwup_status()
 
 
+def blocked_rules(c):
+    """wifi.blocked (config.cpp getBlocked): up to 32 MAC addresses, upper case, repeated ones once."""
+    a = c["wifi"].get("blocked", [])
+    if not isinstance(a, list):
+        return "wifi.blocked must be a list of MAC addresses"
+    if len(a) > 32:
+        return "wifi.blocked: at most 32 devices"
+    for m in a:
+        if not isinstance(m, str) or not re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", m) or int(m[:2], 16) & 1 or not re.search("[1-9A-Fa-f]", m):
+            return f"wifi.blocked: {json_val_text(m)} is not a device's MAC address (AA:BB:CC:DD:EE:FF)"
+    c["wifi"]["blocked"] = list(dict.fromkeys(m.upper() for m in a))
+    return ""
+
+
+def isolate_rules(c):
+    """*.lan.isolate: a boolean (getBool: anything else keeps what was), and one way to the web UI must stay (validate())."""
+    on = {"eth": ("lan",), "wifi": ("ap", "apsta"), "halow": ("ap", "mesh_gw"), "usb": ("lan",)}
+    for k in on:
+        if not isinstance(c[k]["lan"].get("isolate", False), bool):
+            c[k]["lan"]["isolate"] = CFG[k]["lan"].get("isolate", False)
+    lans = [c[k]["lan"] for k, m in on.items() if c[k]["mode"] in m]
+    if lans and all(x.get("isolate") for x in lans) and not (uplinks(c) and c["sys"]["remote_admin"]) and \
+            not (c["usb"]["mode"] == "wan" and c["usb"].get("wan_admin")):
+        return "Every LAN is isolated and remote admin is off: the web UI would be unreachable"
+    return ""
+
+
 def apply_config(body):
     """POST /api/config: the body merged onto the running config, the firmware's legacy-key
     precedence (configParse), its uplink-count rules, the BASE list's rules and the mesh gateway rules.
@@ -1729,6 +1792,9 @@ def apply_config(body):
     hb = body.get("halow")
     if isinstance(new.get("halow"), dict) and isinstance(hb, dict) and not isinstance(hb.get("ap_isolate", False), bool):
         new["halow"]["ap_isolate"] = CFG["halow"]["ap_isolate"]   # getBool: only a JSON boolean changes it
+    err = blocked_rules(new) or isolate_rules(new)
+    if err:
+        return err
     w, given = new["wan"], body.get("wan") if isinstance(body.get("wan"), dict) else {}
     w["order"] += [x for x in UL_ORDER if x not in w["order"]]
     ifs_given = given.get("ifs") if isinstance(given.get("ifs"), dict) else {}
@@ -1930,6 +1996,12 @@ class H(http.server.BaseHTTPRequestHandler):
             if not CFG.get("gps", {}).get("enabled"):
                 return self._json({"error": "GPS is off (gps.enabled)"}, 409)
             return self._json({"ok": True})
+        if u.path == "/api/gps/position":
+            try:
+                err = gps_host_set(json.loads(body or b"null"))
+            except ValueError:
+                err = gps_host_set(None)
+            return self._json({"ok": False, "error": err} if err else {"ok": True}, 400 if err else 200)
         if u.path in ("/api/lora/cmd", "/api/lora/advert"):   # lora.cpp's link command / MeshCore advert
             lc = CFG.get("lora", {})
             want = "link" if u.path == "/api/lora/cmd" else "meshcore"
@@ -1997,9 +2069,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": f"bad JSON: {e}"}, 400)
             if err:
                 return self._json({"ok": False, "error": err}, 400)
-            # only live settings changed (halow.ap_isolate, sys.auto_update, sys.update_hour): applied at
+            # only live settings changed (halow.ap_isolate, wifi.blocked, sys.auto_update, sys.update_hour): applied at
             # once, no restart (configSaveJson)
-            live = [("halow", "ap_isolate"), ("sys", "auto_update"), ("sys", "update_hour")]
+            live = [("halow", "ap_isolate"), ("wifi", "blocked"), ("sys", "auto_update"), ("sys", "update_hour")]
             if any(was[s][k] != CFG[s][k] for s, k in live):
                 for s, k in live:
                     was[s][k] = CFG[s][k]

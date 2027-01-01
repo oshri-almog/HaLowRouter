@@ -40,6 +40,7 @@
   var HLR = window.HLR = window.HLR || {};
 
   var MAX_PORT_FORWARDS = 16;
+  var MAX_WIFI_BLOCKED = 32;   // wifi.blocked entries (1.11)
   var MAX_REMOTE_FROM = 8;   // sys.remote_admin_from entries (1.10)
   var HLR_BASES = 4;   // BASEs a HaLow client can list (halow.bases)
   var HALOW_DEFAULT_SSID = 'HaLowRouter', HALOW_DEFAULT_PASS = 'halowrouter';   // the factory HaLow network
@@ -584,7 +585,7 @@
 
   function lanDefaults(third) {
     return { ip: '192.168.' + third + '.1', mask: '255.255.255.0', dhcp: true, dhcp_start: '192.168.' + third + '.100',
-             dhcp_end: '192.168.' + third + '.199', lease_min: 120, nat: true };
+             dhcp_end: '192.168.' + third + '.199', lease_min: 120, nat: true, isolate: false };
   }
 
   // The USB LAN's default third octet for a factory MAC (configUsbThirdForMac): 170 + FNV-1a 32 of
@@ -623,7 +624,7 @@
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20, speed: 0 },
       wifi: { mode: 'ap', ap_ssid: 'HaLowRouter-' + suffix, ap_pass: 'halowsetup', ap_channel: 6, ap_hidden: false,
-              ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0 },
+              ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0, blocked: [] },
       halow: { mode: 'ap', region: 'US', ssid: HALOW_DEFAULT_SSID, pass: HALOW_DEFAULT_PASS, channel: 28, bw: 8, max_stas: 8,
                tx_power_dbm: 0, beacon_tu: 0, dtim: 0, ap_isolate: false, lan: lanDefaults(150), mesh_peers: ['', '', '', ''],
                // no BASEs listed: the BASE selector stays off (the same on every board and backend)
@@ -749,7 +750,7 @@
 
   function lanToJson(l) {
     return { ip: ipNorm(l.ip), mask: ipNorm(l.mask), dhcp: !!l.dhcp, dhcp_start: ipNorm(l.dhcp_start),
-             dhcp_end: ipNorm(l.dhcp_end), lease_min: l.lease_min, nat: !!l.nat };
+             dhcp_end: ipNorm(l.dhcp_end), lease_min: l.lease_min, nat: !!l.nat, isolate: !!l.isolate };
   }
 
   function toJson(cin, includeSecrets) {
@@ -782,7 +783,7 @@
              spi_mhz: e.spi_mhz, speed: e.speed === 10 ? '10' : e.speed === 100 ? '100' : 'auto' },
       wifi: secrets({ mode: f.mode, ap_ssid: f.ap_ssid, ap_pass: f.ap_pass, ap_channel: f.ap_channel, ap_hidden: !!f.ap_hidden,
               ap_max_clients: f.ap_max_clients, lan: lanToJson(f.lan), sta_ssid: f.sta_ssid, sta_pass: f.sta_pass,
-              tx_power_qdbm: f.tx_power_qdbm }, [['ap_pass', 'ap_open'], ['sta_pass', 'sta_open']]),
+              tx_power_qdbm: f.tx_power_qdbm, blocked: (f.blocked || []).slice() }, [['ap_pass', 'ap_open'], ['sta_pass', 'sta_open']]),
       halow: secrets({ mode: h.mode, region: h.region, ssid: h.ssid, pass: h.pass, channel: h.channel, bw: h.bw,
                max_stas: h.max_stas, tx_power_dbm: h.tx_power_dbm, beacon_tu: h.beacon_tu, dtim: h.dtim,
                ap_isolate: !!h.ap_isolate, lan: lanToJson(h.lan), mesh_peers: peers, bases: bases, base_names: names, bases_only: !!h.bases_only,
@@ -924,9 +925,10 @@
       }
     }
     // Keep the web UI reachable: a LAN, or a WAN with remote admin on, or the USB uplink with admin from
-    // the USB host (the phone) on
-    if (n === 0 && !(wans && s.remote_admin) && !(u.mode === 'wan' && u.wan_admin))
-      return 'No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable';
+    // the USB host (the phone) on. An isolated LAN does not count
+    if (!lans.some(function (l) { return !l.isolate; }) && !(wans && s.remote_admin) && !(u.mode === 'wan' && u.wan_admin))
+      return n ? 'Every LAN is isolated and remote admin is off: the web UI would be unreachable' :
+             'No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable';
     for (k = 0; k < wans; k++) {
       var a = w.ifs[ul[k]];
       if (a.dhcp) continue;
@@ -1226,6 +1228,23 @@
       dst.remote_admin_from = out;
       return true;
     }
+    // wifi.blocked (getBlocked): at most 32 MAC addresses, repeated ones once
+    function getBlocked(o, dst) {
+      var a = item(o, 'blocked', true), out = [];
+      if (!a) return true;
+      if (a.t !== 'a') { err = 'wifi.blocked must be a list of MAC addresses'; return false; }
+      if (a.v.length > MAX_WIFI_BLOCKED) { err = 'wifi.blocked: at most ' + MAX_WIFI_BLOCKED + ' devices'; return false; }
+      for (var i = 0; i < a.v.length; i++) {
+        var m = a.v[i].t === 's' ? cstr(a.v[i].v) : '';
+        if (!isMac(m) || !bssidStr(m)) {
+          err = 'wifi.blocked: ' + jsonValText(a.v[i]) + " is not a device's MAC address (AA:BB:CC:DD:EE:FF)";
+          return false;
+        }
+        if (out.indexOf(bssidStr(m)) < 0) out.push(bssidStr(m));
+      }
+      dst.blocked = out;
+      return true;
+    }
     function lanFromJson(o, l) {
       if (!isObj(o)) return true;
       if (!getIp(o, 'ip', l, 'ip') || !getIp(o, 'mask', l, 'mask') || !getIp(o, 'dhcp_start', l, 'dhcp_start') ||
@@ -1233,6 +1252,7 @@
         return false;
       getBool(o, 'dhcp', l, 'dhcp');
       getBool(o, 'nat', l, 'nat');
+      getBool(o, 'isolate', l, 'isolate');
       return true;
     }
 
@@ -1355,7 +1375,7 @@
       ok = ok && getNum(o, 'ap_channel', c.wifi, 'ap_channel', 1, WIFI_MAX_CHANNEL) &&
            getNum(o, 'ap_max_clients', c.wifi, 'ap_max_clients', 1, 10) &&
            getNum(o, 'tx_power_qdbm', c.wifi, 'tx_power_qdbm', 0, 84) &&
-           lanFromJson(item(o, 'lan'), c.wifi.lan);
+           lanFromJson(item(o, 'lan'), c.wifi.lan) && getBlocked(o, c.wifi);
     }
     if (ok && (o = item(root, 'halow'))) {
       if ((s = jstr(o, 'mode')) !== null) {

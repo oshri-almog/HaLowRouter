@@ -27,7 +27,7 @@
   var PROV = QS.get('provision') === '1';
   var PROV_BOARD = QS.get('board') === 'xiao' ? 'xiao' : 'rc32';
   var KEY = PROV ? 'hlr-prov-v1-' + PROV_BOARD : 'hlr-demo-v1';
-  var FW = '1.10.2';            // the simulated firmware (hlr-config.js / hlr-status.js): the current release
+  var FW = '1.11.0';            // the simulated firmware (hlr-config.js / hlr-status.js): the current release
   var DOWN_MS = 7000;           // simulated reboot: no answers for this long
   var BOOT_AT = Date.now();     // page load, for counters that move
   var HLR = window.HLR || {};
@@ -107,6 +107,7 @@
     st.downUntil = at + DOWN_MS;
     st.pendingBoot = true;
     st.lora = {};   // the radio's counters start again
+    st.gpsHost = null;   // RAM only
     persist();
   }
   function checkBoot() {
@@ -158,7 +159,7 @@
              basePin: st.basePin || '', baseManual: !!st.baseManual, baseMoveAt: st.baseMoveAt == null ? null : st.baseMoveAt,
              baseBl: st.baseBl || {}, baseMoves: st.baseMoves || 0, lastBaseMove: st.lastBaseMove || null,
              meshPin: st.meshPin || 0, meshSwitches: st.meshSwitches || 0, meshLast: st.meshLast || null,
-             lora: st.lora || {}, dispPage: st.dispPage || 1 };
+             lora: st.lora || {}, dispPage: st.dispPage || 1, gpsHost: st.gpsHost || null };
   }
 
   // ---------------------------------------------------------------- LoRa (lora.cpp, webui.cpp)
@@ -315,17 +316,20 @@
             notifyParent();
             return r(ok('kept for flashing'));
           }
-          // only live settings changed (halow.ap_isolate, sys.auto_update, sys.update_hour): applied at
+          // only live settings changed (halow.ap_isolate, wifi.blocked, sys.auto_update, sys.update_hour): applied at
           // once, without the reboot (configSaveJson)
           var was = JSON.parse(JSON.stringify(cfg)), n = res.cfg;
           was.halow.ap_isolate = !!n.halow.ap_isolate;
+          was.wifi.blocked = (n.wifi.blocked || []).slice();
           was.sys.auto_update = !!n.sys.auto_update;
           was.sys.update_hour = n.sys.update_hour;
           var isoCh = !!cfg.halow.ap_isolate !== !!n.halow.ap_isolate,
+              blkCh = (cfg.wifi.blocked || []).join() !== (n.wifi.blocked || []).join(),
               updCh = !!cfg.sys.auto_update !== !!n.sys.auto_update || cfg.sys.update_hour !== n.sys.update_hour;
-          if ((isoCh || updCh) && JSON.stringify(HLR.exportConfig(was)) === JSON.stringify(HLR.exportConfig(n))) {
+          if ((isoCh || blkCh || updCh) && JSON.stringify(HLR.exportConfig(was)) === JSON.stringify(HLR.exportConfig(n))) {
             st.cfg = n;
             if (isoCh) log('config: halow.ap_isolate=' + !!n.halow.ap_isolate + ' applied without a restart');
+            if (blkCh) log('config: wifi.blocked (' + n.wifi.blocked.length + ' devices) applied without a restart');
             if (updCh) log('config: sys.auto_update=' + !!n.sys.auto_update + ', sys.update_hour=' + n.sys.update_hour +
                            ' applied without a restart');
             persist();
@@ -363,6 +367,23 @@
         }
         case '/api/gps/probe': {   // gps.cpp gpsProbe
           if (!HLR.status(cfg, board, rt()).gps.enabled) return r(err('GPS is off (gps.enabled)', 409));
+          return r(json({ ok: true }));
+        }
+        case '/api/gps/position': {   // gps.cpp gpsHostSet
+          var gp = null;
+          try { gp = JSON.parse(body || ''); } catch (e) { gp = null; }
+          if (!gp || typeof gp !== 'object') return r(err('send {"lat":..,"lon":..} or {"clear":true}'));
+          if (gp.clear === true) { st.gpsHost = null; persist(); return r(json({ ok: true })); }
+          var lim = { lat: [-90, 90], lon: [-180, 180], alt_m: [-1000, 100000], acc_m: [0, 1000000], age_s: [0, 31536000], ttl_s: [1, 86400] };
+          for (var gk in lim) {
+            var gv = gp[gk];
+            if (gk !== 'lat' && gk !== 'lon' && gv == null) continue;
+            if (typeof gv !== 'number' || !(gv >= lim[gk][0] && gv <= lim[gk][1]))
+              return r(err(gk + ' must be a number between ' + lim[gk][0] + ' and ' + lim[gk][1]));
+          }
+          st.gpsHost = { lat: gp.lat, lon: gp.lon, alt_m: gp.alt_m, acc_m: gp.acc_m, age_s: gp.age_s || 0, ttl_s: gp.ttl_s || 120,
+                         src: String(gp.src || 'host').slice(0, 15), at: Date.now() };
+          persist();
           return r(json({ ok: true }));
         }
         case '/api/lora/advert': {   // MeshCore: send our advert now

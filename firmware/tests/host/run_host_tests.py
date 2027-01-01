@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host tests (no board): the TCP relay of the port forwards and tunnels (HaLowRouter/tcprelay.cpp) on a fake
-lwIP, and the web server's request parser (libraries/HLR_WebServer) with a scripted client.
+lwIP, the filter that keeps networks apart (HaLowRouter/lanfilter.h), and the web server's request parser (libraries/HLR_WebServer) with a scripted client.
 
     python firmware/tests/host/run_host_tests.py [--original]
 
@@ -40,11 +40,20 @@ def relay_run(out):
     return subprocess.run([str(out)]).returncode
 
 
+def lanfilter_run(out):
+    """lanfilter.h: what an isolated LAN reaches (lanfilter_test.cpp)."""
+    subprocess.run(["g++", "-std=gnu++17", "-O1", "-Wall", "-Wextra", f"-I{FW / 'HaLowRouter'}", str(HERE / "lanfilter_test.cpp"),
+                    "-o", str(out)], check=True)
+    return subprocess.run([str(out)]).returncode
+
+
 def main():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="hlr-host-"))
     try:
         print("== TCP relay (tcprelay.cpp)", flush=True)
         rc = relay_run(tmp / "r.exe")
+        print("\n== networks kept apart (lanfilter.h)", flush=True)
+        rc = lanfilter_run(tmp / "f.exe") or rc
         print("\n== HLR_WebServer (vendored)", flush=True)
         rc = build_run(LIB / "Parsing.cpp", [], tmp / "t.exe") or rc
         if "--original" in sys.argv:

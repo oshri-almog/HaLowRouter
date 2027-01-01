@@ -213,7 +213,8 @@ A board counts as 1.9 when `/api/status` has a `sys.caps.mgmt` object; 1.10 sets
 window is open, else `paired`, `disabled`, `expired`, `default_pass` or `default_halow`.
 
 The clients sharing record (`/api/clients`) gains optional `fm` (factory MAC), `mg` (0 not capable, 1 capable,
-2 paired) and `lat`/`lon`/`fix_s`; its `"v"` stays 1.
+2 paired) and `lat`/`lon`/`fix_s`; its `"v"` stays 1. 1.11 adds `"ps":1` beside them when the position came from the
+unit's host (§13) and not from a receiver of its own.
 
 ## 11. Relaying agents
 
@@ -347,3 +348,35 @@ What the contract above leaves open, as firmware 1.10 does it. None of it change
   bits are dropped when it is saved (`"192.168.81.7/24"` reads back as `"192.168.81.0/24"`). More than 8 entries,
   a non-list or an entry that is not such a string is refused by the validator. A list in a POST replaces the
   saved one. LAN hosts, the USB host and signed requests are never limited by it.
+
+## 13. What a host device gives its board (firmware 1.11)
+
+For the device a board hangs on by USB, such as a SegAP board; each has its own flag in `sys.caps`.
+
+**Position** (`caps.gps_set`): `POST /api/gps/position`, signed or Basic from a LAN host or the USB host (remote admin:
+403), with `X-Requested-With`:
+
+```json
+{ "lat": 12.5, "lon": -45.25, "alt_m": 30, "acc_m": 8, "age_s": 3, "ttl_s": 120, "src": "segap" }
+```
+
+`lat` and `lon` are needed. `age_s` (default 0) is how old the position is now, `ttl_s` (1-86400, default 120) how long
+the unit may use it from now on, `src` a name for the page (15 characters). `{"clear":true}` ends it. Answers
+`{"ok":true}`, or 400 with the reason. It stays in RAM: no config change, no new `rev`, no restart, and it works without
+a receiver and with GPS off. Send it again before `ttl_s` is over, e.g. every 30 s and after 20 m. The console has
+`gps set <lat> <lon> [alt_m|-] [acc_m|-] [age_s]` (good for 120 s) and `gps clear`.
+
+`gps.host` in `/api/status` and `/api/gps` is `{"lat","lon","alt_m","acc_m","age_s","src"}` (`alt_m` and `acc_m` may be
+null) or null. `gps.fix`, `gps.lat` and `gps.lon` stay the unit's own receiver. The client list shares the unit's own
+position while its fix is younger than 60 s, else the host's (with `ps`), else its own last one. A host must not take
+`gps.host`, or a unit's position with `ps`, as its own position.
+
+**Networks kept apart** (`caps.lan_isolate`): `isolate` in `eth.lan`, `wifi.lan`, `halow.lan` and `usb.lan` (default
+false; needs a restart; also in `/api/status` `lans[]`). A packet from an isolated LAN goes on only when its destination is
+outside the unit's other LANs, and nothing from those goes into it. Of the unit itself its devices get DHCP, DNS and ping,
+not the web page, the API or the client sharing. Port forwards, tunnels and link probes into it work. At least one way to the
+web UI must stay: another LAN, remote admin, or `usb.wan_admin` with `usb.mode` `wan`.
+
+**Blocked devices** (`caps.wifi_blocked`, false on a XIAO): `wifi.blocked`, a list of at most 32 MAC addresses that replaces
+the saved one. The access point disconnects such a device as soon as it has joined and takes none of its frames. A change of
+this list (also together with `halow.ap_isolate`, `sys.auto_update`, `sys.update_hour`) applies without a restart.

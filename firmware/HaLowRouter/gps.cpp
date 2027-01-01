@@ -498,11 +498,68 @@ int gpsSummary(int *sats) {
   return F.have && millis() - F.fixMs < 5000 ? 3 : 2;
 }
 
-bool gpsPosition(double *lat, double *lon, uint32_t *ageS) {
-  if (!cfg.gps.enabled || !F.have) return false;
-  *lat = F.lat;
-  *lon = F.lon;
-  *ageS = (millis() - F.fixMs) / 1000;
+// ------------------------------------------------------------------ a position from the host
+static struct {
+  bool set;
+  double lat, lon, altM, accM;   // altM, accM: NAN = not given
+  uint32_t ageS, ttlS, ms;       // its age when it came, how long it is good for, when it came
+  char src[16];
+} H;
+
+static bool hostHave() {
+  if (H.set && millis() - H.ms >= H.ttlS * 1000) {
+    H.set = false;
+    logf("gps: the position from the host ran out");
+  }
+  return H.set;
+}
+
+static void hostClear() {
+  if (H.set) logf("gps: position from the host cleared");
+  H.set = false;
+}
+
+// o: {"lat","lon"[,"alt_m","acc_m","age_s","ttl_s","src"]} or {"clear":true}
+static bool hostSet(const cJSON *o, String &err) {
+  if (!cJSON_IsObject(o)) { err = "send {\"lat\":..,\"lon\":..} or {\"clear\":true}"; return false; }
+  if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(o, "clear"))) { hostClear(); return true; }
+  struct { const char *k; double lo, hi, v; bool need; } n[] = {{"lat", -90, 90, NAN, true}, {"lon", -180, 180, NAN, true},
+    {"alt_m", -1000, 100000, NAN, false}, {"acc_m", 0, 1000000, NAN, false}, {"age_s", 0, 31536000, 0, false}, {"ttl_s", 1, 86400, 120, false}};
+  for (auto &f : n) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, f.k);
+    if (!f.need && (!v || cJSON_IsNull(v))) continue;
+    if (!cJSON_IsNumber(v) || !(v->valuedouble >= f.lo && v->valuedouble <= f.hi)) {
+      err = String(f.k) + " must be a number between " + String((long)f.lo) + " and " + String((long)f.hi);
+      return false;
+    }
+    f.v = v->valuedouble;
+  }
+  const cJSON *s = cJSON_GetObjectItemCaseSensitive(o, "src");
+  if (s && !cJSON_IsString(s)) { err = "src must be a text"; return false; }
+  char src[sizeof(H.src)] = "";
+  for (const char *p = s ? s->valuestring : "host"; *p && strlen(src) < sizeof(src) - 1; p++)
+    if (*p >= ' ' && *p < 0x7F) src[strlen(src)] = *p;
+  if (!hostHave()) logf("gps: position from the host (%s)", src);
+  H = {true, n[0].v, n[1].v, n[2].v, n[3].v, (uint32_t)n[4].v, (uint32_t)n[5].v, millis(), ""};
+  memcpy(H.src, src, sizeof(src));
+  return true;
+}
+
+bool gpsHostSet(const char *json, String &err) {
+  cJSON *o = cJSON_Parse(json);
+  bool ok = hostSet(o, err);
+  cJSON_Delete(o);
+  return ok;
+}
+
+bool gpsPosition(double *lat, double *lon, uint32_t *ageS, bool *host) {
+  bool own = cfg.gps.enabled && F.have;
+  uint32_t now = millis();
+  *host = !(own && now - F.fixMs < 60000) && hostHave();
+  if (!own && !*host) return false;
+  *lat = *host ? H.lat : F.lat;
+  *lon = *host ? H.lon : F.lon;
+  *ageS = *host ? H.ageS + (now - H.ms) / 1000 : (now - F.fixMs) / 1000;
   return true;
 }
 
@@ -554,6 +611,16 @@ static void fill(cJSON *o) {
   cJSON_AddBoolToObject(o, "clock_set", s_clockSet);
   cJSON_AddNumberToObject(o, "sentences", s_sentences);
   cJSON_AddNumberToObject(o, "checksum_errors", s_badSum);
+  if (!hostHave()) { cJSON_AddNullToObject(o, "host"); return; }
+  cJSON *h = cJSON_AddObjectToObject(o, "host");   // from the host; the keys above stay the receiver's own
+  addNum(h, "lat", H.lat, 7);
+  addNum(h, "lon", H.lon, 7);
+  if (isnan(H.altM)) cJSON_AddNullToObject(h, "alt_m");
+  else addNum(h, "alt_m", H.altM, 1);
+  if (isnan(H.accM)) cJSON_AddNullToObject(h, "acc_m");
+  else addNum(h, "acc_m", H.accM, 1);
+  cJSON_AddNumberToObject(h, "age_s", H.ageS + (now - H.ms) / 1000);
+  cJSON_AddStringToObject(h, "src", H.src);
 }
 
 void gpsStatusJson(void *parent) { fill(cJSON_AddObjectToObject((cJSON *)parent, "gps")); }
@@ -593,6 +660,27 @@ String gpsConsole(const String &argsIn) {
   String a = argsIn;
   a.trim();
   if (a.isEmpty()) return gpsJson();
+  if (a == "clear") { hostClear(); return "OK"; }
+  if (a == "set" || a.startsWith("set ")) {   // set <lat> <lon> [alt] [acc] [age]: - = not known
+    cJSON *o = cJSON_CreateObject();
+    static const char *const k[] = {"lat", "lon", "alt_m", "acc_m", "age_s"};
+    char w[24];
+    int pos = 3, used = 0, i = 0;
+    bool ok = true;
+    for (; sscanf(a.c_str() + pos, "%23s%n", w, &used) == 1; pos += used, i++) {
+      char *end;
+      double v = strtod(w, &end);
+      if (i >= 5) ok = false;
+      else if (!strcmp(w, "-")) continue;
+      else if (*end) ok = false;
+      else cJSON_AddNumberToObject(o, k[i], v);
+    }
+    cJSON_AddStringToObject(o, "src", "console");
+    String err = "usage: gps set <lat> <lon> [alt_m|-] [acc_m|-] [age_s]";
+    ok = ok && i >= 2 && hostSet(o, err);
+    cJSON_Delete(o);
+    return ok ? String("OK") : "ERR " + err;
+  }
   if (!cfg.gps.enabled) return "ERR GPS is off (gps.enabled)";
   if (a == "probe") {
     gpsProbe();
@@ -634,5 +722,5 @@ String gpsConsole(const String &argsIn) {
     r.trim();
     return r;
   }
-  return "ERR usage: gps [probe|raw|diag|listen <pin> <baud>]";
+  return "ERR usage: gps [probe|raw|diag|listen <pin> <baud>|set <lat> <lon> [alt_m|-] [acc_m|-] [age_s]|clear]";
 }

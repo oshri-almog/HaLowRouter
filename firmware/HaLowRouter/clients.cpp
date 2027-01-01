@@ -38,6 +38,7 @@
 // Signed management (docs/MGMT.md §10, optional, "v" stays 1):
 //  unit  "fm" the factory MAC (12 upper-case hex digits, the USB serial number) and "mg" 0 not capable, 1 capable,
 //        2 paired; "lat"/"lon" the last GPS position (6 decimals) and "fix_s" its age in s when the record was made.
+//        "ps":1 (1.11) = that position came from the unit's host, not from a receiver of its own.
 #include "halow_if.h"   // must come first: lwIP struct layout (see netmgr.cpp)
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -713,7 +714,7 @@ struct URec {
   // signed management (optional): factory MAC ("" unknown), capability, last GPS position
   char fm[13];
   uint8_t mg;         // 0 not capable, 1 capable, 2 paired
-  bool hasPos;
+  bool hasPos, posHost;   // posHost: given to the unit by its host
   int32_t latE7, lonE7;
   uint32_t fixS;      // age of the position when this record was made
 };
@@ -982,7 +983,7 @@ static void buildMerged(bool withUp, uint32_t now) {
   me.u.mg = mgmtPaired() ? 2 : 1;
   double la, lo;
   uint32_t fixAge;
-  if ((me.u.hasPos = gpsPosition(&la, &lo, &fixAge))) {
+  if ((me.u.hasPos = gpsPosition(&la, &lo, &fixAge, &me.u.posHost))) {
     me.u.latE7 = (int32_t)lround(la * 1e7);
     me.u.lonE7 = (int32_t)lround(lo * 1e7);
     me.u.fixS = fixAge;
@@ -1169,7 +1170,8 @@ static bool sendMergedTo(const uint32_t *dst, const uint8_t *nr, int n, const ch
     }
     if (u.fm[0]) catf(e, sizeof(e), ",\"fm\":\"%s\",\"mg\":%u", u.fm, (unsigned)u.mg);
     if (u.hasPos)
-      catf(e, sizeof(e), ",\"lat\":%.6f,\"lon\":%.6f,\"fix_s\":%u", u.latE7 / 1e7, u.lonE7 / 1e7, (unsigned)u.fixS);
+      catf(e, sizeof(e), ",\"lat\":%.6f,\"lon\":%.6f,\"fix_s\":%u%s", u.latE7 / 1e7, u.lonE7 / 1e7, (unsigned)u.fixS,
+           u.posHost ? ",\"ps\":1" : "");
     catf(e, sizeof(e), "}");
     if (!w.add(e, false)) break;
   }
@@ -1275,6 +1277,7 @@ static void parsePart(const cJSON *root, View &v) {
         r.latE7 = (int32_t)lround(la->valuedouble * 1e7);
         r.lonE7 = (int32_t)lround(lo->valuedouble * 1e7);
         r.fixS = jint(cJSON_GetObjectItemCaseSensitive(it, "fix_s"), 0, 2147483647.0, &a) ? (uint32_t)a : 0;
+        r.posHost = jint(cJSON_GetObjectItemCaseSensitive(it, "ps"), 1, 1, &a);
       }
     }
   }
@@ -1635,7 +1638,8 @@ String clientsJson(bool watch) {
       o += b;
     }
     if (u.hasPos) {
-      snprintf(b, sizeof(b), ",\"lat\":%.6f,\"lon\":%.6f,\"fix_s\":%lu", u.latE7 / 1e7, u.lonE7 / 1e7, (unsigned long)u.fixS + u.ageS);
+      snprintf(b, sizeof(b), ",\"lat\":%.6f,\"lon\":%.6f,\"fix_s\":%lu%s", u.latE7 / 1e7, u.lonE7 / 1e7, (unsigned long)u.fixS + u.ageS,
+               u.posHost ? ",\"ps\":1" : "");
       o += b;
     }
     o += "}";

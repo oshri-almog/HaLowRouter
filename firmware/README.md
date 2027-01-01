@@ -106,10 +106,11 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/imgtag.*` | OTA board tag (`HLRBOARD=...;HLRHALOW=...;`) and the upload check |
 | `HaLowRouter/usbnet.*` | USB network adapter: PHY switch, TinyUSB task, descriptors, NCM ↔ esp_netif glue, the USB uplink's address and DHCP client, USB console, maintenance boot and safe mode |
 | `HaLowRouter/lora.*`, `lora_mesh.*` | optional LoRa radio: ping, backup link, MeshCore repeater (see [docs/LORA.md](https://github.com/oshri-almog/HaLowRouter/wiki/LoRa)) |
-| `HaLowRouter/gps.*` | optional GPS receiver: pin and bit-rate search, NMEA parser, clock from GPS time, `/api/gps*`, serial `gps` |
+| `HaLowRouter/gps.*` | optional GPS receiver: pin and bit-rate search, NMEA parser, clock from GPS time, the position from the host ([MGMT.md §13](../docs/MGMT.md)), `/api/gps*`, serial `gps` |
 | `HaLowRouter/battery.*` | optional battery monitor: VBAT through a divider, charge estimate, serial `battery` |
 | `HaLowRouter/display.*`, `display_font.h` | optional RS-T108 TFT: NV3001B driver on SPI3, page layout from the item catalog, BOOT button, low-RAM pause, `/api/display*`, serial `display` |
 | `HaLowRouter/ipfrag.*` | IPv4 fragment reassembly in front of lwIP (`ip4_input` wrap), before NAT; status `ipfrag` |
+| `HaLowRouter/lanfilter.h` | networks kept apart (`*.lan.isolate`): what a packet from an isolated LAN may do; called from the `ip4_input` wrap through `netmgr.cpp`, tested on the PC |
 | `HaLowRouter/netstats.*` | traffic counters per interface (`ethernet_input` / `ethernet_output` wraps) and CPU load (a 1 kHz timer sampling each core); status `traffic` and `cpu` |
 | `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
 | `boards/xiao-elecrow/` | variant header (pin map) for the Elecrow HaLow module; partition table and BCF come from `boards/xiao/` (`build.ps1 -Board xiao -XiaoModule elecrow`) |
@@ -121,7 +122,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `tools/build_demo.py` | builds the GitHub Pages UI demo (`docs/demo/index.html`) from `web/index.html`; the simulated router is in `docs/demo/*.js`. Run it after every UI change |
 | `tools/screenshots.py` | regenerates `docs/screenshots/` from the mock server (needs `pip install playwright` and Edge or Chrome) |
 | `tools/ui_smoke.py` | Playwright smoke test of the mesh gateway UI against the mock server's `--mesh` worlds (same requirements as screenshots.py) |
-| `tests/host/` | host tests (no board): the TCP relay on a fake lwIP, the web server's request parser with a scripted client (`python tests/host/run_host_tests.py`) |
+| `tests/host/` | host tests (no board): the TCP relay on a fake lwIP, the filter that keeps networks apart, the web server's request parser with a scripted client (`python tests/host/run_host_tests.py`) |
 | `tools/console.py` | sends one serial-console command and prints the reply |
 
 ## Stable DHCP addresses

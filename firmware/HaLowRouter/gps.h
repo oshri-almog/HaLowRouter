@@ -10,6 +10,11 @@
 // What it gives: the position, altitude, speed, course, satellites and fix quality (status "gps",
 // GET /api/gps, serial `gps`), and the clock from GPS time while NTP has not set it (gps.set_clock),
 // so logs and the client list have the right time on a network with no internet.
+//
+// A position from the host (1.11, caps.gps_set): a device that knows where this unit is - the SegAP device
+// it hangs on - sends its own (POST /api/gps/position, console `gps set`). Kept in RAM only, until its
+// ttl_s is over; it works without a receiver and with GPS off. It is used while the unit has no fix of
+// its own younger than 60 s, and never shown as its own: status gps.host, beside gps.fix / lat / lon.
 #pragma once
 #include <Arduino.h>
 #include "config.h"
@@ -20,10 +25,12 @@ void gpsBegin();
 void gpsLoop();
 // client sharing: 0 off, 1 no receiver (searching / not found), 2 receiver without a fix, 3 fix; sats = satellites used
 int gpsSummary(int *sats);
-// client sharing: the last position (also once the fix is gone) and its age in s; false without one or with GPS off
-bool gpsPosition(double *lat, double *lon, uint32_t *ageS);
+// client sharing: where this unit is, and the position's age in s: its own fix younger than 60 s, else the
+// host's (*host true), else its own last one; false without any
+bool gpsPosition(double *lat, double *lon, uint32_t *ageS, bool *host);
+bool gpsHostSet(const char *json, String &err);          // POST /api/gps/position
 void gpsStatusJson(void *cjsonParent);                   // adds "gps" to the status object (a cJSON *)
 String gpsJson();                                        // the same object on its own (GET /api/gps)
 String gpsRawJson();                                     // {"lines":[...]}: the last NMEA sentences (GET /api/gps/raw)
 bool gpsProbe();                                         // look for the receiver again (POST /api/gps/probe); false when off
-String gpsConsole(const String &args);                   // serial `gps [probe|raw]`
+String gpsConsole(const String &args);                   // serial `gps [probe|raw|set ...|clear]`

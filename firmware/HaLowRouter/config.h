@@ -5,10 +5,11 @@
 #include <IPAddress.h>
 
 #define FW_NAME    "HaLowRouter"
-#define FW_VERSION "1.10.2"
+#define FW_VERSION "1.11.0"
 
 #define MAX_PORT_FORWARDS 16
 #define MAX_REMOTE_FROM 8   // sys.remote_admin_from entries
+#define MAX_WIFI_BLOCKED 32 // wifi.blocked entries
 #define HLR_BASES 4                        // BASEs a HaLow client can list (halow.bases)
 #define HALOW_DEFAULT_SSID "HaLowRouter"   // the factory HaLow network
 #define HALOW_DEFAULT_PASS "halowrouter"
@@ -36,6 +37,7 @@ struct LanCfg {
   IPAddress dhcpEnd;
   uint16_t leaseMin;    // lease time in minutes
   bool nat;             // NAPT this segment out of the WAN (off = plain routing)
+  bool isolate;         // kept apart from the other LANs; of this router only DHCP, DNS and ping (lanfilter.h)
 };
 
 // Legacy mirror of the PRIMARY uplink's addressing (old tools, downgrades): DHCP client or static.
@@ -96,6 +98,9 @@ struct WifiCfg {
   char staSsid[33];
   char staPass[65];
   int8_t txPowerQdBm;   // 0 = default, else quarter-dBm (e.g. 78 = 19.5 dBm)
+  // devices the AP refuses; applies without a restart. Unused entries are zero
+  uint8_t blockedN;
+  uint8_t blocked[MAX_WIFI_BLOCKED][6];
 };
 
 struct HalowCfg {
@@ -276,8 +281,8 @@ String configToJson(const RouterConfig &c, bool includeSecrets);
 bool configParse(const char *json, const RouterConfig &base, RouterConfig &out, String &err, bool posted = false);
 // Parse + validate on top of the saved config (the running one unless a restart is pending) and
 // save to flash WITHOUT touching the running cfg (applied at the next boot). Exception: when the
-// only change is one that applies without a restart (halow.ap_isolate, sys.auto_update,
-// sys.update_hour), it is copied into the running cfg too and *live is set (callers then skip the
+// only change is one that applies without a restart (halow.ap_isolate, wifi.blocked,
+// sys.auto_update, sys.update_hour), it is copied into the running cfg too and *live is set (callers then skip the
 // reboot). prevBlob: the saved blob this write replaced ("" = none: factory defaults). A save that
 // would not fit in NVS is refused before anything is written.
 bool configSaveJson(const char *json, String &err, bool *live = nullptr, String *prevBlob = nullptr);
@@ -290,6 +295,7 @@ bool configReadBlob(String &out);           // the saved NVS blob (false and "" 
 bool configWriteBlob(const String &blob);   // a blob back to NVS as is ("" removes it: defaults)
 bool configLoadSaved(RouterConfig &out, String &err);   // the saved config, parsed like at boot
 bool configRestartPending();                // saved != running (apply=0, or the reboot is due)
+void configCopyLive(RouterConfig &to, const RouterConfig &from);   // the settings that apply without a restart
 void configNoteRunning();                   // the running config is the saved one now (a live change)
 // Parse into the running cfg (boot time only, before anything reads it).
 bool configFromJson(const char *json, String &err);

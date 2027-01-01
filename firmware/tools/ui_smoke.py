@@ -12,7 +12,9 @@ Starts tools/mock_server.py on a free port in each world and drives the UI in Mi
      says "pinned" and gateway 2 is "selected". "Auto" posts gw=auto (200) and the card says "auto".
   3. --usb-wan: the WAN card names USB; the USB card shows the uplink with its gateway 10.48.1.1;
      the Location and Battery cards are shown; the USB page offers "Uplink (WAN)"; WAN / Uplinks
-     has the USB row with the static address 10.48.1.2.
+     has the USB row with the static address 10.48.1.2. 1.11: a position posted to /api/gps/position shows as
+     "From the host" on the overview and on the Location page, beside the receiver's own, and goes with "clear";
+     on the Wi-Fi page "Keep apart" and "Blocked devices" are saved (wifi.lan.isolate, wifi.blocked as a list).
   4. --board xiao: the USB page has no "Uplink (WAN)" (caps.usb_modes) and POST usb.mode "wan" is
      refused (400).
   5. --bignet: the Clients page asks for /api/clients?watch=1 (the mock answers it), its map shows link status
@@ -146,6 +148,27 @@ def usb_wan_world(br):
         pg.wait_for_selector("#p-wan:not(.hide)")
         ip = pg.eval_on_selector('[data-k="wan.ifs.usb.ip"]', "e => e.value")
         check("usb-wan: WAN / Uplinks has the USB row", ip == "10.48.1.2", ip)
+        send = "p => api('/api/gps/position', {method: 'POST', body: JSON.stringify(p)}).then(refresh)"
+        pg.evaluate(send, {"lat": 12.5, "lon": -45.25, "acc_m": 8, "age_s": 3, "ttl_s": 120, "src": "segap"})
+        pg.evaluate("go('gps')")
+        pg.wait_for_selector("#gpsHostRow:not(.hide)", timeout=5000)
+        row, card = pg.inner_text("#gpsHost"), pg.inner_text("#stGps") or pg.text_content("#stGps")
+        check("usb-wan: the host's position on the Location page", "12.500000, -45.250000" in row and "within 8 m, from segap" in row, row)
+        check("usb-wan: ... and on the overview, beside the receiver's own", "From the host" in card and "37.7694" in card, card)
+        pg.evaluate(send, {"clear": True})
+        pg.wait_for_selector("#gpsHostRow", state="hidden", timeout=5000)
+        check("usb-wan: clear takes it away", not pg.is_visible("#gpsHostRow"))
+        bad = pg.evaluate("api('/api/gps/position', {method: 'POST', body: '{\"lat\": 91, \"lon\": 0}'}).then(() => '', e => e.message)")
+        check("usb-wan: a wrong latitude is refused", bad == "lat must be a number between -90 and 90", bad)
+        pg.evaluate("go('wifi')")
+        pg.wait_for_selector("#p-wifi:not(.hide)")
+        pg.check('[data-k="wifi.lan.isolate"]')
+        pg.fill('[data-k="wifi.blocked"]', "02:00:5e:10:00:01, 02:00:5E:10:00:02")
+        with pg.expect_request(lambda r: r.url.endswith("/api/config") and r.method == "POST") as rq:
+            pg.locator("#saveBar button", has_text=re.compile("save", re.I)).first.click()
+        w = rq.value.post_data_json.get("wifi", {})
+        check("usb-wan: Save posts Keep apart and the blocked devices", w.get("lan", {}).get("isolate") is True and
+              w.get("blocked") == ["02:00:5e:10:00:01", "02:00:5E:10:00:02"], str(w))
     finally:
         srv.terminate()
 

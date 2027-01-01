@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.11.0 (unreleased)
+
+For boards on the USB port of a SegAP device (ESP32-P4), and useful without one. `sys.caps` names each part, so that the
+other side knows what a board can do.
+
+### Added
+- **The position from the host** (`caps.gps_set`). The device a board hangs on sends where it is: `POST /api/gps/position`, or
+  `gps set <lat> <lon>` on the console. The board shows it (overview, Location page, display) and shares it with the client list
+  while it has no GPS fix of its own. It works without a receiver and with GPS off, is kept in RAM only, needs no restart, and is
+  forgotten after the time the sender gave (2 minutes by default). It never shows as the board's own GPS: status `gps.host`
+  beside `gps.fix`, `gps.lat` and `gps.lon`, and `"ps":1` in the client list.
+- **Keep apart**, a switch in every LAN's settings (`*.lan.isolate`, `caps.lan_isolate`), for guests and cameras: the LAN's devices
+  reach the uplink, but not the router's other LANs (nor those them), and of the router only DHCP, DNS and ping, so not its page.
+  Port forwards into it still work. Devices of the same LAN still reach each other. The last way to the web page can't be closed
+  with it: such settings are refused.
+- **Blocked devices** on the 2.4 GHz access point (`wifi.blocked`, `caps.wifi_blocked`): up to 32 MAC addresses. Applies at once,
+  without a restart; a blocked device that is connected is disconnected.
+
 ## v1.10.2 (2027-01-01)
 
 ### Fixed

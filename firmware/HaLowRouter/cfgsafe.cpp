@@ -135,9 +135,7 @@ static void applyLiveFrom(const String &blob) {
   configDefaults(*p);
   bool ok = blob.isEmpty() || configParse(blob.c_str(), *p, *p, err);
   if (ok) {
-    cfg.halow.apIsolate = p->halow.apIsolate;
-    cfg.sys.autoUpdate = p->sys.autoUpdate;
-    cfg.sys.updateHour = p->sys.updateHour;
+    configCopyLive(cfg, *p);
     configNoteRunning();
   } else {
     logf("config: previous config does not parse (%s); live keys left as they are", err.c_str());

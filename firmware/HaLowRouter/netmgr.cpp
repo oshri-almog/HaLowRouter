@@ -52,6 +52,7 @@
 #include "battery.h"
 #include "display.h"
 #include "netstats.h"
+#include "lanfilter.h"
 #include <esp_heap_caps.h>
 #if HLR_HALOW_MORSE
 #include <bootloader_random.h>
@@ -410,6 +411,63 @@ bool netIsUplinkNetifT(const struct netif *n) {
 bool netLanUp(int lan) { return lan >= 0 && lan < LAN_COUNT && netifIp(lanNetif(lan)) != 0; }
 
 struct netif *netLanNetif(int lan) { return lan >= 0 && lan < LAN_COUNT ? lanNetif(lan) : nullptr; }
+
+// cfg's LANs change only at a restart, so the table is made once, by the first packet
+bool netIsolateDrop(const struct netif *inp, const struct pbuf *p) {
+  static LanNet lan[LAN_COUNT];
+  static int8_t any = -1;
+  if (any < 0) {
+    any = 0;
+    for (int i = 0; i < LAN_COUNT; i++) {
+      lan[i] = {lanActive(i), lanCfg(i).isolate, (uint32_t)lanCfg(i).ip, (uint32_t)lanCfg(i).mask};
+      if (lan[i].active && lan[i].isolate) any = 1;
+    }
+  }
+  if (!any) return false;
+  int in = netLanOfNetif(inp);
+  uint8_t h[76];   // the longest IPv4 header and the TCP flags
+  size_t n = in < 0 ? 0 : pbuf_copy_partial(p, h, sizeof(h), 0);
+  if (n < IP_HLEN) return false;   // from an uplink, or nothing lwIP would take
+  ip4_addr_t dst;
+  memcpy(&dst.addr, h + 16, 4);
+  bool own = ip4_addr_ismulticast(&dst);
+  for (struct netif *f = netif_list; f && !own; f = f->next)
+    own = netif_is_up(f) && (ip4_addr_cmp(&dst, netif_ip4_addr(f)) || ip4_addr_isbroadcast(&dst, f));
+  return lanFilterDrop(lan, LAN_COUNT, in, own, dst.addr, h, n,
+                       in == LAN_HALOW && configMeshGwNumbered(cfg) ? MESHGW_PORT : 0);
+}
+
+static bool wifiBlocked(const uint8_t *mac) {
+  for (int i = 0; i < cfg.wifi.blockedN; i++)
+    if (!memcmp(cfg.wifi.blocked[i], mac, 6)) return true;
+  return false;
+}
+
+bool netWifiBlockedFrame(const struct netif *inp, const struct pbuf *p) {
+  return cfg.wifi.blockedN && p->len >= 12 && inp == lanNetif(LAN_WIFI) && wifiBlocked((const uint8_t *)p->payload + 6);
+}
+
+void netWifiKickBlocked() {
+  if (!s_wifiStarted || !lanActive(LAN_WIFI)) return;
+  uint16_t aid;
+  for (int i = 0; i < cfg.wifi.blockedN; i++)
+    if (esp_wifi_ap_get_sta_aid(cfg.wifi.blocked[i], &aid) == ESP_OK && aid) esp_wifi_deauth_sta(aid);
+}
+
+// The driver has no list of refused devices: a blocked one is sent away as soon as it has joined, and
+// none of its frames is taken meanwhile (netWifiBlockedFrame), so it does not even get an address.
+static bool refuseBlocked(const uint8_t *mac, uint8_t aid) {
+  static uint8_t last[6];
+  static uint32_t lastMs = 0;
+  if (!wifiBlocked(mac)) return false;
+  if (aid) esp_wifi_deauth_sta(aid);   // 0 would be everybody
+  if (!lastMs || memcmp(last, mac, 6) || millis() - lastMs > 600000) {   // it keeps trying: one line in 10 minutes
+    logf("wifi: AP client %s refused (wifi.blocked)", macStr(mac).c_str());
+    memcpy(last, mac, 6);
+    lastMs = millis() | 1;
+  }
+  return true;
+}
 
 int8_t netUplinkRssi(const uint8_t *gwMac) {
   int v = 0;
@@ -1267,10 +1325,11 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
       if (!uplinksMulti()) learnWanDns(WiFi.dnsIP(0), WiFi.dnsIP(1));
       break;
     case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
+      if (refuseBlocked(info.wifi_ap_staconnected.mac, info.wifi_ap_staconnected.aid)) break;
       logf("wifi: AP client %s joined", macStr(info.wifi_ap_staconnected.mac).c_str());
       break;
     case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
-      logf("wifi: AP client %s left", macStr(info.wifi_ap_stadisconnected.mac).c_str());
+      if (!wifiBlocked(info.wifi_ap_stadisconnected.mac)) logf("wifi: AP client %s left", macStr(info.wifi_ap_stadisconnected.mac).c_str());
       break;
     case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED:
       leaseRecord(LAN_WIFI, info.wifi_ap_staipassigned.mac, info.wifi_ap_staipassigned.ip.addr);
@@ -2394,6 +2453,9 @@ void *netStatusTree() {
     cJSON_AddBoolToObject(caps, "lora", loraBoardHas());               // optional LoRa module (lora.cpp)
   cJSON_AddStringToObject(caps, "lora_chip", loraChip());            // LR2021 (RC32) / SX1262 (XIAO)
     cJSON_AddBoolToObject(caps, "gps", gpsBoardHas());                 // optional GPS receiver (gps.cpp)
+    cJSON_AddBoolToObject(caps, "gps_set", true);                      // 1.11: POST /api/gps/position
+    cJSON_AddBoolToObject(caps, "lan_isolate", true);                  // 1.11: *.lan.isolate
+    cJSON_AddBoolToObject(caps, "wifi_blocked", configBoardHasWifi()); // 1.11: wifi.blocked
     cJSON_AddBoolToObject(caps, "display", displayBoardHas());         // optional TFT display (display.cpp)
     cJSON *um = cJSON_AddArrayToObject(caps, "usb_modes");             // "wan" (USB uplink): Heltec backend only
     for (int m = USB_OFF; m <= USB_WAN; m++)
@@ -2661,6 +2723,7 @@ void *netStatusTree() {
     cJSON_AddBoolToObject(o, "dhcp", l.dhcp);
     cJSON_AddBoolToObject(o, "nat", l.nat);
     cJSON_AddBoolToObject(o, "nat_active", s_naptIp[i] != 0);
+    cJSON_AddBoolToObject(o, "isolate", l.isolate);
     cJSON_AddItemToArray(lans, o);
   }
 

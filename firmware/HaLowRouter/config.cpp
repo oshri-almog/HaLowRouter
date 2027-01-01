@@ -7,6 +7,7 @@
 #include "dhcpkeep.h"
 #include "mgmt.h"
 #include "cfgsafe.h"
+#include "netmgr.h"
 #include <esp_mac.h>
 #include "cJSON.h"
 #include "lora.h"
@@ -621,6 +622,7 @@ static cJSON *lanToJson(const LanCfg &l) {
   addIp(o, "dhcp_end", l.dhcpEnd);
   cJSON_AddNumberToObject(o, "lease_min", l.leaseMin);
   cJSON_AddBoolToObject(o, "nat", l.nat);
+  cJSON_AddBoolToObject(o, "isolate", l.isolate);
   return o;
 }
 
@@ -714,6 +716,12 @@ String configToJson(const RouterConfig &c, bool includeSecrets) {
   if (!includeSecrets) cJSON_AddBoolToObject(wifi, "sta_pass_set", c.wifi.staPass[0] != 0);
   cJSON_AddBoolToObject(wifi, "sta_open", !c.wifi.staPass[0]);
   cJSON_AddNumberToObject(wifi, "tx_power_qdbm", c.wifi.txPowerQdBm);
+  cJSON *blk = cJSON_AddArrayToObject(wifi, "blocked");
+  for (int i = 0; i < c.wifi.blockedN; i++) {
+    char m[18];
+    macToStr(m, c.wifi.blocked[i]);
+    cJSON_AddItemToArray(blk, cJSON_CreateString(m));
+  }
 
   cJSON *hl = cJSON_AddObjectToObject(root, "halow");
   cJSON_AddStringToObject(hl, "mode", halowModeName(c.halow.mode));
@@ -948,6 +956,7 @@ static bool lanFromJson(cJSON *o, LanCfg &l, String &err) {
     return false;
   getBool(o, "dhcp", l.dhcp);
   getBool(o, "nat", l.nat);
+  getBool(o, "isolate", l.isolate);
   return true;
 }
 
@@ -1018,6 +1027,28 @@ bool configParseMac(const char *s, uint8_t out[6]) {
     out[i] = (uint8_t)strtoul(hex, nullptr, 16);
   }
   return !(out[0] & 1);
+}
+
+// wifi.blocked: a list of at most MAX_WIFI_BLOCKED MAC addresses; the list given replaces the saved one
+static bool getBlocked(cJSON *o, WifiCfg &w, String &err) {
+  cJSON *a = cJSON_GetObjectItemCaseSensitive(o, "blocked");
+  if (!a) return true;
+  if (!cJSON_IsArray(a)) { err = "wifi.blocked must be a list of MAC addresses"; return false; }
+  if (cJSON_GetArraySize(a) > MAX_WIFI_BLOCKED) { err = "wifi.blocked: at most " + String(MAX_WIFI_BLOCKED) + " devices"; return false; }
+  memset(w.blocked, 0, sizeof(w.blocked));
+  w.blockedN = 0;
+  cJSON *e;
+  cJSON_ArrayForEach(e, a) {
+    uint8_t m[6];
+    if (!configParseMac(cJSON_IsString(e) ? e->valuestring : nullptr, m) || macIsZero(m)) {
+      err = "wifi.blocked: " + jsonValText(e) + " is not a device's MAC address (AA:BB:CC:DD:EE:FF)";
+      return false;
+    }
+    bool dup = false;
+    for (int i = 0; i < w.blockedN; i++) dup |= !memcmp(w.blocked[i], m, 6);
+    if (!dup) memcpy(w.blocked[w.blockedN++], m, 6);
+  }
+  return true;
 }
 
 static bool validMask(IPAddress m) {
@@ -1140,8 +1171,12 @@ static bool validate(const RouterConfig &c, String &err) {
   }
   // Keep the web UI reachable: a LAN, or a WAN with remote admin on, or the USB uplink with admin
   // from the USB host (usb.wan_admin: the phone that is this unit's router manages it)
-  if (n == 0 && !(wans && c.sys.remoteAdmin) && !(c.usb.mode == USB_WAN && c.usb.wanAdmin)) {
-    err = "No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable";
+  // An isolated LAN does not count: its devices do not reach the router's page.
+  bool open = false;
+  for (int i = 0; i < n; i++) open |= !lans[i]->isolate;
+  if (!open && !(wans && c.sys.remoteAdmin) && !(c.usb.mode == USB_WAN && c.usb.wanAdmin)) {
+    err = n ? "Every LAN is isolated and remote admin is off: the web UI would be unreachable"
+            : "No LAN interface (Ethernet LAN, Wi-Fi AP, HaLow AP/mesh gateway or USB LAN) and remote admin is off: the web UI would be unreachable";
     return false;
   }
   for (int u = 0; u < wans; u++) {
@@ -1527,7 +1562,7 @@ static bool parseInto(cJSON *root, const RouterConfig &base, RouterConfig *c, St
     ok = ok && getNum(o, "ap_channel", c->wifi.apChannel, 1, WIFI_MAX_CHANNEL, err) &&
          getNum(o, "ap_max_clients", c->wifi.apMaxClients, 1, 10, err) &&
          getNum(o, "tx_power_qdbm", c->wifi.txPowerQdBm, 0, 84, err) &&
-         lanFromJson(cJSON_GetObjectItem(o, "lan"), c->wifi.lan, err);
+         lanFromJson(cJSON_GetObjectItem(o, "lan"), c->wifi.lan, err) && getBlocked(o, c->wifi, err);
   }
   if (ok && (o = cJSON_GetObjectItem(root, "halow"))) {
     if ((s = jstr(o, "mode")) && !halowModeFrom(s, c->halow.mode)) { err = String("halow.mode: unknown value '") + s + "'"; ok = false; }
@@ -2294,6 +2329,21 @@ static RouterConfig *postBase(String &err) {
   return b;
 }
 
+static bool blockedSame(const WifiCfg &a, const WifiCfg &b) {
+  return a.blockedN == b.blockedN && !memcmp(a.blocked, b.blocked, sizeof(a.blocked));
+}
+
+void configCopyLive(RouterConfig &to, const RouterConfig &from) {
+  to.halow.apIsolate = from.halow.apIsolate;
+  to.sys.autoUpdate = from.sys.autoUpdate;
+  to.sys.updateHour = from.sys.updateHour;
+  if (blockedSame(to.wifi, from.wifi)) return;
+  to.wifi.blockedN = 0;   // the network tasks read the list while it changes: empty, then the new one
+  memcpy(to.wifi.blocked, from.wifi.blocked, sizeof(to.wifi.blocked));
+  to.wifi.blockedN = from.wifi.blockedN;
+  if (&to == &cfg) netWifiKickBlocked();
+}
+
 // Validate `json` on top of the saved config and write the result to flash.
 // The running config is NOT modified: the new settings take effect at the next
 // boot (callers reboot right away), so tasks reading cfg never see a half-copied
@@ -2308,29 +2358,24 @@ bool configSaveJson(const char *json, String &err, bool *live, String *prevBlob)
   if (ok && prevBlob) configReadBlob(*prevBlob);
   if (ok && !saveConfig(*n, err)) ok = false;
   bool liveChange = n->halow.apIsolate != cfg.halow.apIsolate || n->sys.autoUpdate != cfg.sys.autoUpdate ||
-                    n->sys.updateHour != cfg.sys.updateHour;
+                    n->sys.updateHour != cfg.sys.updateHour || !blockedSame(n->wifi, cfg.wifi);
   if (ok && live && liveChange && !wasPending) {
     // Only live settings changed: halow.ap_isolate (the station relay reads it on every loop
-    // pass), sys.auto_update and sys.update_hour (the update scheduler reads them on every
-    // pass). The running config takes them now. Each is written in one store, so readers see
-    // the old or the new value. Anything else changed too, or nothing at all: applied at the
-    // reboot, as always.
+    // pass), wifi.blocked (looked up for every frame), sys.auto_update and sys.update_hour (the
+    // update scheduler reads them on every pass). The running config takes them now. Anything
+    // else changed too, or nothing at all: applied at the reboot, as always.
     RouterConfig *t = new RouterConfig(cfg);
-    t->halow.apIsolate = n->halow.apIsolate;
-    t->sys.autoUpdate = n->sys.autoUpdate;
-    t->sys.updateHour = n->sys.updateHour;
+    configCopyLive(*t, *n);
     if (configToJson(*t, true) == configToJson(*n, true)) {
       *live = true;
-      if (cfg.halow.apIsolate != n->halow.apIsolate) {
-        cfg.halow.apIsolate = n->halow.apIsolate;
-        logf("config: halow.ap_isolate=%s applied without a restart", cfg.halow.apIsolate ? "true" : "false");
-      }
-      if (cfg.sys.autoUpdate != n->sys.autoUpdate || cfg.sys.updateHour != n->sys.updateHour) {
-        cfg.sys.autoUpdate = n->sys.autoUpdate;
-        cfg.sys.updateHour = n->sys.updateHour;
+      if (cfg.halow.apIsolate != n->halow.apIsolate)
+        logf("config: halow.ap_isolate=%s applied without a restart", n->halow.apIsolate ? "true" : "false");
+      if (cfg.sys.autoUpdate != n->sys.autoUpdate || cfg.sys.updateHour != n->sys.updateHour)
         logf("config: sys.auto_update=%s, sys.update_hour=%u applied without a restart",
-             cfg.sys.autoUpdate ? "true" : "false", (unsigned)cfg.sys.updateHour);
-      }
+             n->sys.autoUpdate ? "true" : "false", (unsigned)n->sys.updateHour);
+      if (!blockedSame(cfg.wifi, n->wifi))
+        logf("config: wifi.blocked (%u devices) applied without a restart", (unsigned)n->wifi.blockedN);
+      configCopyLive(cfg, *n);
       configNoteRunning();
     }
     delete t;

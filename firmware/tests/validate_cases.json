@@ -183,5 +183,16 @@
   ["remote admin from: prefix 33 (1.10)", {"sys": {"remote_admin_from": ["192.168.81.0/33"]}}, "sys.remote_admin_from: \"192.168.81.0/33\" is not a CIDR"],
   ["remote admin from: a host name (1.10)", {"sys": {"remote_admin_from": ["router.lan/24"]}}, "is not a CIDR (a.b.c.d/n)"],
   ["remote admin from: a number (1.10)", {"sys": {"remote_admin_from": [24]}}, "sys.remote_admin_from: entries are strings"],
-  ["remote admin from: none (1.10)", {"sys": {"remote_admin": true, "remote_admin_from": []}}, null, {"via": "check"}]
+  ["remote admin from: none (1.10)", {"sys": {"remote_admin": true, "remote_admin_from": []}}, null, {"via": "check"}],
+  ["networks kept apart (1.11)", {"wifi": {"lan": {"isolate": true}}}, null, {"via": "check", "board": "*", "backend": "*"}],
+  ["every LAN kept apart (1.11)", {"wifi": {"lan": {"isolate": true}}, "halow": {"mode": "ap", "lan": {"isolate": true}}, "usb": {"mode": "off"}, "sys": {"remote_admin": false}}, "Every LAN is isolated"],
+  ["every LAN kept apart, USB (1.11)", {"usb": {"mode": "lan", "lan": {"isolate": true}}, "sys": {"remote_admin": false}}, "Every LAN is isolated", {"board": "xiao", "backend": "morse"}],
+  ["every LAN kept apart, the USB host manages it (1.11)", {"wifi": {"mode": "ap", "lan": {"isolate": true}}, "halow": {"mode": "ap", "lan": {"isolate": true}}, "usb": {"mode": "wan", "wan_admin": true}, "sys": {"remote_admin": false}}, null, {"via": "check"}],
+  ["blocked devices (1.11)", {"wifi": {"blocked": ["02:00:5E:10:00:01", "02:00:5e:10:00:0a"]}}, null, {"via": "check", "board": "*", "backend": "*"}],
+  ["no blocked devices (1.11)", {"wifi": {"blocked": []}}, null, {"via": "check"}],
+  ["blocked devices: not a list (1.11)", {"wifi": {"blocked": "02:00:5E:10:00:01"}}, "wifi.blocked must be a list of MAC addresses", {"board": "*", "backend": "*"}],
+  ["blocked devices: a name (1.11)", {"wifi": {"blocked": ["phone"]}}, "wifi.blocked: phone is not a device's MAC address"],
+  ["blocked devices: a number (1.11)", {"wifi": {"blocked": [7]}}, "wifi.blocked: 7 is not a device's MAC address"],
+  ["blocked devices: a group address (1.11)", {"wifi": {"blocked": ["FF:FF:FF:FF:FF:FF"]}}, "is not a device's MAC address"],
+  ["blocked devices: 33 (1.11)", {"wifi": {"blocked": ["02:00:5E:10:00:00", "02:00:5E:10:00:01", "02:00:5E:10:00:02", "02:00:5E:10:00:03", "02:00:5E:10:00:04", "02:00:5E:10:00:05", "02:00:5E:10:00:06", "02:00:5E:10:00:07", "02:00:5E:10:00:08", "02:00:5E:10:00:09", "02:00:5E:10:00:0A", "02:00:5E:10:00:0B", "02:00:5E:10:00:0C", "02:00:5E:10:00:0D", "02:00:5E:10:00:0E", "02:00:5E:10:00:0F", "02:00:5E:10:00:10", "02:00:5E:10:00:11", "02:00:5E:10:00:12", "02:00:5E:10:00:13", "02:00:5E:10:00:14", "02:00:5E:10:00:15", "02:00:5E:10:00:16", "02:00:5E:10:00:17", "02:00:5E:10:00:18", "02:00:5E:10:00:19", "02:00:5E:10:00:1A", "02:00:5E:10:00:1B", "02:00:5E:10:00:1C", "02:00:5E:10:00:1D", "02:00:5E:10:00:1E", "02:00:5E:10:00:1F", "02:00:5E:10:00:20"]}}, "wifi.blocked: at most 32 devices"]
 ]
