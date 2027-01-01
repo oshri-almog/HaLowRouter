@@ -816,8 +816,8 @@ access points on the USB of a SegAP device (ESP32-P4); one is a HaLow access poi
 | Test | Result |
 |---|---|
 | Install: signed upload from the management server, through each board's host | all four boards back after 15 to 30 s with 1.11.0, kept after the confirm |
-| UDP NAT: 27 STUN requests at once out of one socket, through RC32, HaLow, RC32 | 27 of 27 answered, twice; also with 20 ms between the requests (1.10.2: 1 of 27) |
-| Load over the same path | 2.8 + 1.0 Mbit/s for 4 minutes |
+| UDP NAT: 27 STUN requests at once out of one socket, through RC32, HaLow, RC32 | 430 of 432 answered in 16 rounds, half of them with 20 ms between the requests (1.10.2: 1 of 27 in each round); over a cable without a HaLowRouter 215 of 216. Three rounds a few minutes before had 3, 26 and 25 of 27, at a time when a download over the same link was slow, too; the cause was not looked for |
+| Load over the same path | 5.3 + 1.1 Mbit/s for a minute; an earlier 1.11.0 build 2.8 + 1.0 Mbit/s for 4 minutes |
 | Position from the host | shown on three boards, and gone again after it was cleared |
 | Networks kept apart: Wi-Fi and HaLow of one board | a ping from one to a device in the other: no answer; the internet works in both |
 | Blocked Wi-Fi device | thrown out at once, without a restart, and refused again each time it tried to come back |
