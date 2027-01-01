@@ -788,3 +788,22 @@ lines before this restart (reset reason 3)"). The first boot after the update fr
   from the router, which reaches the station through the via unit's NAT as 192.168.160.102): remote admin off: 403;
   on, only from `192.168.160.102/32`: 401 (admitted, the login refused); only from `10.99.0.0/16`: 403; off again: 403.
 
+## 1.10.2: a HaLow station that stood still under traffic (30 Dec 2026 to 1 Jan 2027)
+
+Rig: an RC32 station, its USB network ("lan") on an ESP32-P4 board that takes its internet from it, 5 dBm; a second RC32 as
+access point with a phone as its uplink. Traffic: a Wi-Fi client of the P4 board, or the board's web page every 2 s.
+
+| Firmware | Traffic | Result |
+|---|---|---|
+| 1.10.1 | a 25 s download every 90 s, a ping per second | stuck after 8 minutes (`loop_stuck`, `net`), 180 s until the restart; the same about every 5 to 10 minutes of a night |
+| 1.10.2 without the power save change | the same | 42 minutes without a fault (1784 of 1795 pings, about 530 kB/s in every download); later the chip fault came once by itself: found by the health check, back on HaLow after 22 s |
+| 1.10.2 as released | 80 s and 45 s at full load | no request lost |
+| 1.10.2 as released | a page every 2 s for 62 minutes, 58 MB over HaLow | 1847 of 1848 pages, no restart, no chip restart, `int_min` 66 KB |
+
+- **Dead chip on purpose:** `halowtest chip`: the driver gives up after 10 s, back on HaLow after 20 s. `halowtest chip restart`
+  (the call that used to hang): restart after 23 s with `loop_stuck`, back after 30 s. The driver's messages are in the next boot's log.
+- **Address of a USB uplink:** 7 cases in `tools/check_validate_parity.js`, 4 of them fail with the old rule.
+- **Installed** through the management server over the P4 board's USB (signed upload, 2.8 MB, under 45 s), kept after its confirm.
+- **Not run on hardware:** the two XIAO images; they build and pass every post-link check.
+
+App images (7754801, SHA-256): RC32 `cc5d31cd…b2e4` (2849408 B), XIAO `6f1f6cd8…108b` (2720032 B), XIAO Elecrow `d970351d…c4a6` (2720064 B).

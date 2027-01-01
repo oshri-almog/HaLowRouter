@@ -300,6 +300,30 @@ if (WAN) {
   const one = applied0(BENCH, { wifi: { mode: 'ap' }, usb: { mode: 'wan' } }, 'rc32', 'heltec');
   wcheck('single WAN moved onto USB keeps the USB block', one && one.wan.ifs.usb.dhcp === true && one.wan.dhcp === true,
          one && { wan: one.wan.dhcp, usb: one.wan.ifs.usb });
+  // ... and the other way round (1.10.2): a phone link's static block stays USB's when the unit moves to HaLow or Wi-Fi
+  const apply = (b, patch) => applied0(b, patch, 'rc32', 'heltec');
+  const phone = apply(HLR.defaults('rc32', 'heltec'), { eth: { mode: 'off' }, halow: { mode: 'off' }, wifi: { mode: 'ap' }, usb: { mode: 'wan' },
+    wan: { ifs: { usb: { dhcp: false, ip: '10.48.1.2', mask: '255.255.255.0', gw: '10.48.1.1' } } } });
+  wcheck('a unit whose only uplink is a phone link', phone && phone.wan.ip === '10.48.1.2' && phone.wan.dhcp === false, phone && phone.wan);
+  const move = { usb: { mode: 'lan' }, halow: { mode: 'sta', ssid: 'Net', pass: 'net-pass-1' } };
+  const clean = (c) => c && c.wan.ifs.halow.dhcp === true && c.wan.dhcp === true && c.wan.ifs.halow.ip !== '10.48.1.2' && c.wan.ifs.usb.ip === '10.48.1.2';
+  const say = (c) => c && { wan: [c.wan.dhcp, c.wan.ip], halow: c.wan.ifs.halow, usb: c.wan.ifs.usb && c.wan.ifs.usb.ip };
+  const m1 = phone && apply(phone, move);
+  wcheck('USB to HaLow in one step', clean(m1), say(m1));
+  const m2 = phone && apply(apply(phone, { usb: { mode: 'lan' } }), { halow: move.halow });
+  wcheck('USB to HaLow with no uplink in between', clean(m2), say(m2));
+  const whole = phone && JSON.parse(JSON.stringify(HLR.exportConfig(phone)));
+  if (whole) { whole.usb.mode = 'lan'; Object.assign(whole.halow, move.halow); }
+  const m3 = whole && apply(phone, whole);
+  wcheck('USB to HaLow by a whole document', clean(m3), say(m3));
+  const LEG = ['dhcp', 'ip', 'mask', 'gw', 'dns1', 'dns2'];
+  const old = phone && Object.assign({ wan: Object.fromEntries(LEG.map((k) => [k, phone.wan[k]])) }, move);
+  const m4 = old && apply(phone, old);
+  wcheck('USB to HaLow by a tool that hands back only the legacy keys', clean(m4), say(m4));
+  const m5 = phone && apply(phone, Object.assign({ wan: { dhcp: false, ip: '192.168.7.9', mask: '255.255.255.0', gw: '192.168.7.1' } }, move));
+  wcheck('... but an address given with the move is taken', m5 && m5.wan.ifs.halow.ip === '192.168.7.9' && m5.wan.ifs.halow.dhcp === false, say(m5));
+  const m6 = m1 && apply(apply(m1, { wan: { dhcp: false, ip: '192.168.7.9', mask: '255.255.255.0', gw: '192.168.7.1' } }), { halow: { mode: 'off' }, wifi: { mode: 'sta', sta_ssid: 'W', sta_pass: 'wifi-pass-1' } });
+  wcheck('HaLow to Wi-Fi still takes the address along', m6 && m6.wan.ifs.wifi.ip === '192.168.7.9', m6 && m6.wan);
   // the status of a USB uplink beside the Wi-Fi client
   const st = HLR.status(WAN, 'rc32', { uptimeS: 3600 });
   const u = st.usb || {};

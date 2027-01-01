@@ -38,6 +38,7 @@
 #include "memguard.h"
 #include "ipfrag.h"
 #include "halow_sta.h"
+#include "halow_log.h"
 #include "dnsproxy.h"
 #include "uplink_wrap.h"
 #include "uplinks.h"
@@ -1164,6 +1165,16 @@ static void halowBegin() {
 
   HaLow.init(h.region);
   memguardHalowUp();
+  if (h.mode == HALOW_STA) {
+    // Heltec's library switches 802.11 power save off for an AP and a mesh, but not for this firmware's own
+    // station start: the radio chip slept between frames, and every few minutes of traffic it did not wake
+    // up again ("Failed to write page", 1.10.2). A router wants it off anyway, for the latency.
+    if (mmwlan_set_power_save_mode(MMWLAN_PS_DISABLED) != MMWLAN_SUCCESS) logf("halow: power save could not be switched off");
+    // A chip that stops answering nevertheless is found by the driver's health check. Its default of
+    // 60-120 s is later than this firmware's own link check (40 s), whose re-association hangs on a dead
+    // chip. An AP keeps the default.
+    mmwlan_set_health_check_interval(10000, 15000);
+  }
   if (h.txPowerDbm) {
     // can only lower the power below the regulatory maximum; useful for short links
     // and bench setups where full power saturates the other radio's receiver
@@ -1340,6 +1351,7 @@ extern "C" void __wrap_mmosal_impl_assert(void) {
   netRestartRecord(RST_HALOW_ASSERT);
   s_rstD1 = f ? f->fileid : 0;
   s_rstD2 = f ? f->line : 0;
+  halowLogLastWords();   // what the driver said before, if the loop is stuck and did not write it to the log
   logLastWords("halow: MMOSAL assert in the HaLow driver, restarting");
   __real_mmosal_impl_assert();
 }

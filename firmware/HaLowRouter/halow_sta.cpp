@@ -7,11 +7,33 @@
 #include <esp_heap_caps.h>
 #include "mmwlan.h"
 #include "mmipal.h"
+#include "mmhal_wlan.h"
 #include "logbuf.h"
 #include "memguard.h"
+#include "loopwd.h"
 
 #ifndef HLR_STA_QUIESCE_MS
 #define HLR_STA_QUIESCE_MS 200   // queued HaLow TX data drains before a station restart (Heltec)
+#endif
+
+#ifndef HLR_STA_RESTART_MAX_S
+#define HLR_STA_RESTART_MAX_S 20   // a station restart that takes longer never ends (Heltec)
+#endif
+
+// Around the driver calls that wait for the radio chip (mmwlan_sta_disable waits without limit): with a chip that no longer
+// answers they never return (bench, 2026-12-30: an RC32 station under load), the network stack stands still with them, and
+// only a restart helps. Heltec only: the loop task makes these calls there; on Morse builds the halow task does.
+struct ChipCall {
+#if !HLR_HALOW_MORSE
+  static int depth;
+  ChipCall() { if (!depth++) loopWdLimit(HLR_STA_RESTART_MAX_S); }
+  ~ChipCall() { if (!--depth) loopWdLimit(0); }
+#else
+  ChipCall() {}   // not empty by default: no "unused variable"
+#endif
+};
+#if !HLR_HALOW_MORSE
+int ChipCall::depth = 0;   // loop task only
 #endif
 
 static const uint32_t RETRY_MS = 10000;
@@ -68,6 +90,7 @@ static void staCb(enum mmwlan_sta_state st) {
 }
 
 static enum mmwlan_status enableNow(const char *what) {
+  ChipCall limit;
   enum mmwlan_status st = mmwlan_sta_enable(&s_args, staCb);
   if (st == MMWLAN_SUCCESS) {
     s_retryAt = 0;
@@ -82,6 +105,7 @@ static enum mmwlan_status enableNow(const char *what) {
 
 // abort any scan, disable, enable with the current args
 static enum mmwlan_status restartSta(const char *what) {
+  ChipCall limit;
 #if !HLR_HALOW_MORSE
   // Heltec library (bench, E2): a disable while IP data is being paged to the chip can break
   // the host-chip link ("morse_pageset_write Failed to write page", command timeouts, then an
@@ -238,6 +262,7 @@ void halowStaHold(bool hold) {
     return;
   }
   s_retryAt = 0;
+  ChipCall limit;
   (void)mmwlan_scan_abort();
   enum mmwlan_status st = mmwlan_sta_disable();
   if (st != MMWLAN_SUCCESS && st != MMWLAN_SHUTDOWN_BLOCKED) logf("halow: hold: mmwlan_sta_disable returned %d", (int)st);
@@ -264,6 +289,7 @@ bool halowStaHeld() { return s_held; }
 enum mmwlan_status halowStaTestStall() {
   if (!s_running || s_held) return MMWLAN_UNAVAILABLE;
   s_retryAt = 0;   // a pending enable retry would undo the stall
+  ChipCall limit;
 #if !HLR_HALOW_MORSE
   memguardTxHold(true);   // as restartSta: no data paged to the chip around the disable
 #endif
@@ -277,6 +303,15 @@ enum mmwlan_status halowStaTestStall() {
 #endif
   return st == MMWLAN_SHUTDOWN_BLOCKED ? MMWLAN_SUCCESS : st;
 }
+
+#if !HLR_HALOW_MORSE
+bool halowStaTestChip(bool restart) {
+  if (!s_running || s_held) return false;
+  mmhal_wlan_hard_reset();
+  if (restart) restartSta("test");
+  return true;
+}
+#endif
 
 bool halowStaAssocBssid(uint8_t out[6]) {
   portENTER_CRITICAL(&s_mux);
@@ -510,7 +545,11 @@ enum mmwlan_status halowScanStart(HalowScanOwner o, bool directed, uint32_t dwel
     req.args.ssid_len = s_ssidLen;
   }
   if (dwellMs) req.args.dwell_time_ms = dwellMs;   // the dwell on the home channel stays the SDK's
-  enum mmwlan_status st = mmwlan_scan_request(&req);
+  enum mmwlan_status st;
+  {
+    ChipCall limit;
+    st = mmwlan_scan_request(&req);
+  }
   if (st != MMWLAN_SUCCESS) {
     // a rejected request may already have ended it through scanDoneCb (TERMINATED)
     now = stamp(millis());

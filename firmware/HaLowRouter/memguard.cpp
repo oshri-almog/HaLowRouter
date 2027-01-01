@@ -171,6 +171,7 @@ void memguardJson(cJSON *o) {
     cJSON_AddNumberToObject(o, "umac_rxq_dropped", u.datapath_rxq_frames_dropped);
     cJSON_AddNumberToObject(o, "umac_txq_dropped", u.datapath_txq_frames_dropped);
     cJSON_AddNumberToObject(o, "driver_rx_alloc_failures", u.datapath_driver_rx_alloc_failures);
+    cJSON_AddNumberToObject(o, "halow_chip_restarts", u.hw_restart_counter);   // by the driver's health check (1.10.2)
   }
 }
 

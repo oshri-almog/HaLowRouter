@@ -1555,12 +1555,17 @@
     // Which uplink block the legacy wan keys address, now that the modes and order are final.
     // Old tools send only the legacy keys, meaning the primary.
     var p = primaryOf(c);
+    // the running config's legacy block is the USB uplink's, also after the unit had no uplink for a while (1.10.2)
+    var wanBlockIsUsb = function (b) {
+      var q = primaryOf(b);
+      return q !== 'none' ? q === 'usb' : !b.wan.dhcp && sameAddr(b.wan, b.wan.ifs.usb);
+    };
     if (ok && p !== 'none' && !ifsGiven[p]) {
-      if (legacyGiven) c.wan.ifs[p] = addrOf(c.wan);
+      if (legacyGiven) { if (p === 'usb' || !wanBlockIsUsb(base) || !sameAddr(c.wan, base.wan)) c.wan.ifs[p] = addrOf(c.wan); }
       // a single-WAN config moved to another interface: its one address block moves along (not
       // when the old WAN stays on as a second uplink: it keeps that block). Never onto the USB
       // uplink: a static block left from another WAN would put it outside the USB host's subnet.
-      else if (p !== 'usb' && p !== primaryOf(base) && uplinksOf(base).length <= 1 && uplinksOf(c).length === 1) c.wan.ifs[p] = addrOf(base.wan);
+      else if (p !== 'usb' && p !== primaryOf(base) && uplinksOf(base).length <= 1 && uplinksOf(c).length === 1 && !wanBlockIsUsb(base)) c.wan.ifs[p] = addrOf(base.wan);
     } else if (ok && p !== 'none' && legacyGiven && posted) {
       // Both given (a whole document): the legacy keys copy wan.ifs.<primary>. Compared with the
       // running config: a changed copy beside an unchanged wan.ifs.<primary> is the primary's new
@@ -1570,7 +1575,7 @@
       var u = c.wan.ifs[p], uw = base.wan.ifs[p];
       if (p !== primaryOf(base) && uplinksOf(base).length <= 1 && uplinksOf(c).length === 1 &&
           sameAddr(c.wan, base.wan) && sameAddr(u, uw)) {
-        if (p !== 'usb') c.wan.ifs[p] = addrOf(base.wan);   // the one WAN moved, neither copy changed (USB keeps its own, as above)
+        if (p !== 'usb' && !wanBlockIsUsb(base)) c.wan.ifs[p] = addrOf(base.wan);   // the one WAN moved, neither copy changed (USB's block stays USB's, as above)
       } else if (!sameAddr(c.wan, base.wan) && sameAddr(u, uw)) {
         c.wan.ifs[p] = addrOf(c.wan);   // only the copy changed
       } else if (!sameAddr(c.wan, base.wan)) {   // both changed

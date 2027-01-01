@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.10.2 (2027-01-01)
+
+### Fixed
+- **A HaLow station on an RC32 stood still for more than 4 minutes, again and again, while it carried traffic** (bench: a station
+  giving an ESP32-P4 board internet over USB, every 5 to 10 minutes). Two faults, one behind the other:
+  - **802.11 power save was on for stations.** Heltec's library switches it off for an access point and a mesh, this firmware's own
+    station start did not. The radio chip slept between frames and at some point did not wake up any more. It is off now, as it always
+    was on the Morse builds (XIAO).
+  - **With a dead chip the unit hung.** The link check noticed after 40 s and re-associated, and that driver call never returned: the
+    loop and the whole network stack stood still with it, USB and the web page included, until the loop watchdog restarted the unit
+    after 180 s. Now the driver checks a station's chip every 15 s (its default is 90 s) and starts a dead one again; when that fails,
+    the unit restarts, and it does so too when a driver call has not returned after 20 s: back on HaLow in 20 to 30 s, tried by
+    resetting the chip on purpose. The BASE selector's crash guard counts such a restart.
+- **A unit moved from the USB uplink to another one took the USB link's fixed address along**, and never got online on HaLow, Wi-Fi or
+  Ethernet, also when it had no uplink in between. The USB uplink's address belongs to that link: the other uplink keeps its own
+  block (DHCP unless set).
+
+### Added
+- **The HaLow driver's error messages are in the log** (`halow driver: E ... Failed to write page`), also those of the last moments
+  before a restart. They went to a serial port nobody reads while USB networking is on. Repeated ones are counted.
+- `mem.halow_chip_restarts` in the status: how often the driver has started its chip again without a restart of the unit.
+- Console `halowtest chip` and `halowtest chip restart`: the radio chip is reset without telling the driver, for testing both ways back.
+
 ## v1.10.1 (2026-12-23)
 
 ### Fixed

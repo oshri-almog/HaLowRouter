@@ -45,6 +45,11 @@ bool halowStaRunning();                   // any task: halowStaStart() was calle
 enum mmwlan_sta_state halowStaState();    // any task: last state the driver reported
 uint32_t halowStaConnGen();               // any task: number of MMWLAN_STA_CONNECTED events
 bool halowStaHeld();                      // any task: halowStaHold(true) in force
+#if !HLR_HALOW_MORSE
+// owner: halowtest chip (the radio chip is reset behind the driver's back, as one that crashed), then, with
+// [restart], the station restart that hangs on such a chip
+bool halowStaTestChip(bool restart);
+#endif
 enum mmwlan_status halowStaTestStall();   // owner: halowtest stall (station off, the firmware not told)
 // any task: associated, and the BSSID was read (halowStaService) since the latest CONNECTED,
 // so it is the current AP and not the one before a re-association. out is zeroed when false.
