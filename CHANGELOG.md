@@ -1,5 +1,44 @@
 # Changelog
 
+## v1.11.0 (2027-01-01)
+
+For boards on the USB port of a SegAP device (ESP32-P4), and useful without one. `sys.caps` names each part, so that the
+other side knows what a board can do. And a fix for every router: direct connections through its NAT.
+
+### Fixed
+- **Devices behind a router could not make direct connections** (Tailscale, WireGuard meshes, WebRTC calls, games). The NAT of
+  the ESP32's network library remembers one destination for each UDP socket of a device, the last one: a device that asked 27
+  STUN servers at once out of one socket got 1 answer through a HaLowRouter, and 27 any other way (now 27 of 27, tested
+  through two routers and the HaLow link between them). It also forgot a UDP
+  connection after 2 seconds of silence, often gave it another outer port, and dropped packets from ports below 1024
+  (the time service of Windows, for example). UDP now has a NAT of its own:
+  - A device's socket has one outer port for all destinations and on every uplink, the same number as inside when it is free.
+    It is never a port that the router listens on itself or that a port forward uses.
+  - Up to 128 hosts at once for each socket, 2048 in all, for 512 sockets. A connection is kept for 5 minutes without traffic,
+    a DNS question for 30 seconds. When the table is full, the device that holds the most loses its oldest one, so a device that
+    opens hundreds of sockets does not cut off the others.
+  - An outside host gets in only after the device has sent something to its address. New: it may then answer from another port,
+    which a peer behind a strict NAT needs.
+  - The table takes 64 KB of PSRAM, from the first such packet on. TCP, ping and the port forwards work as before. Status
+    `udpnat`.
+- **A device could open a port of a device in another LAN to the Internet**, by sending a packet with that device's address as
+  its source: the NAT made the way back for the address that the packet named. So a guest on a LAN that is kept apart could
+  let a server outside in to a device of the home LAN. From a LAN with NAT on, the router now takes only packets whose
+  source address belongs to that LAN, for UDP, TCP and ping (status `udpnat.drop_source`). A LAN with NAT off is as before.
+
+### Added
+- **The position from the host** (`caps.gps_set`). The device a board hangs on sends where it is: `POST /api/gps/position`, or
+  `gps set <lat> <lon>` on the console. The board shows it (overview, Location page, display) and shares it with the client list
+  while it has no GPS fix of its own. It works without a receiver and with GPS off, is kept in RAM only, needs no restart, and is
+  forgotten after the time the sender gave (2 minutes by default). It never shows as the board's own GPS: status `gps.host`
+  beside `gps.fix`, `gps.lat` and `gps.lon`, and `"ps":1` in the client list.
+- **Keep apart**, a switch in every LAN's settings (`*.lan.isolate`, `caps.lan_isolate`), for guests and cameras: the LAN's devices
+  reach the uplink, but not the router's other LANs (nor those them), and of the router only DHCP, DNS and ping, so not its page.
+  Port forwards into it still work. Devices of the same LAN still reach each other. The last way to the web page can't be closed
+  with it: such settings are refused.
+- **Blocked devices** on the 2.4 GHz access point (`wifi.blocked`, `caps.wifi_blocked`): up to 32 MAC addresses. Applies at once,
+  without a restart; a blocked device that is connected is disconnected.
+
 ## v1.10.2 (2027-01-01)
 
 ### Fixed

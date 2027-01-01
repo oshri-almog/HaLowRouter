@@ -1,7 +1,7 @@
 /*
  * HaLowRouter web UI demo: SIMULATION of the firmware's status output.
  *
- * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.10.2 unit
+ * Nothing here talks to a router. These functions build the JSON a HaLowRouter 1.11.0 unit
  * would return, from the demo's configuration, so the real web UI (served from GitHub Pages
  * with demo.js intercepting /api/*) behaves like a live unit:
  *
@@ -73,7 +73,7 @@
   'use strict';
   var HLR = window.HLR = window.HLR || {};
 
-  var FW = '1.10.2';
+  var FW = '1.11.0';
   var ZERO = '0.0.0.0';
   var ZERO_MAC = '00:00:00:00:00:00';
 
@@ -337,7 +337,7 @@
 
   function lanDefaults(third) {
     return { ip: '192.168.' + third + '.1', mask: '255.255.255.0', dhcp: true, dhcp_start: '192.168.' + third + '.100',
-             dhcp_end: '192.168.' + third + '.199', lease_min: 120, nat: true };
+             dhcp_end: '192.168.' + third + '.199', lease_min: 120, nat: true, isolate: false };
   }
   function addrDefaults() {
     return { dhcp: true, ip: '192.168.1.2', mask: '255.255.255.0', gw: '192.168.1.1', dns1: '1.1.1.1', dns2: '8.8.8.8' };
@@ -362,7 +362,7 @@
       eth: { mode: 'wan', chip: 'auto', lan: lanDefaults(110),
              pins: { cs: 42, sck: 41, mosi: 40, miso: 38, rst: 39, 'int': 4 }, spi_mhz: 20 },
       wifi: { mode: 'ap', ap_ssid: 'HaLowRouter-' + suffix, ap_pass: 'halowsetup', ap_channel: 6, ap_hidden: false,
-              ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0 },
+              ap_max_clients: 8, lan: lanDefaults(4), sta_ssid: '', sta_pass: '', tx_power_qdbm: 0, blocked: [] },
       halow: { mode: 'ap', region: 'US', ssid: 'HaLowRouter', pass: 'halowrouter', channel: 28, bw: 8, max_stas: 8,
                tx_power_dbm: 0, beacon_tu: 0, dtim: 0, lan: lanDefaults(150), mesh_peers: ['', '', '', ''] },
       usb: { mode: 'off', offer_gateway: true, wan_admin: true, lan: lanDefaults(HLR.usbDefaultThird(B.mac.sta)) },   // this unit's own subnet
@@ -931,6 +931,7 @@
     return { halow_modes: B.halowModes.slice(), regions: B.regions ? B.regions.slice() : null, wifi: B.wifi,
              eth: B.eth, halow_scan: true, max_uplinks: B.morse ? 1 : 4, halow_bases: 4, halow_scan_async: true,
              mesh_gw_max: B.morse ? 0 : 4, lora: true, lora_chip: HLR.loraChip(B.name), gps: true, display: B.name !== 'xiao',
+             gps_set: true, lan_isolate: true, wifi_blocked: B.wifi,
              usb_modes: B.morse ? ['off', 'lan'] : ['off', 'lan', 'wan'],   // configUsbModeAllowed
              mgmt: { api: 1, sign: true, enc: true, confirm: true, check: true, rev: true, mask: true, fw_verify: true, tunnel: true, ota: true } };
   }
@@ -961,6 +962,9 @@
     o.clock_set = false;   // the demo world has NTP
     o.sentences = run ? (up - 3) * 6 : 0;
     o.checksum_errors = 0;
+    var h = rtx.gpsHost, ha = h ? Math.floor((Date.now() - h.at) / 1000) : 0;   // POST /api/gps/position, good for ttl_s
+    o.host = h && ha < h.ttl_s ? { lat: r7(h.lat), lon: r7(h.lon), alt_m: h.alt_m == null ? null : h.alt_m,
+                                   acc_m: h.acc_m == null ? null : h.acc_m, age_s: h.age_s + ha, src: h.src } : null;
     return o;
   }
 
@@ -1379,7 +1383,7 @@
     // LANs
     out.lans = M.lans.map(function (x) {
       return { iface: x.iface, up: x.up, ip: norm(x.l.ip), mask: norm(x.l.mask), dhcp: !!x.l.dhcp, nat: !!x.l.nat,
-               nat_active: !!(x.up && x.l.nat) };
+               nat_active: !!(x.up && x.l.nat), isolate: !!x.l.isolate };
     });
 
     // Port forwards (portFwdStatusJson, same order as the rules)
@@ -1429,6 +1433,10 @@
     out.cpu = { load: 9, cores: [12, 6], mhz: 240 };
     out.ipfrag = { active: true, max_bytes: 16384, fragments: 0, reassembled: 0, pending: 0, timeouts: 0, evicted: 0,
                    drop_oversize: 0, drop_nomem: 0, drop_bad: 0 };
+    // udpnat.cpp: the NAT for UDP
+    out.udpnat = { active: true, mappings: 14, max_mappings: 512, peers: 31, max_peers: 2048, idle_s: 300, out: 42 * up, in: 57 * up,
+                   created: 14 + Math.floor(up / 20), port_changed: 0, refused: 0, expired: Math.floor(up / 20), evicted: 0,
+                   drop_noport: 0, drop_source: 0, no_mem: 0 };
     // battery.cpp: the demo world's cell, slowly discharging from 3.95 V
     var bp = c.battery.pin, bv = Math.round((3.95 - (M.up % 7200) / 7200 * 0.1 + wob(7, M.t, 1) / 200) * 100) / 100;
     out.battery = bp < 0 ? { enabled: false, pin: bp, divider: c.battery.divider, ctrl_pin: c.battery.ctrl_pin, state: 'off', voltage: null, percent: null }

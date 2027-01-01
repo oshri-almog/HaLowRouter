@@ -1,5 +1,7 @@
 // IPv4 fragment reassembly in front of lwIP. See ipfrag.h.
+#include "halow_if.h"   // must be the first include (lwIP struct layout)
 #include "ipfrag.h"
+#include "netmgr.h"
 #include <string.h>
 #include <esp_heap_caps.h>
 #include <lwip/pbuf.h>
@@ -149,6 +151,11 @@ extern "C" err_t __wrap_ip4_input(struct pbuf *p, struct netif *inp) {
       pbuf *q = reass(p, &pass);
       if (!q && !pass) return ERR_OK;   // kept, or dropped and counted
       if (q) p = q;                     // the whole datagram; else the fragment as it came
+    }
+    ih = (const ip_hdr *)p->payload;
+    if (IPH_V(ih) == 4 && netIsolateDrop(inp, p)) {   // networks kept apart (*.lan.isolate)
+      pbuf_free(p);
+      return ERR_OK;
     }
   }
   return __real_ip4_input(p, inp);

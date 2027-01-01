@@ -247,6 +247,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
   <div class="row"><label>Channel</label><select data-k="wifi.ap_channel" data-num></select><div class="help">In AP + client mode set this to your uplink network's channel: the radio is shared, and the router only searches for the uplink on this channel so the AP stays up. Channels 12 and 13 are not available.</div></div>
   <div class="row"><label>Hidden SSID</label><input type="checkbox" data-k="wifi.ap_hidden"></div>
   <div class="row"><label>Max clients</label><input type="number" min="1" max="10" data-k="wifi.ap_max_clients"></div>
+  <div class="row"><label>Blocked devices</label><input type="text" data-k="wifi.blocked" data-csv placeholder="none"><div class="help">MAC addresses, e.g. <i>02:00:5E:10:00:01</i>, separated by commas, up to 32. The access point sends these devices away. Applies at once, without a restart. A phone with a private (random) address can come back with a new one.</div></div>
   <h3 style="margin-top:16px">Wi-Fi LAN</h3><div data-lan="wifi"></div>
  </div>
  <div class="card" data-show="wifi.mode==sta|wifi.mode==apsta">
@@ -379,6 +380,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <h2>Location (GPS)</h2>
  <div class="card">
   <div class="row"><label>GPS receiver</label><input type="checkbox" data-k="gps.enabled"><div class="help">A GPS / GNSS receiver that sends NMEA over a serial line, such as the Heltec GPS hat on the RC32 header (or Seeed's L76K GNSS module on a XIAO's D6/D7). A missing receiver only shows as <i>not found</i> below. Applied at boot.</div></div>
+  <div class="row hide" id="gpsHostRow"><label>Position from the host</label><div id="gpsHost"></div><div class="help">The device this router hangs on (a SegAP board or a script) sent its own position. It is used on the client list and the map while this router has no GPS fix of its own, and forgotten when no new one comes or the router restarts.</div></div>
   <div data-show="gps.enabled==true">
    <div class="row"><label>Set the clock from GPS</label><input type="checkbox" data-k="gps.set_clock"><div class="help">Until NTP sets it: the log, the client list and the BASE / LoRa timers get the right time on a network with no internet.</div></div>
   </div>
@@ -571,6 +573,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
  <div class="row"><label>Router IP</label><input type="text" data-l="ip" data-ip></div>
  <div class="row"><label>Netmask</label><input type="text" data-l="mask" data-ip></div>
  <div class="row"><label>NAT to WAN</label><input type="checkbox" data-l="nat"><div class="help">Off = plain routing (your upstream router then needs a route back to this subnet).</div></div>
+ <div class="row"><label>Keep apart</label><input type="checkbox" data-l="isolate"><div class="help">For guests and cameras: devices here reach the uplink, but not the router's other LANs (nor those them), and of the router only DHCP, DNS and ping: not this page. Other HaLowRouters connected here drop out of the shared client list. Devices of this LAN still reach each other.</div></div>
  <div class="row"><label>DHCP server</label><input type="checkbox" data-l="dhcp"></div>
  <div class="row"><label>DHCP pool</label><div class="bar"><input type="text" style="max-width:170px" data-l="dhcp_start" data-ip><span>&ndash;</span><input type="text" style="max-width:170px" data-l="dhcp_end" data-ip></div></div>
  <div class="row"><label>Lease time (minutes)</label><input type="number" min="1" data-l="lease_min"></div>
@@ -761,7 +764,7 @@ function renderWizard(){if(!C)return;const u=upl(C);const lans=[];if(C.eth.mode=
 
 // ---------- DHCP table ----------
 function renderDhcp(){if(!C)return;const r=[];if(C.eth.mode==='lan')r.push(['eth',C.eth.lan]);if(['ap','apsta'].includes(C.wifi.mode))r.push(['wifi',C.wifi.lan]);if(['ap','mesh_gw'].includes(C.halow.mode))r.push(['halow',C.halow.lan]);if(C.usb.mode==='lan')r.push(['usb',C.usb.lan]);
- table('#dhcpLans',['Interface','Router IP','Netmask','DHCP pool','Lease','NAT'],r.map(([i,l])=>[`<a href="#" onclick="go('${i}');return false">${ifName[i]}</a>`,l.ip,l.mask,l.dhcp?l.dhcp_start+' – '+l.dhcp_end:'off',l.lease_min+' min',l.nat?'yes':'no']),'No LAN-role interfaces')}
+ table('#dhcpLans',['Interface','Router IP','Netmask','DHCP pool','Lease','NAT','Kept apart'],r.map(([i,l])=>[`<a href="#" onclick="go('${i}');return false">${ifName[i]}</a>`,l.ip,l.mask,l.dhcp?l.dhcp_start+' – '+l.dhcp_end:'off',l.lease_min+' min',l.nat?'yes':'no',l.isolate?'yes':'no']),'No LAN-role interfaces')}
 
 // ---------- port forwards ----------
 function renderPf(){if(!C)return;const pf=C.port_forwards;
@@ -1041,16 +1044,17 @@ async function loraPing(){const r=$('#loraPingRes');r.textContent='pinging...';t
 async function loraCmd(id,c){const r=$('#loraCmdRes');if(c==='reboot'&&!confirm('Reboot '+id+' over the backup link?'))return;r.textContent=c+' → '+id+'...';try{const x=await api('/api/lora/cmd',{method:'POST',body:new URLSearchParams({peer:id,cmd:c})});r.innerHTML=esc(x.peer)+': '+(x.ok?'':'<span class="warn">refused</span> ')+esc(x.reply)+' <span class="mut">('+x.rtt_ms+' ms)</span>';refresh()}catch(e){r.textContent=e.message}}
 // GPS: the Location card on the overview and the Location page (status gps, firmware with caps.gps)
 function gpsPos(g){return g.lat.toFixed(6)+', '+g.lon.toFixed(6)}
-function gpsStatus(){const g=S.gps;if(!g||!$('#stGps'))return;const run=g.state==='running';
+const osm=g=>' <a href="https://www.openstreetmap.org/?mlat='+g.lat+'&mlon='+g.lon+'#map=16/'+g.lat+'/'+g.lon+'" target="_blank" rel="noopener noreferrer">map</a>';
+function gpsStatus(){const g=S.gps;if(!g||!$('#stGps'))return;const run=g.state==='running',h=g.host,
+  ht=h?gpsPos(h)+osm(h)+' <span class="mut">'+ago(h.age_s)+(h.acc_m!=null?', within '+Math.round(h.acc_m)+' m':'')+(h.src?', from '+esc(h.src):'')+'</span>':'';
  const st=!g.enabled?'disabled':g.state==='searching'?'<span class="mut">looking for the receiver</span>':g.state==='not found'?'<span class="down">receiver not found</span>':g.fix?'<span class="up">'+g.fix_type.toUpperCase()+' fix</span>':'<span class="warn">no fix yet</span> <span class="mut">(needs a view of the sky)</span>';
- const map=g.lat!=null?' <a href="https://www.openstreetmap.org/?mlat='+g.lat+'&mlon='+g.lon+'#map=16/'+g.lat+'/'+g.lon+'" target="_blank" rel="noopener noreferrer">map</a>':'';
- const rows=[['State',st],g.lat!=null&&[g.fix?'Position':'Last position',gpsPos(g)+map+(g.fix?'':' <span class="mut">'+ago(g.fix_age_s)+'</span>')],
+ const rows=[['State',st],g.lat!=null&&[g.fix?'Position':'Last position',gpsPos(g)+osm(g)+(g.fix?'':' <span class="mut">'+ago(g.fix_age_s)+'</span>')],
   g.fix&&g.alt_m!=null&&['Altitude',g.alt_m.toFixed(0)+' m'],g.fix&&g.speed_kmh>=1&&['Moving',g.speed_kmh.toFixed(1)+' km/h'+(g.course_deg!=null?', heading '+g.course_deg.toFixed(0)+'°':'')],
   run&&['Satellites',g.sats_used+' used / '+g.sats_view+' in view'+(g.hdop!=null?' <span class="mut">(HDOP '+g.hdop.toFixed(1)+')</span>':'')],
   run&&g.antenna&&['Antenna',g.antenna==='ok'?'ok':'<span class="warn">'+esc(g.antenna)+'</span>'],
   g.utc&&['GPS time',new Date(g.utc*1000).toISOString().replace('T',' ').slice(0,19)+' UTC'+(g.clock_set?' <span class="mut">(set the clock)</span>':'')],
   run&&['Receiver','GPIO '+g.rx_pin+(g.tx_pin>=0?' / '+g.tx_pin:'')+', '+g.baud+' baud'+(g.auto_pins?' <span class="mut">(found by itself)</span>':'')]];
- kv('#stGps',rows);if(page!=='gps')return;
+ kv('#stGps',rows.concat([h&&['From the host',ht]]));if(page!=='gps')return;$('#gpsHostRow').classList.toggle('hide',!h);$('#gpsHost').innerHTML=ht;
  kv('#gpsLive',rows.concat([g.enabled&&['NMEA',g.sentences+' sentences'+(g.checksum_errors?', '+g.checksum_errors+' bad':'')]]))}
 // Display (status display, display.cpp): the Display page, its page editor and commands
 function dispStatus(){const d=S.display;if(!d||page!=='display')return;

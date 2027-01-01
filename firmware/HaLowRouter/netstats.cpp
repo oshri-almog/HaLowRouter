@@ -44,6 +44,10 @@ static inline void count(struct netif *n, uint32_t bytes, bool tx) {
 
 extern "C" err_t __real_ethernet_input(struct pbuf *p, struct netif *netif);
 extern "C" err_t __wrap_ethernet_input(struct pbuf *p, struct netif *netif) {
+  if (p && netWifiBlockedFrame(netif, p)) {   // wifi.blocked
+    pbuf_free(p);
+    return ERR_OK;
+  }
   if (p) count(netif, p->tot_len, false);
   return __real_ethernet_input(p, netif);
 }

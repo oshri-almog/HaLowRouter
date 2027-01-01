@@ -97,7 +97,7 @@ static void timeAndMdnsLoop() {
 // USB-Serial/JTAG port, or the new USB serial port while USB networking is on.
 //   help | status | clients | config | config export | config set {json} | config check {json} | log | log clear | uplink ... |
 //   mgmt [pair <hex> | unpair | arm | selftest] |
-//   halow base ... | mesh ... | ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | display [next|page <n>|test|wake|sleep] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory
+//   halow base ... | mesh ... | ping <host> [n] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw|set ...|clear] | battery [scan] | display [next|page <n>|test|wake|sleep] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory
 static void serialConsole() {
   static String line;
   Stream &con = consoleStream();
@@ -116,7 +116,7 @@ static void serialConsole() {
       con.println("commands: status | clients | config | config export | config set {json} | config check {json} | log | log clear | "
                   "mgmt [pair <server pub hex> | unpair | arm | selftest] | "
                   "uplink | halow base [switch|fault|clear|scan] | mesh [use|set|fault|leases|inject|poke|renew] ... | "
-                  "ping <host> [n] | update [check|install <ver> [force]] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw] | battery [scan] | display [next|page <n>|test|wake|sleep] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory");
+                  "ping <host> [n] | update [check|install <ver> [force]] | lora [ping [n] [timeout_ms] | cmd <peer> <status|reboot|halow> | mesh [advert|neighbours]] | gps [probe|raw|set <lat> <lon> [alt_m|-] [acc_m|-] [age_s]|clear] | battery [scan] | display [next|page <n>|test|wake|sleep] | halowtest selcrash [sw] | halowtest stall | reboot | dfu | factory");
       if (usbnetActive())
         con.println("USB networking is on. To flash: `dfu` (or open this port at 1200 baud, or upload with "
                     "UploadMode=cdc) reboots once with USB networking paused; then flash on the USB-Serial/JTAG port.");

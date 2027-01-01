@@ -25,14 +25,15 @@ your browser; **Reset demo** starts over.
   phone or PC on USB; on the RC32, up to 4 uplinks at once with probes, failover and failback.
 - **Wi-Fi HaLow:** access point, client, 802.11s mesh gateway or mesh point, 9 regions, 1/2/4/8 MHz, WPA3-SAE; a
   remote can fail over between up to 4 base stations, and a mesh can have up to 4 gateways.
-- **Routed LANs:** every other interface is a LAN with its own subnet, DHCP and NAT; port forwarding, a DNS proxy with
-  local names, mDNS and NTP.
+- **Routed LANs:** every other interface is a LAN with its own subnet, DHCP and NAT (one that lets direct connections of
+  Tailscale, WebRTC calls and games through); a LAN for guests or cameras can be kept apart from the others, and the
+  2.4 GHz access point can block devices; port forwarding, a DNS proxy with local names, mDNS and NTP.
 - **A network-wide client list and map:** every unit lists every device in the network, with the signal and ping of
   each link.
 - **USB:** the USB-C port as a network adapter for a PC or phone, or (RC32) a phone or PC as the unit's router, as
   [SegAP](https://github.com/oshri-almog/SegAP/wiki/RC32-HaLow-boards-on-USB) does.
-- **Options:** Ethernet (the W5500 hat or a W5100 module), a LoRa backup radio, a GPS hat with battery status, a TFT
-  display.
+- **Options:** Ethernet (the W5500 hat or a W5100 module), a LoRa backup radio, a GPS hat with battery status (or the
+  position from the device on USB), a TFT display.
 - **Admin:** online firmware updates (automatic if you like), backup and restore, remote admin off by default, and
   signed management by the SegAP management server, with changes and firmware that roll back by themselves.
 - **Web flasher:** flash from the browser, keeping the board's settings or filling in your own first; it never erases

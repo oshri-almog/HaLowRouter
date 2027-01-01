@@ -43,7 +43,8 @@
  * Last the USB uplink (usb.mode "wan", a phone as the router): sys.caps (max_uplinks, usb_modes), sys.mac
  * and sys.default_pass per build; the downgrade-safe omission (a config that never used the USB uplink
  * has no "usb" in wan.order / wan.ifs, so firmware up to 1.5.0 still reads it) and its round trip; the
- * boot-time repair of a USB uplink on a Morse build; the status of a USB uplink; and that config.cpp
+ * boot-time repair of a USB uplink on a Morse build; the status of a USB uplink; the keys of 1.11
+ * (*.lan.isolate, wifi.blocked, status gps.host); and that config.cpp
  * still has the texts the demo copies (a rename there fails here instead of drifting).
  */
 'use strict';
@@ -344,9 +345,26 @@ for (const [board, backend, want] of [['rc32', 'morse', 'off'], ['xiao', 'morse'
          r.warning.includes(`USB set to ${want} (the USB uplink needs the Heltec HaLow backend)`) && !r.warning.includes('kept only'),
          { mode: r.cfg.usb.mode, warning: r.warning });
 }
+// 1.11: networks kept apart, blocked devices, a position from the host (the keys a SegAP device writes and reads)
+{
+  const def = HLR.defaults('rc32', 'heltec');
+  wcheck('factory config: nothing isolated or blocked', ['eth', 'wifi', 'halow', 'usb'].every((k) => def[k].lan.isolate === false) &&
+         JSON.stringify(def.wifi.blocked) === '[]', def.wifi);
+  const c = applied0(def, { wifi: { blocked: ['02:00:5e:10:00:0a', '02:00:5E:10:00:0A', '02:00:5E:10:00:01'], lan: { isolate: true } } }, 'rc32', 'heltec');
+  wcheck('blocked: upper case, once', c && c.wifi.blocked.join() === '02:00:5E:10:00:0A,02:00:5E:10:00:01', c && c.wifi.blocked);
+  const keep = c && applied0(c, { wifi: { ap_channel: 3, lan: { nat: false, isolate: 1 } } }, 'rc32', 'heltec');
+  wcheck('a partial patch keeps both', keep && keep.wifi.blocked.length === 2 && keep.wifi.lan.isolate === true, keep && keep.wifi);
+  const s = c && HLR.status(c, 'rc32', { uptimeS: 10 });
+  wcheck('status lans isolate', s && s.lans.every((l) => l.isolate === (l.iface === 'wifi')), s && s.lans);
+  wcheck('caps', s && s.sys.caps.gps_set && s.sys.caps.lan_isolate && s.sys.caps.wifi_blocked &&
+         HLR.status(HLR.defaults('xiao', 'morse'), 'xiao', { uptimeS: 10 }).sys.caps.wifi_blocked === false, s && s.sys.caps);
+  const g = HLR.status(def, 'rc32', { uptimeS: 10, gpsHost: { lat: 1.5, lon: 2.5, age_s: 4, ttl_s: 60, src: 'segap', at: Date.now() } }).gps;
+  wcheck('gps.host beside the receiver without a fix', g.fix === false && g.lat === null && g.host && g.host.lat === 1.5 && g.host.age_s >= 4, g);
+  wcheck('gps.host null without one', HLR.status(def, 'rc32', { uptimeS: 10 }).gps.host === null, 'not null');
+}
 // the texts the demo copies from config.cpp
 for (const t of ['USB uplink needs the Heltec HaLow backend', "' (off, lan or wan)'", '"USB host (phone)"',
-                 '(eth, halow, wifi, usb)', 'USB set to ', '"wan_admin"'])
+                 '(eth, halow, wifi, usb)', 'USB set to ', '"wan_admin"', 'Every LAN is isolated', 'wifi.blocked: at most '])
   wcheck(`config.cpp has ${t}`, ccpp.includes(t.replace(/^'|'$/g, '')), 'missing');
-console.log(`usb uplink: caps, sys.mac / default_pass, omission, repair and status ` + (wbad ? `FAILED in ${wbad} check(s)` : 'match'));
+console.log(`usb uplink, 1.11 keys: caps, sys.mac / default_pass, omission, repair and status ` + (wbad ? `FAILED in ${wbad} check(s)` : 'match'));
 process.exit(bad || kbad || mbad || ubad || wbad ? 1 : 0);

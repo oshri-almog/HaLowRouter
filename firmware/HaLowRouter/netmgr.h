@@ -39,6 +39,12 @@ struct netif *netLanNetif(int lan);         // tcpip (link probes): that active 
 uint32_t netWanGateway();                   // WAN gateway (network order), 0 while the WAN is down
 bool netWanMac(uint8_t mac[6]);             // MAC address of the WAN interface
 
+// Networks kept apart and refused devices, tcpip thread, for every packet / frame
+struct pbuf;
+bool netIsolateDrop(const struct netif *inp, const struct pbuf *p);       // *.lan.isolate (lanfilter.h); p = an IPv4 packet
+bool netWifiBlockedFrame(const struct netif *inp, const struct pbuf *p);  // wifi.blocked; p = an Ethernet frame
+void netWifiKickBlocked();                  // any task: disconnect the blocked devices that are connected
+
 // Uplinks (uplinks.cpp, uplink_wrap.cpp). The WAN functions above follow the active uplink.
 struct netif *netUplinkNetif(WanIf w);      // that interface's uplink netif, nullptr if not started
 bool netUplinkPresent(WanIf w);             // that interface started (no Ethernet chip: false;
