@@ -686,7 +686,7 @@ String gpsConsole(const String &argsIn) {
     gpsProbe();
     return "OK searching for the receiver (see `gps` in a few seconds)";
   }
-  if (a == "diag") return "OK " + (s_diag.length() ? s_diag : String("no detection run yet"));   // OK first: a host on the USB console waits for it
+  if (a == "diag") return s_diag.length() ? s_diag : String("OK no detection run yet");
   if (a.startsWith("listen ")) {   // listen <pin> <baud>: 3 s of raw bytes (detection restarts afterwards)
     int sp = a.indexOf(' ', 7);
     int pin = a.substring(7, sp < 0 ? a.length() : sp).toInt();
