@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.10.2 (2026-12-30)
+## v1.10.2 (2027-01-01)
 
 ### Fixed
 - **A HaLow station on an RC32 stood still for more than 4 minutes, again and again, while it carried traffic** (bench: a station
