@@ -1433,6 +1433,10 @@
     out.cpu = { load: 9, cores: [12, 6], mhz: 240 };
     out.ipfrag = { active: true, max_bytes: 16384, fragments: 0, reassembled: 0, pending: 0, timeouts: 0, evicted: 0,
                    drop_oversize: 0, drop_nomem: 0, drop_bad: 0 };
+    // udpnat.cpp: the NAT for UDP
+    out.udpnat = { active: true, mappings: 14, max_mappings: 512, peers: 31, max_peers: 2048, idle_s: 300, out: 42 * up, in: 57 * up,
+                   created: 14 + Math.floor(up / 20), port_changed: 0, refused: 0, expired: Math.floor(up / 20), evicted: 0,
+                   drop_noport: 0, no_mem: 0 };
     // battery.cpp: the demo world's cell, slowly discharging from 3.95 V
     var bp = c.battery.pin, bv = Math.round((3.95 - (M.up % 7200) / 7200 * 0.1 + wob(7, M.t, 1) / 200) * 100) / 100;
     out.battery = bp < 0 ? { enabled: false, pin: bp, divider: c.battery.divider, ctrl_pin: c.battery.ctrl_pin, state: 'off', voltage: null, percent: null }

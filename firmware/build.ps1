@@ -146,6 +146,8 @@ $ExtraLibs += " -Wl,--wrap=mmosal_printf"
 $ExtraLibs += " -Wl,--wrap=netif_set_default -Wl,--wrap=dns_setserver"
 # IPv4 fragment reassembly in front of lwIP (HaLowRouter\ipfrag.h): the prebuilt lwIP has no IP_REASSEMBLY
 $ExtraLibs += " -Wl,--wrap=ip4_input"
+# the NAT for UDP (HaLowRouter\udpnat.h): lwIP's own keeps one destination per inner address and port
+$ExtraLibs += " -Wl,--wrap=ip_napt_forward -Wl,--wrap=ip_napt_recv"
 # traffic counters for the status page and the display (HaLowRouter\netstats.h): every variant
 $ExtraLibs += " -Wl,--wrap=ethernet_input -Wl,--wrap=ethernet_output"
 # the uplink engine's test-fault filter sees every received frame (uplinks.cpp, Heltec builds)
@@ -202,6 +204,10 @@ if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet '\b__wrap_mmosal_print
 # every variant: the uplink wraps (uplink_wrap.cpp, extern "C" so unmangled)
 foreach ($w in '__wrap_netif_set_default', '__wrap_dns_setserver', '__wrap_ip4_input') {
   if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "uplink wrap not linked: $w missing" }
+}
+# every variant: the NAT for UDP (udpnat.cpp, extern "C" so unmangled)
+foreach ($w in '__wrap_ip_napt_forward', '__wrap_ip_napt_recv') {
+  if (-not ($wrapSyms | Select-String -CaseSensitive -Quiet "\b$w\b")) { throw "UDP NAT not linked: $w missing" }
 }
 # every variant: the traffic counters (netstats.cpp, extern "C" so unmangled)
 foreach ($w in '__wrap_ethernet_input', '__wrap_ethernet_output') {

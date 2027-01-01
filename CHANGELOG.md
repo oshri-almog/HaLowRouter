@@ -3,7 +3,22 @@
 ## v1.11.0 (unreleased)
 
 For boards on the USB port of a SegAP device (ESP32-P4), and useful without one. `sys.caps` names each part, so that the
-other side knows what a board can do.
+other side knows what a board can do. And a fix for every router: direct connections through its NAT.
+
+### Fixed
+- **Devices behind a router could not make direct connections** (Tailscale, WireGuard meshes, WebRTC calls, games). The NAT of
+  the ESP32's network library remembers one destination for each UDP socket of a device, the last one: a device that asked 27
+  STUN servers at once out of one socket got 1 answer through a HaLowRouter, and 27 any other way. It also forgot a UDP
+  connection after 2 seconds of silence, often gave it another outer port, and dropped packets from ports below 1024
+  (the time service of Windows, for example). UDP now has a NAT of its own:
+  - A device's socket has one outer port for all destinations and on every uplink, the same number as inside when it is free.
+    It is never a port that the router listens on itself or that a port forward uses.
+  - Up to 128 hosts at once for each socket, 2048 in all, for 512 sockets. A connection is kept for 5 minutes without traffic,
+    a DNS question for 30 seconds. When the table is full, the one that would time out first goes.
+  - An outside host gets in only after the device has sent something to its address. New: it may then answer from another port,
+    which a peer behind a strict NAT needs.
+  - The table takes 62 KB of PSRAM, from the first such packet on. TCP, ping and the port forwards work as before. Status
+    `udpnat`.
 
 ### Added
 - **The position from the host** (`caps.gps_set`). The device a board hangs on sends where it is: `POST /api/gps/position`, or

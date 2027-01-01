@@ -111,6 +111,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `HaLowRouter/display.*`, `display_font.h` | optional RS-T108 TFT: NV3001B driver on SPI3, page layout from the item catalog, BOOT button, low-RAM pause, `/api/display*`, serial `display` |
 | `HaLowRouter/ipfrag.*` | IPv4 fragment reassembly in front of lwIP (`ip4_input` wrap), before NAT; status `ipfrag` |
 | `HaLowRouter/lanfilter.h` | networks kept apart (`*.lan.isolate`): what a packet from an isolated LAN may do; called from the `ip4_input` wrap through `netmgr.cpp`, tested on the PC |
+| `HaLowRouter/udpnat.*` | the NAT for UDP in the place of lwIP's (`ip_napt_forward` / `ip_napt_recv` wraps), see [NAT](#nat); status `udpnat`; the logic in `udpnat.h` is tested on the PC |
 | `HaLowRouter/netstats.*` | traffic counters per interface (`ethernet_input` / `ethernet_output` wraps) and CPU load (a 1 kHz timer sampling each core); status `traffic` and `cpu` |
 | `boards/xiao/` | XIAO variant header, partition table and BCF (`build.ps1 -Board xiao`) |
 | `boards/xiao-elecrow/` | variant header (pin map) for the Elecrow HaLow module; partition table and BCF come from `boards/xiao/` (`build.ps1 -Board xiao -XiaoModule elecrow`) |
@@ -122,7 +123,7 @@ python firmware\tools\mock_server.py     # then open http://localhost:8080/
 | `tools/build_demo.py` | builds the GitHub Pages UI demo (`docs/demo/index.html`) from `web/index.html`; the simulated router is in `docs/demo/*.js`. Run it after every UI change |
 | `tools/screenshots.py` | regenerates `docs/screenshots/` from the mock server (needs `pip install playwright` and Edge or Chrome) |
 | `tools/ui_smoke.py` | Playwright smoke test of the mesh gateway UI against the mock server's `--mesh` worlds (same requirements as screenshots.py) |
-| `tests/host/` | host tests (no board): the TCP relay on a fake lwIP, the filter that keeps networks apart, the web server's request parser with a scripted client (`python tests/host/run_host_tests.py`) |
+| `tests/host/` | host tests (no board): the TCP relay on a fake lwIP, the filter that keeps networks apart, the NAT for UDP, the web server's request parser with a scripted client (`python tests/host/run_host_tests.py`) |
 | `tools/console.py` | sends one serial-console command and prints the reply |
 
 ## Stable DHCP addresses
@@ -149,6 +150,35 @@ The server's lease list is reached through the PCB's callback argument, using a 
 `struct dhcps_t` layout. Each server is checked at runtime (its `dhcps_pcb` must be the hooked PCB,
 it must be running, and its address must be its netif's); one that does not match is left alone and
 logged, and the build fails on another ESP-IDF minor version.
+
+## NAT
+
+A LAN with NAT on gets the address of the uplink its packets leave by. TCP and ping go through lwIP's own NAT
+(`ip4_napt.c` in the prebuilt library: 512 entries, one destination per inner address and port). That is right for
+TCP, but not for UDP, where one socket talks to many hosts, and its UDP entries time out after 2 s. So UDP has its own,
+`udpnat.h`, on the linker wraps of the library's two entry points. It follows RFC 4787:
+
+- **Mapping: endpoint-independent.** An inner address and port has one outer port for every destination and on every
+  uplink, the source port itself when it is free. Ports of the router's own UDP sockets, of UDP port forwards and of other
+  mappings are never used; then it is a random one from 49152-61439.
+- **Filtering: address-dependent.** A host gets in on a mapping once the inner device has sent to its address, from any
+  port. The library also compared the port; peers behind a NAT that changes the port for every destination could not get
+  in that way. A host that the device never wrote to is refused, as before, and its packet stays with the router's own
+  sockets.
+- **Limits:** 512 mappings, 2048 outside hosts in all and 128 for one mapping (the least recently used one gives way). A
+  mapping and each of its hosts time out after 5 minutes without a packet in either direction, a mapping that only asked
+  DNS servers after 30 s. With a full table, the mapping that would time out first goes. 62 KB of PSRAM, allocated when the
+  first UDP packet is translated; without room there, UDP goes through the library's NAT as before (`no_mem`).
+- **Failover:** the mappings stay, so a device keeps its outer port and its packets leave with the new uplink's address at
+  once. The other side sees a new address, as with any change of the connection.
+- **Fragments** arrive as whole datagrams (`ipfrag.cpp`, up to 16 KB). The pieces of a bigger one all get the uplink's
+  address on the way out; on the way in they are dropped.
+- **Not done:** ICMP errors about a UDP packet (port unreachable, fragmentation needed) don't reach the inner device, and a
+  device can't reach another one of its LAN by the router's outer address. Both as before.
+
+Status `udpnat`: `active` (the table exists), `mappings`, `peers` and their limits, `idle_s`, packets `out` and `in`, `created`,
+`port_changed` (the source port was taken), `refused` (packets for a mapping from a host it never wrote to), `expired`,
+`evicted` (the table was full), `drop_noport`, `no_mem`.
 
 ## Client list and sharing protocol
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Serve web/index.html with a fake JSON API so the UI can be developed (and screenshotted) on a PC.
 Not yet modelled from 1.8.0: the TFT display (caps.display, display config, /api/display*), eth.speed,
-and the status objects ipfrag, traffic and cpu; the GitHub Pages demo (docs/demo) has them.
+and the status objects ipfrag, udpnat, traffic and cpu; the GitHub Pages demo (docs/demo) has them.
 From 1.9.0 (signed management, docs/MGMT.md): the masked secrets (*_set, halow.open, wifi.ap_open, "" keeps
 a secret), rev, sys.caps.mgmt, sys.mgmt, sys.config_pending with /api/config/confirm and /api/config/revert,
 /api/mgmt/arm, /api/mgmt/unpair and /api/mgmt/tunnel/close (1.10); not the signatures themselves.

@@ -37,6 +37,7 @@
 #include "imgtag.h"
 #include "memguard.h"
 #include "ipfrag.h"
+#include "udpnat.h"
 #include "halow_sta.h"
 #include "halow_log.h"
 #include "dnsproxy.h"
@@ -2402,6 +2403,7 @@ void *netStatusTree() {
   cJSON_AddNumberToObject(sys, "psram_free", ESP.getFreePsram());
   memguardJson(cJSON_AddObjectToObject(root, "mem"));
   ipfragJson(cJSON_AddObjectToObject(root, "ipfrag"));
+  udpnatJson(cJSON_AddObjectToObject(root, "udpnat"));
   cJSON_AddNumberToObject(sys, "cpu_mhz", ESP.getCpuFreqMHz());
   cJSON_AddStringToObject(sys, "reset_reason", resetReasonStr());
   {
