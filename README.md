@@ -88,6 +88,33 @@ The wiki walks through [flashing](https://github.com/oshri-almog/HaLowRouter/wik
 Build on Windows with `firmware\build.ps1` (`-Port COM5` to flash, `-Board xiao` for the XIAO): see
 [Building from source](https://github.com/oshri-almog/HaLowRouter/wiki/Building-from-source).
 
+## Future features
+
+Ideas for future versions. None of these are in the firmware yet, and there are no dates:
+
+- **Reticulum:** support for the [Reticulum](https://reticulum.network/) network stack, as a client or a gateway.
+- **Zigbee and Thread:** as a client or a gateway. The ESP32-S3 has no 802.15.4 radio, so this needs
+  extra radio hardware.
+- **ESP-NOW:** as a client or a gateway for ESP-NOW devices.
+- **Community requests:** other features that users ask for. Suggest one by opening an
+  [issue](https://github.com/oshri-almog/HaLowRouter/issues).
+
+### Funding needed
+
+Adding new support to this project requires funding. It pays for:
+
+- **AI credits** used to develop the new features.
+- **Hardware** (boards, radio modules and accessories) to develop and test them on.
+
+**Donate with Bitcoin** (Bitcoin network only):
+
+```
+bc1q4k3rq77p53gj8c92789mrc4t92hp73zqrldvfe
+```
+
+To fund a specific feature or donate hardware, please open an
+[issue](https://github.com/oshri-almog/HaLowRouter/issues) and say which feature you are interested in.
+
 ## Credits and license
 
 Built on Heltec's [ESP_HaLow](https://github.com/HelTecAutomation/ESP_HaLow) Arduino core, which includes
