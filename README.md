@@ -112,6 +112,9 @@ Adding new support to this project requires funding. It pays for:
 bc1q4k3rq77p53gj8c92789mrc4t92hp73zqrldvfe
 ```
 
+**Gift a Claude subscription:** buy one at [claude.ai/gift](https://claude.ai/gift) and have it emailed to
+[Sponsorships.GitHub@almog.me](mailto:Sponsorships.GitHub@almog.me). Please don't post gift links in public issues.
+
 To fund a specific feature or donate hardware, please open an
 [issue](https://github.com/oshri-almog/HaLowRouter/issues) and say which feature you are interested in.
 
